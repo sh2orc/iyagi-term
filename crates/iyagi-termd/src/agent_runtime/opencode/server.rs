@@ -59,6 +59,11 @@ pub fn spawn_resolved(
             environment.insert(name.into(), value);
         }
     }
+    // Match the installation probe when a GUI launch omitted the CLI's Node from PATH.
+    let program = std::path::Path::new(&start.binding.program);
+    if let Some(path) = term_integrations::system::path_env_for(program) {
+        environment.insert("PATH".into(), path.to_string_lossy().into_owned());
+    }
     for (name, sub) in [
         ("HOME", "home"),
         ("USERPROFILE", "home"),

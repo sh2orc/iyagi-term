@@ -176,6 +176,9 @@ impl MissionActor {
                 (Some(request), answer)
             };
             let adapter = live.adapter.clone();
+            if self.service.shutting_down() {
+                break;
+            }
             self.service.commit_actor(
                 snapshot.mission,
                 "engine.claim_delivery",

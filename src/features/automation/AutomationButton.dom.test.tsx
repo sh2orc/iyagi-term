@@ -190,6 +190,46 @@ it("워크벤치 진입 시 상단 버튼과 동기화가 전체 실행 상태�
   }
 });
 
+// 실제 브라우저는 초점을 가진 버튼이 disabled가 되면 초점을 문서로 옮긴다(automation-global-toggle-focus.spec.ts).
+it("응답을 기다리는 동안에도 전체 정지 버튼은 disabled가 아니어서 초점을 지키고, 그동안의 누름과 길게 누른 Enter는 요청을 더 보내지 않는다", async () => {
+  let report = { revision: 1, paused: false, providers: [], recent: [] };
+  let release = () => {};
+  const automationProviders = vi.fn(async (request: AutomationProviderRequest) => {
+    if (request.action === "read") return structuredClone(report);
+    await new Promise<void>(resolve => { release = resolve; });
+    report = { ...report, revision: report.revision + 1, paused: request.action === "pause" };
+    return structuredClone(report);
+  });
+  const settle = () => act(async () => { for (let i = 0; i < 6; i += 1) await Promise.resolve(); });
+  render([rule()], { automationProviders });
+  await settle();
+  automationProviders.mockClear();
+  const toggle = host!.querySelector<HTMLButtonElement>(".automation-global-toggle")!;
+  const state = () => [toggle.disabled, toggle.getAttribute("aria-disabled"), toggle.getAttribute("aria-busy"), document.activeElement === toggle];
+  toggle.focus();
+  expect(state()).toEqual([false, "false", "false", true]);
+
+  toggle.click();
+  await settle();
+  expect(state()).toEqual([false, "true", "true", true]);
+  toggle.click();
+  await settle();
+  expect(automationProviders.mock.calls.map(([request]) => request.action)).toEqual(["read", "pause"]);
+
+  release();
+  await settle();
+  expect(state()).toEqual([false, "false", "false", true]);
+  expect(toggle.getAttribute("aria-label")).toBe(t("automation.provider.resume"));
+
+  // 길게 누른 Enter의 반복 keydown은 클릭으로 이어지지 않게 막고, 새로 누른 Enter와 다른 키는 그대로 둔다.
+  const stopped = (key: string, repeat: boolean) => {
+    const event = new KeyboardEvent("keydown", { key, repeat, bubbles: true, cancelable: true });
+    act(() => { toggle.dispatchEvent(event); });
+    return event.defaultPrevented;
+  };
+  expect([stopped("Enter", true), stopped("Enter", false), stopped("Tab", true)]).toEqual([true, false, false]);
+});
+
 it("데몬에 저장된 전체 일시정지를 초기 표시에 반영하고 첫 클릭에서 재개한다", async () => {
   let report = { revision: 4, paused: true, providers: [], recent: [] };
   const automationProviders = vi.fn(async (request: AutomationProviderRequest) => {

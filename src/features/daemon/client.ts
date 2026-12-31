@@ -44,6 +44,8 @@ import type { AutomationCommitRequest } from "../../generated/AutomationCommitRe
 import type { AutomationCommitResult } from "../../generated/AutomationCommitResult";
 import type { AutomationContextResult } from "../../generated/AutomationContextResult";
 import type { AutomationProviderReport } from "../../generated/AutomationProviderReport";
+import type { TerminalLinkList } from "../../generated/TerminalLinkList";
+import type { TerminalLinkRequest } from "../../generated/TerminalLinkRequest";
 import type { TerminalProjectRequest } from "../../generated/TerminalProjectRequest";
 import type { TerminalProjectResult } from "../../generated/TerminalProjectResult";
 import type { PaletteRequest } from "../../generated/PaletteRequest";
@@ -76,6 +78,7 @@ import type { BindingProbeParams } from "../../generated/BindingProbeParams";
 import type { BindingProbeResult } from "../../generated/BindingProbeResult";
 import type { BindingSaveParams } from "../../generated/BindingSaveParams";
 import type { BindingSaveResult } from "../../generated/BindingSaveResult";
+import type { DecisionKind } from "../../generated/DecisionKind";
 import type { ErrorCode } from "../../generated/ErrorCode";
 import type { InputParams } from "../../generated/InputParams";
 import type { InputResult } from "../../generated/InputResult";
@@ -531,11 +534,34 @@ export interface MissionProgress {
   running: number;
   /** Older daemons include live approval waits in running. */
   awaiting_input?: number;
+  /** A confirmed CLI exit can precede validation and Git capture. */
+  finalizing?: number;
+  finalizing_since?: string | null;
+  /** Live runs without output yet. A prepared run counts as starting. Absent from older daemons. */
+  starting?: number;
+  stopping?: number;
+  /** Tasks that only wait for their turn, without automatic retries. Absent from older daemons. */
+  waiting?: number;
   current_task: string | null;
   automatic_wait: number;
   running_binding_ids: string[];
   repair_cycle?: number | null;
   repair_pending?: boolean;
+  /** The request to answer first. `task` is null unless it concerns exactly one. Absent from older daemons. */
+  awaiting_request?: { kind: DecisionKind; task: string | null };
+}
+
+export interface RunSaveStatus {
+  pending: {
+    ticket: string;
+    failures: number;
+    reason: "revision_conflict" | "storage_unavailable";
+    journaled: boolean;
+    stage?: "pending" | "local_upload" | "receipt" | "database_receipt" | "file_receipt";
+    reserved_retry?: boolean;
+    requested: boolean;
+    retry_after_ms: number;
+  } | null;
 }
 
 export interface DaemonClient {
@@ -678,6 +704,7 @@ export interface DaemonClient {
   automationHealth?(): Promise<AutomationHealth>;
   terminalProject?(request: TerminalProjectRequest): Promise<TerminalProjectResult>;
   terminalPalette?(request: PaletteRequest): Promise<PaletteResult>;
+  terminalLink?(request: TerminalLinkRequest): Promise<TerminalLinkList>;
   automationFields?(request: AutomationFieldRequest): Promise<AutomationFieldReport>;
   automationContext?(request: AutomationContextRequest): Promise<AutomationContextResult>;
   automationCommit?(request: AutomationCommitRequest): Promise<AutomationCommitResult>;
@@ -767,6 +794,8 @@ export interface DaemonClient {
   missionRequestGet(params: MissionRequestGetParams): Promise<MissionRequestGetResult>;
   /** Tail one run's bounded activity spool (immutable chunk refs, 01 §4). */
   missionActivity(params: MissionActivityParams): Promise<MissionActivityResult>;
+  missionRunSaveStatus?(params: { mission_id: string; run_id: string }): Promise<RunSaveStatus>;
+  missionRunRetrySave?(params: { mission_id: string; run_id: string; ticket: string }): Promise<RunSaveStatus>;
   /**
    * The user confirms an unknown/interrupted run's process is gone although the
    * daemon has no termination evidence (`mission.run.attest_exited`). Releases

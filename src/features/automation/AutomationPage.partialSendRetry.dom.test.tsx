@@ -161,6 +161,51 @@ describe("일부만 보낸 뒤 다시 보내기", () => {
       expect(daemon.rule.targets[1]).toMatchObject({ phase: "held", fires: 0, reason_code: reason });
     });
 
+  // 쓰기 결과를 받지 못한 터미널은 다음 차례가 올 때까지 보류로 바뀌지 않는다 — 그 사이에도 글은 뒤늦게 닿을 수 있다.
+  it("다른 터미널의 쓰기 결과를 모르면 전체 실행을 막는다 — 입력이 확인된 터미널에만 다시 가지 않는다", async () => {
+    const daemon = fakeDaemon();
+    const receipt = { request_id: "earlier", target_count: 2 };
+    Object.assign(daemon.rule.targets[0], { manual_fire: { ...receipt, status: "completed" as const } });
+    Object.assign(daemon.rule.targets[1], { reason_code: "delivery-unconfirmed", manual_fire: { ...receipt, status: "unconfirmed" as const } });
+    const h = await open(daemon);
+
+    await pressAndRun(h, daemon);
+    expect(daemon.fires("sess-a")).toBe(1);
+    expect(h.sentTo()).toEqual([]);
+    expect(h.fire().disabled).toBe(true);
+    expect(h.hint()).toBe(t("automation.list.checkPartial"));
+    // 어느 터미널의 입력 줄을 볼지는 그 행이 말한다.
+    expect(text(h.el.querySelectorAll(".automation-target")[1])).toContain(t("schedule.reason.delivery-unconfirmed"));
+  });
+
+  it("성공·미실행·결과 미확인이 섞이면 결과를 모르는 터미널 때문에 전체 실행을 막는다", async () => {
+    const receipt = { request_id: "earlier", target_count: 3 };
+    const daemon = fakeDaemon({}, { session_id: "sess-c", phase: "watching", fires: 0, reason_code: "delivery-unconfirmed",
+      manual_fire: { ...receipt, status: "unconfirmed" } });
+    Object.assign(daemon.rule.targets[0], { manual_fire: { ...receipt, status: "completed" as const } });
+    Object.assign(daemon.rule.targets[1], { phase: "done", reason_code: "session-exited", manual_fire: { ...receipt, status: "not_run" as const } });
+    const h = await open(daemon);
+
+    await pressAndRun(h, daemon);
+    expect(daemon.fires("sess-a")).toBe(1);
+    expect(h.sentTo()).toEqual([]);
+    expect(h.fire().disabled).toBe(true);
+    expect(h.hint()).toBe(t("automation.list.checkPartial"));
+  });
+
+  it("대조: 성공과 미실행만 섞였으면 결과를 모르는 터미널이 없으므로 막지 않고, 끝난 터미널은 요청에 넣지 않는다", async () => {
+    const daemon = fakeDaemon();
+    const receipt = { request_id: "earlier", target_count: 2 };
+    Object.assign(daemon.rule.targets[0], { manual_fire: { ...receipt, status: "completed" as const } });
+    Object.assign(daemon.rule.targets[1], { phase: "done", reason_code: "session-exited", manual_fire: { ...receipt, status: "not_run" as const } });
+    const h = await open(daemon);
+
+    expect(h.fire().disabled).toBe(false);
+    expect(h.hint()).toBeNull();
+    await pressAndRun(h, daemon);
+    expect(h.sentTo()).toEqual([["sess-a"]]);
+  });
+
   it("대조: 아직 한 번도 보내지 않은 규칙은 보류 중인 터미널이 있어도 전체 실행을 막지 않는다", async () => {
     const daemon = fakeDaemon();
     daemon.unsent();

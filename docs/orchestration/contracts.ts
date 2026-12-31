@@ -92,6 +92,7 @@ export interface RoleBinding {
   role: Role;
   primary_binding_id: Id;
   fallback_binding_ids: Id[]; // ordered; user-configured; never inferred
+  pool_binding_ids?: Id[]; // share the role's new tasks with the primary
 }
 export interface Policy {
   max_parallel_runs: number;
@@ -121,6 +122,7 @@ export interface Mission {
   candidate_id: Id | null; open_decision_count: number;
   active_time_ms: U64; automatic_start_count: number;
   created_at: Timestamp; updated_at: Timestamp; archived_at: Timestamp | null;
+  content_pinned_at?: Timestamp | null; // bodies kept past the retention period (04 §8)
   accepted_at: Timestamp | null; failure_code: ErrorCode | null;
   follow_up_of?: Id | null; // accepted mission whose candidate commit is base_oid
   role_instructions?: RoleInstruction[]; // pinned at start (10 §3); absent = none
@@ -330,6 +332,14 @@ export interface SnapshotPage {
   entities: Entity[]; next_cursor: string | null; expires_at: Timestamp;
 }
 export interface Mutation { request_id: Id; mission_id: Id; expected_revision: U64 }
+export interface RunSaveStatus {
+  pending: {
+    ticket: Id; failures: number; reason: 'revision_conflict' | 'storage_unavailable';
+    journaled: boolean; requested: boolean; retry_after_ms: number;
+    stage: 'pending' | 'local_upload' | 'receipt' | 'database_receipt' | 'file_receipt';
+    reserved_retry: boolean;
+  } | null;
+}
 export interface MutationResult { mission_id: Id; revision: U64; event_seq: U64; entity_ids: Id[] }
 export type ErrorCode =
   | 'INVALID_ARGUMENT' | 'INVALID_STATE' | 'NOT_FOUND' | 'REQUEST_CONFLICT'
@@ -353,7 +363,7 @@ export interface Rpc {
   'mission.list': { params: { cursor: string | null; limit: number; archived: boolean }; result: { items: Mission[]; next_cursor: string | null } };
   'mission.snapshot': { params: { mission_id: Id; snapshot_id: Id | null; cursor: string | null }; result: SnapshotPage };
   'mission.events': { params: { mission_id: Id; after_seq: U64; limit: number }; result: { events: MissionEvent[]; high_watermark: U64; next_after_seq: U64 } };
-  'mission.control': { params: Mutation & { action: 'start' | 'pause' | 'resume' | 'cancel' | 'archive' | 'unarchive' }; result: MutationResult };
+  'mission.control': { params: Mutation & { action: 'start' | 'pause' | 'resume' | 'cancel' | 'archive' | 'unarchive' | 'pin' | 'unpin' }; result: MutationResult };
   'mission.accept': { params: Mutation & { candidate_id: Id; acknowledged_verification_ids: Id[]; human_requirement_ids: Id[]; acknowledged_reconciled_run_ids?: Id[] | null }; result: MutationResult };
   'mission.message': { params: Mutation & { target_task_id: Id | null; body_ref: ArtifactRef; supersedes_message_id?: Id | null }; result: MutationResult };
   'mission.plan.apply': { params: Mutation & { proposal_ref: ArtifactRef }; result: MutationResult };
@@ -366,6 +376,9 @@ export interface Rpc {
   'mission.decision.answer': { params: Mutation & { decision_id: Id; option_id: string | null; answer_ref: ArtifactRef | null }; result: MutationResult };
   'mission.request.get': { params: { request_id: Id }; result: { state: 'not_found' | 'committed'; result: MutationResult | null } };
   'mission.activity': { params: { mission_id: Id; run_id: Id; after_offset: U64; max_bytes: number }; result: { body_ref: ArtifactRef | null; next_offset: U64; complete: boolean } };
+  'mission.run.save_status': { params: { mission_id: Id; run_id: Id }; result: RunSaveStatus };
+  // Idempotent wake for one pending save. No new attempt or mission mutation.
+  'mission.run.retry_save': { params: { mission_id: Id; run_id: Id; ticket: Id }; result: RunSaveStatus };
   // User confirms an unknown/interrupted run's process is gone without daemon evidence; outcome/effects stay unknown.
   'mission.run.attest_exited': { params: Mutation & { run_id: Id; attestation: string }; result: MutationResult };
   // Bounded size estimate of daemon-owned worktrees still on disk; mission_id null = all with workspaces.

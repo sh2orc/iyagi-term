@@ -14,7 +14,8 @@
 //!   clean — Git re-checks cleanliness itself during the removal (no
 //!   `--force`), so later changes are never deleted;
 //! * every candidate ref (including the accepted result) and its commits are
-//!   kept; only the mission's intermediate input refs are deleted;
+//!   kept; only the mission's intermediate input refs are deleted (duplicate
+//!   refs of unrecorded captures go in `leftovers.rs`);
 //! * no `git worktree prune`: it would drop other (user) worktree
 //!   registrations of the repository whose directories are merely offline;
 //! * the Workspace projection rows stay as history — usage reads the disk.

@@ -1,7 +1,7 @@
 import { expect, test, type PlaywrightTestArgs } from "@playwright/test";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, symlink } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -23,6 +23,12 @@ async function bindFocused(tab: PlaywrightTestArgs["page"], id: string) {
     }
     useWorkbenchStore.setState({ panes: { ...panes, [live.leafId]: { ...live, sessionId } } });
   }, id);
+}
+
+// 새로고침은 열려 있던 자동 입력 화면을 그대로 복원한다(workbenchHistory.ts). 터미널 화면에서 시작하는 다음 단계로 돌아간다.
+async function returnToTerminal(tab: PlaywrightTestArgs["page"]) {
+  await expect(tab.locator(".automation-page")).toBeVisible();
+  await tab.locator(".automation-return").click();
 }
 
 async function isolateDisplayShell(tab: PlaywrightTestArgs["page"]) {
@@ -262,6 +268,11 @@ for (const edit of ["rename", "cancelPending", "goal"] as const) {
   test(`다른 탭이 AI 작성 중 저장하면 이전 적용을 막고 검토·취소 전까지 초안을 보존한다 (${edit})`, ({ page, context }) => crossSave({ page, context }, edit));
 }
 
+for (const decision of ["protectedApprove", "protectedReject"] as const) {
+  test(`보호 모드로 저장된 규칙은 다시 작성한 입력을 승인 대기에 두고 승인하면 한 번만 보내며 거절하면 보내지 않는다 (${decision})`, ({ page, context }) =>
+    crossSave({ page, context }, decision));
+}
+
 for (const stage of ["headers", "body", "unanswered"] as const) {
   test(`AI 작성 중 멈추면 응답 전에 연결을 끊고 두 탭이 취소를 확인한다 (${stage})`, ({ page, context }) =>
     crossSave({ page, context }, stage));
@@ -394,7 +405,7 @@ async function completionStream(dir: string) {
   };
 }
 
-async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "context">, recovery: "insertOnly" | "sendEnter" | "visible" | "review" | "cancel" | "restart" | "lost" | "lostCancel" | "failed" | "rename" | "cancelPending" | "goal" | "headers" | "body" | "unanswered" | "prompt" | "beforeEnter" | "manualOnly" | "late" | "typed" | "submitted" | "takeover" | "takeoverEnter" | "reattach" | "reconnect" | "switch" | "retarget" | "join" | "lateRequest" | "owner" | "ownerPause" | "broadcast" | "expired" | "closing" | "newShell" | "execShell" | "queuedSubmit" | "queuedEscape" | "escape" | "escapeOutput" | "repl" | "rawMode" | "keyboardRepl" | "modeBeforeEnter" | "userInstruction" | "userDone" | "userError", draftAction: "apply" | "discard" | "renew" | "risk" | "lostApply" | "missedApply" | "restartApplied" | "restartUncertain" = "apply") {
+async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "context">, recovery: "insertOnly" | "sendEnter" | "visible" | "review" | "cancel" | "restart" | "lost" | "lostCancel" | "failed" | "rename" | "cancelPending" | "goal" | "protectedApprove" | "protectedReject" | "headers" | "body" | "unanswered" | "prompt" | "beforeEnter" | "manualOnly" | "late" | "typed" | "submitted" | "takeover" | "takeoverEnter" | "reattach" | "reconnect" | "switch" | "retarget" | "join" | "lateRequest" | "owner" | "ownerPause" | "broadcast" | "expired" | "closing" | "newShell" | "execShell" | "queuedSubmit" | "queuedEscape" | "escape" | "escapeOutput" | "repl" | "rawMode" | "keyboardRepl" | "modeBeforeEnter" | "userInstruction" | "userDone" | "userError", draftAction: "apply" | "discard" | "renew" | "risk" | "lostApply" | "missedApply" | "restartApplied" | "restartUncertain" = "apply") {
   const { IYAGI_TEST_DAEMON, IYAGI_FIXTURE } = process.env;
   test.skip(!IYAGI_TEST_DAEMON || !IYAGI_FIXTURE, "requires the real daemon and echo fixture");
   const dir = await mkdtemp(join(tmpdir(), "iyagi-cas-"));
@@ -415,11 +426,16 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
   const delivery = recovery === "insertOnly" || recovery === "sendEnter";
   const race = delivery || promptChange || recovery === "manualOnly" || recovery === "late" || recovery === "typed" || recovery === "submitted";
   const stop = recovery === "headers" || recovery === "body" || recovery === "unanswered";
+  // 편집 폼은 CLI를 가리지 않는 AI 규칙을 보호 모드로 저장한다. 저장 뒤에도 비보호인 규칙은 "AI CLI가 돌 때만"이고,
+  // 데몬은 그 규칙을 AI CLI로 감지한 터미널에만 건다.
+  const cliOnly = recovery === "visible" || recovery === "review" || recovery === "cancel" || recovery === "restart" || recovery === "goal";
   let disconnected = false;
   let replyAttempted = false;
   const connections: Awaited<ReturnType<typeof sessionControl>>[] = [];
   const prompts: string[] = [];
-  const edit = recovery === "rename" || recovery === "cancelPending" || recovery === "goal";
+  // 편집 폼 저장으로 보호 모드가 된 규칙(CLI를 가리지 않음) — 다시 작성한 입력은 승인 대기를 거친다.
+  const guarded = recovery === "protectedApprove" || recovery === "protectedReject";
+  const edit = recovery === "rename" || recovery === "cancelPending" || recovery === "goal" || guarded;
   const loseReply = recovery === "lostCancel" || recovery === "lost" || recovery === "failed";
   let answer!: () => void;
   const blocked = new Promise<void>(resolve => { answer = resolve; });
@@ -530,6 +546,9 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
         } else start();
       `);
     }
+    // 데몬은 실행 파일 이름으로 AI CLI를 감지한다 — automation-partial-undo.spec.ts처럼 에코 fixture를 claude로 띄운다.
+    const claude = join(dir, "claude");
+    if (cliOnly) await symlink(IYAGI_FIXTURE!, claude);
     const launch = async () => {
       const launched = await rpc(dir, "workload.launch", {
         request_id: randomUUID(), profile_id: randomUUID(), cwd: dir, program: switching || race || overlap || broadcast || recovery === "lostCancel" ? process.execPath : IYAGI_FIXTURE,
@@ -541,11 +560,17 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
           argv: ["-c", 'echo WAITING; while [ ! -f start ]; do sleep 0.05 </dev/null; done; "$1" repl.cjs; :', "sh", process.execPath] }
           : foreground ? { program: process.execPath, argv: ["repl.cjs"] } : {}),
         ...(manualCommand || recovery === "prompt" || recovery === "keyboardRepl" ? { program: "/bin/sh", argv: ["-i"] } : {}),
+        // 입력한 글자(LINE)와 Enter로 확정된 줄(SENT)을 나눠 센다. 보호 모드는 출력이 한 번도 없던 터미널에 쓰지 않는다.
+        ...(guarded ? { program: process.execPath, argv: ["-e", `console.log("READY");${terminal}`] } : {}),
+        ...(cliOnly ? { program: "/bin/sh", argv: ["-c", `stty -icanon -echo; exec '${claude}' echo`] } : {}),
         policy: { reservation_bytes: "1048576", cpu_slots: 1, enforcement: "observe" },
       });
       expect(launched.result?.state, JSON.stringify(launched.error)).toBe("RUNNING");
       session_id = launched.result.session_id;
       workloadId = launched.result.workload_id;
+      // 감지를 기다린 뒤 규칙을 만든다 — 첫 틱부터 이 터미널이 대상이다.
+      if (cliOnly) await expect.poll(async () => (await rpc(dir, "system.snapshot", {})).result.workloads
+        .find((item: { workload_id: string }) => item.workload_id === workloadId)?.agent?.pid).toBeTruthy();
     };
     await launch();
     const original = session_id;
@@ -554,6 +579,7 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
     const created = await rpc(dir, "automation.create", { spec: {
       name: "검토",
       ...(broadcast ? { target: { kind: "sessions", session_ids: [session_id] }, max_fires: 1 } : { target: { kind: "all" } }),
+      ...(cliOnly ? { agents: [] } : {}),
       trigger: manualCommand || recovery === "escapeOutput"
         ? { kind: "output", phrase: "TRIGGER_AI" } : { kind: "idle", quiet_ms: 300_000 },
       text: "", writer: { goal: "기존 목표" }, submit: recovery !== "insertOnly", pause_on_user_input: true,
@@ -775,6 +801,7 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
       expect(await replay(runner)).toBe(2);
       expect(await unread()).toBe(0);
       await runner.reload();
+      await returnToTerminal(runner);
       await expect(runner.getByTestId("new-tab-button")).toBeVisible();
       await connect(runner);
       await trackInput(runner);
@@ -864,6 +891,14 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
       await expect(toggle).toBeVisible();
       if (await toggle.getAttribute("aria-expanded") === "false") await toggle.press("Enter");
     };
+    // 멈춘 터미널의 사유는 그 행을 펼쳐야 보인다 — 조치가 필요한 행은 접는 단추 없이 처음부터 펼쳐져 있다.
+    const openPausedTarget = async (view: typeof card) => {
+      await openRuleDetails(view);
+      const row = view.locator(".automation-target.phase-paused");
+      await expect(row).toHaveCount(1);
+      const toggle = row.locator("> .automation-collapse-toggle");
+      if (await toggle.count() && await toggle.getAttribute("aria-expanded") === "false") await toggle.press("Enter");
+    };
     const send = card.getByRole("button", { name: /^지금 보내기/ });
     await expect(card).toContainText("기존 목표", { timeout: 15_000 });
     const checkForeground = async () => {
@@ -878,6 +913,7 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
         reason_code: "ai-shell-changed", manual_fire: { request_id: requests[0].request_id, status: "cancelled" } });
       expect(JSON.stringify(snapshot)).not.toContain("review-ok-1");
       for (const view of [card, page.locator(".automation-rule")]) {
+        await openPausedTarget(view);
         await expect(view.getByRole("alert")).toContainText("입력 모드");
         await expect(view.getByRole("button", { name: /^재개/ })).toBeEnabled();
       }
@@ -928,6 +964,7 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
         reason_code: "ai-shell-changed", manual_fire: { request_id: requests[0].request_id, status: "cancelled" } });
       expect(JSON.stringify(snapshot)).not.toContain("review-ok-1");
       for (const view of [card, page.locator(".automation-rule")]) {
+        await openPausedTarget(view);
         await expect(view.getByRole("alert")).toContainText("셸");
         await expect(view).not.toContainText("AI가 다음 지시를 쓰는 중");
       }
@@ -964,6 +1001,7 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
         expect(JSON.stringify(snapshot)).not.toContain("review-ok-");
         expect(await matches("LINE[")).toBe(0);
         expect(await matches("SENT[")).toBe(0);
+        await openPausedTarget(peer);
         await expect(peer.getByRole("alert")).toContainText("입력 권한이 바뀌어");
         await expect(peer.getByRole("button", { name: /^재개/ })).toBeEnabled();
         return;
@@ -987,6 +1025,7 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
       }
       const moving = takeover ? runner : page;
       await moving.bringToFront();
+      await openRuleDetails(takeover ? card : peer);
       await (takeover ? card : peer).locator(".automation-target-name").click();
       if (endingSession) {
         if (recovery === "closing") {
@@ -1078,6 +1117,7 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
         }
         await runner.locator(".automation-button").click();
         for (const view of [card, peer]) {
+          await openPausedTarget(view);
           await expect(view.getByRole("alert")).toContainText(partial ? "터미널에서 입력 줄을 확인" : "입력 권한이 바뀌어");
           await expect(view).not.toContainText("AI가 다음 지시를 쓰는 중");
         }
@@ -1174,6 +1214,7 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
           await connect(page);
           // 틱이 먼저 실행됐으면 이미 요청한 답만 검토용으로 남는다.
           for (const view of [page.locator(".automation-rule"), card]) {
+            await openPausedTarget(view);
             if (calls === 0) {
               expect(target.reason_code).toBe("ai-input-changed");
               expect(target.manual_fire.status).toBe("cancelled");
@@ -1216,6 +1257,7 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
           }
           await connect(page);
           for (const view of [page.locator(".automation-rule"), card]) {
+            await openPausedTarget(view);
             if (recovery === "userInstruction") {
               await expect(view.getByRole("status").filter({ hasText: "입력줄이 바뀌어" })).toBeVisible();
               await view.getByRole("button", { name: /오래된 초안 검토/ }).press("Enter");
@@ -1703,7 +1745,7 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
       await draft.fill("보존할 미저장 초안");
       await expandRuleCard(page);
       await page.getByRole("button", { name: "편집 · 검토" }).click();
-      if (recovery !== "goal") await page.locator("#automation-name").fill("이름 수정");
+      if (recovery !== "goal" && !guarded) await page.locator("#automation-name").fill("이름 수정");
       else await page.locator("#automation-goal").fill("최신 목표");
       await page.locator('.automation-form button[type="submit"]').click();
       await expect(page.locator("#automation-goal")).toHaveCount(0);
@@ -1736,6 +1778,57 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
       await card.getByText("최신 저장 목표 검토", { exact: true }).press("Enter");
       await expect(card.locator("details[open]")).toContainText(saved.spec.writer.goal);
       expect(calls).toBe(1);
+      if (guarded) {
+        // 폼 저장으로 보호 모드가 된 규칙이다. 다시 작성한 입력은 승인 전까지 PTY에 닿지 않는다.
+        expect(saved.spec.protected).toBe(true);
+        expect(await matches("READY")).toBe(1);
+        const executions = async () => {
+          const { rules, history } = (await rpc(dir, "automation.list", {})).result;
+          return { calls, fires: rules[0].targets[0].fires,
+            events: history.filter((event: { change: string }) => event.change === "fired").length,
+            typed: await matches("LINE["), sent: await matches("SENT[") };
+        };
+        await expect(apply).toBeEnabled();
+        await apply.press("Enter");
+        await expect.poll(async () => (await current()).targets[0].pending_text).toBe("review-ok-2");
+        const waiting = (await current()).targets[0];
+        expect(waiting).toMatchObject({ phase: "paused", reason_code: "ai-approval", review_status: "pending" });
+        expect(prompts[1]).toContain("최신 목표");
+        expect(prompts[1]).not.toContain("보존할 미저장 초안");
+        // 중단된 이전 답(review-ok-1)도, 승인 전인 새 입력도 터미널에 없다.
+        const untouched = { calls: 2, fires: 0, events: 0, typed: 0, sent: 0 };
+        expect(await executions()).toEqual(untouched);
+        await expect(notice).toHaveCount(0);
+        const approved = recovery === "protectedApprove";
+        const decide = card.getByRole("button", { name: approved ? /^승인하고 전송/ : /^거절/ });
+        await expect(decide).toBeEnabled();
+        await decide.press("Enter");
+        if (approved) {
+          await expect.poll(() => matches("SENT[review-ok-2]")).toBe(1);
+          await expect.poll(async () => (await current()).targets[0].fires).toBe(1);
+          expect((await current()).targets[0]).toMatchObject({ fires: 1, last_pty_submitted: true });
+        } else await expect.poll(async () => (await current()).targets[0].review_status).toBe("rejected");
+        expect((await current()).targets[0].pending_text ?? null).toBeNull();
+        await expect(card.getByRole("button", { name: /^승인하고 전송/ })).toHaveCount(0);
+        expect(requests).toHaveLength(3);
+        expect(requests[2]).toMatchObject({
+          action: approved ? "approve" : "reject", review_id: waiting.review_id, session_id: waiting.session_id,
+        });
+        expect(outcomes).toEqual(["accepted", "accepted", "accepted"]);
+        // 소비된 검토 ID로 승인이 다시 전달돼도(응답 유실 뒤 재전달, 거절 뒤 승인) 실행하지 않는다.
+        const latest = await current();
+        const again = await rpc(dir, "automation.update", {
+          rule_id: latest.rule_id, action: "approve", session_id: waiting.session_id, review_id: waiting.review_id,
+          expected_rule_revision: latest.rule_revision,
+        });
+        expect(again.error?.details?.reason_code).toBe("automation_review_missing");
+        // 전송은 다음 엔진 틱(500ms)에 처리된다. 여러 틱이 지나도 추가 호출이나 전송이 없어야 한다.
+        await new Promise(resolve => setTimeout(resolve, 1500));
+        expect(await executions()).toEqual(approved ? { calls: 2, fires: 1, events: 1, typed: 1, sent: 1 } : untouched);
+        await expect(draft).toHaveValue("보존할 미저장 초안");
+        expect((await current()).spec).toEqual(saved.spec);
+        return;
+      }
       if (recovery !== "goal") {
         if (recovery === "cancelPending") {
           // 저장으로 취소된 호출도 공급자 응답을 기다리지 않고 정리된다.
@@ -1782,6 +1875,7 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
       await expect(card).toContainText("이전 요청을 처리 중입니다");
       await expect(send).toBeDisabled();
       const peer = page.locator(".automation-rule");
+      await openRuleDetails(peer);
       await peer.getByRole("button", { name: "전송 없이 상태 확인" }).click();
       await expect(peer).toContainText("이전 요청을 처리 중입니다");
       await expect(peer.getByRole("button", { name: /^지금 보내기/ })).toBeDisabled();
@@ -1789,9 +1883,11 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
       expect(calls).toBe(1);
       const reopen = async () => {
         await runner.reload();
+        await returnToTerminal(runner);
         await expect(runner.getByTestId("new-tab-button")).toBeVisible();
         await connect(runner);
         await expect(card).toContainText("기존 목표");
+        await openRuleDetails(card);
       };
       if (recovery === "lostCancel") {
         // 접수 응답을 잃은 뒤 다른 탭에서 중단한다. 새로 열린 PTY도 이전 요청의 대상이 아니다.
@@ -1861,11 +1957,27 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
     }
     const search = runner.getByRole("searchbox", { name: /규칙 이름/ });
     const draft = runner.locator("#automation-goal");
+    // 실행 탭이 고친 목표. 검색어 "기존 목표"에 걸리고, 다른 탭이 저장할 "새 목표"와는 다르다.
+    const ownGoal = "기존 목표 보완";
+    let ownRule = created.result.rule;
     if (recovery === "review" || recovery === "cancel") {
+      await openRuleDetails(card);
       await runner.getByRole("button", { name: "편집 · 검토" }).click();
-      await draft.fill("아직 저장하지 않은 초안");
+      await draft.fill(ownGoal);
+      // 저장하지 않은 목표로는 즉시 보낼 수 없다. 이 장치는 그대로 두고 같은 목표를 데몬에 먼저 저장한다.
+      await expect(send).toBeDisabled();
+      await expect(send).toHaveAccessibleDescription(/저장하거나 편집을 취소/);
+      const own = await rpc(dir, "automation.update", {
+        rule_id: ownRule.rule_id, spec: { ...ownRule.spec, writer: { ...ownRule.spec.writer, goal: ownGoal } },
+      });
+      expect(own.error).toBeUndefined();
+      ownRule = own.result.rule;
+      await expect(send).toBeEnabled({ timeout: 15_000 });
+      // 다른 탭도 이 목표를 읽은 뒤에 편집을 연다 — 아니면 그 탭의 저장이 편집 충돌로 거절된다.
+      await expect(page.locator(".automation-rule")).toContainText(ownGoal, { timeout: 15_000 });
       await search.fill("기존 목표");
     }
+    await openRuleDetails(page.locator(".automation-rule"));
     await page.getByRole("button", { name: "편집 · 검토" }).click();
     const goal = page.locator("#automation-goal");
     await goal.fill("새 목표");
@@ -1877,19 +1989,44 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
     const saved = (await rpc(dir, "automation.list", {})).result.rules[0];
     expect(saved.spec.writer.goal).toBe("새 목표");
     release();
+    if (recovery === "review" || recovery === "cancel") {
+      // 편집 폼의 목표가 다시 저장본과 달라졌다. 저장하지 않은 목표를 막는 같은 장치가 자동 재시도도 막으므로,
+      // 검색에서 빠진 충돌은 안내로 남고 사용자가 최신 규칙을 보거나 재시도를 취소해 정리한다.
+      const conflict = runner.locator(".automation-side [role=alert]");
+      await expect(conflict).toHaveText(/변경되어 실행하지 않았습니다.*검색 결과에 없습니다/);
+      expect(outcomes).toEqual(["REVISION_CONFLICT"]);
+      expect(saved.rule_revision).not.toBe(ownRule.rule_revision);
+      expect(requests.map(r => r.expected_rule_revision)).toEqual([ownRule.rule_revision]);
+      await expect(card).toHaveCount(0);
+      await expect(draft).toHaveValue(ownGoal);
+      await expect(search).toHaveValue("기존 목표");
+      if (recovery === "cancel") {
+        await runner.getByRole("button", { name: "재시도 취소" }).press("Enter");
+        await expect(search).toBeFocused();
+        await expect(search).toHaveValue("기존 목표");
+        await expect(card).toHaveCount(0);
+        await expect(conflict).toHaveCount(0);
+      } else {
+        await runner.getByRole("button", { name: "검색을 지우고 최신 규칙 보기" }).press("Enter");
+        await expect(search).toHaveValue("");
+        await expect(card).toBeFocused();
+        await expect(card).toHaveAccessibleDescription(/변경되어 실행하지 않았습니다/);
+        await expect(card).toContainText("새 목표");
+        // 최신 목표는 이 탭이 저장한 적 없는 목표다. 편집을 저장하거나 취소하기 전에는 다시 보낼 수 없다.
+        await expect(send).toBeDisabled();
+        await expect(send).toHaveAccessibleDescription(/저장하거나 편집을 취소/);
+      }
+      await expect(draft).toHaveValue(ownGoal);
+      expect(requests).toHaveLength(1);
+      expect(calls).toBe(0);
+      return;
+    }
     await expect.poll(() => outcomes.length).toBe(2);
     expect(outcomes).toEqual(["REVISION_CONFLICT", "accepted"]);
     await expect.poll(() => calls, { timeout: 15_000 }).toBe(1);
     expect(saved.rule_revision).not.toBe(created.result.rule.rule_revision);
     expect(requests.map(r => r.expected_rule_revision)).toEqual([created.result.rule.rule_revision, saved.rule_revision]);
     expect(requests[0].request_id).not.toBe(requests[1].request_id);
-    if (recovery === "review" || recovery === "cancel") {
-      await expect(card).toHaveCount(0);
-      await expect(draft).toHaveValue("아직 저장하지 않은 초안");
-      await expect(search).toHaveValue("기존 목표");
-      await expect(runner.locator(".automation-side [role=alert]")).toHaveCount(0);
-      return;
-    }
     await expect(card).toContainText("새 목표");
     await expect(card.getByRole("alert")).toHaveCount(0);
 
@@ -2066,6 +2203,8 @@ for (const decision of ["resume", "cancel", "remote-resume"] as const) {
       await expect.poll(() => replied).toBe(true);
       await page.locator(".automation-button").click();
       const card = page.locator(".automation-rule");
+      // 규칙 카드는 한 줄로 접혀 있다 — 터미널별 경고와 재개·취소 단추는 펼쳐야 보인다.
+      await expandRuleCard(card);
       await expect(card.getByRole("alert").filter({ hasText: "다른 터미널" })).toBeVisible();
       const phase = card.locator(".automation-target .automation-phase");
       const resume = card.getByRole("button", { name: /^재개 · 다음 조건부터/ });
@@ -2076,6 +2215,7 @@ for (const decision of ["resume", "cancel", "remote-resume"] as const) {
       const action = decision === "resume" ? resume : cancel;
       const peer = decision === "remote-resume" ? null
         : await openControlTab(await context.newPage(), dir, session_id, address.port);
+      if (peer) await expandRuleCard(peer.card); // 다른 탭의 카드도 접힌 채로 열린다.
       if (peer) await expect(peer.card.getByRole("button", { name: /^이번 실행 취소/ })).toBeEnabled();
       if (peer) await page.bringToFront();
       await action.focus();
@@ -2278,6 +2418,7 @@ async function reloadPendingReview(page: PlaywrightTestArgs["page"], id: string,
     });
   }, { port, stale });
   await page.reload();
+  await returnToTerminal(page);
   await bindFocused(page, id);
   await page.locator(".automation-button").click();
   await expect(page.locator(".automation-rule")).toHaveCount(0);

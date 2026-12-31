@@ -16,7 +16,7 @@ import { useShallow } from "zustand/react/shallow";
 import { withoutStatusGlyph as stripStatusGlyph } from "./osc";
 import { useController } from "../../app/controllerContext";
 import { formatCores, formatGiB } from "../monitor/format";
-import { exitReasonText, isAbnormalExit, panePhaseText } from "../monitor/statusStrings";
+import { exitReasonText, isAbnormalExit, paneConnectionText, panePhaseText } from "../monitor/statusStrings";
 import { listLeaves, PANE_HEADER_PX } from "./splitTree";
 import { ActionMenu, actionMenuPosition, type ActionMenuItem } from "../../app/ActionMenu";
 import { startLayoutDrag } from "../../app/layoutDragSession";
@@ -36,6 +36,8 @@ import {
 } from "./agentNames";
 import { activitySessionKey, useTerminalActivity, sessionLastOutputAt } from "./activity";
 import { useInputHealth } from "./inputHealth";
+import { BroadcastHoldBadge } from "./BroadcastHoldBadge";
+import { useAgentSlotNotice } from "./LaunchStampBadge";
 import { elapsedPhrase, showsLastOutput, staleClass, useNow } from "./lastOutput";
 import { agentModelLabel, isAgentModelProvisional } from "./agentModel";
 import { panesAwaitingResume, resumeCommand, sessionDisplayLabel, type AgentResumeInfo } from "../agentSessions/types";
@@ -204,8 +206,7 @@ export const TerminalPane = memo(function TerminalPane({ leafId, maximizedOf }: 
 
   if (!pane) return <section className="terminal-pane pane-empty" />;
 
-  const phaseLabel = pane.phase === "replaying" && pane.recoveringTransport ? t("terminal.overlay.reconnecting")
-    : pane.phase === "detached" && pane.error ? pane.error : panePhaseText(pane.phase);
+  const phaseLabel = paneConnectionText(pane) ?? panePhaseText(pane.phase);
   const onFocus = () => {
     useWorkbenchStore.getState().focusPane(leafId);
     // 사용자가 이 pane을 보고 있다 — 패턴 배지를 끈다(W3-5).
@@ -356,7 +357,8 @@ export const TerminalPane = memo(function TerminalPane({ leafId, maximizedOf }: 
             {t(`summary.status.${summary.status}`)}
           </button>
         ) : null}
-        {pane.agent ? <AgentBadge agent={pane.agent} /> : null}
+        {/* 데몬이 그 CLI를 확인하기 전(launch_stamp)에는 AI 배지 대신 "확인 중"만 보인다 — 같은 알림 영역이 차례로 싣는다. */}
+        <AgentBadge agent={pane.agent} pane={pane} />
         {/* 사용량 한도 카운트다운(statusLine 관찰값 — 세션별). live에서만:
             끝난 세션의 한도는 더 의미가 없다. */}
         {hasUsageLimit() ? (
@@ -382,6 +384,7 @@ export const TerminalPane = memo(function TerminalPane({ leafId, maximizedOf }: 
         <FlowPausedBadge leafId={leafId} />
         <ReliefBadges pane={pane} />
         <InputHealthBadges pane={pane} />
+        <BroadcastHoldBadge pane={pane} />
         <GuardWarningBadge pane={pane} />
         {pane.replayTrimmedBytes ? (
           <span
@@ -781,7 +784,11 @@ function AgentActivityMarker({ agent, outputActive, reported }: { agent: AgentSt
  * 감지된 에이전트 배지(04-ui §5): 이름 뒤에 세션 표시(이름 또는 짧은 id)를
  * 붙이고, 툴팁에 전체 세션 id와 그 CLI의 재개 명령을 담는다.
  */
-function AgentBadge({ agent }: { agent: AgentStatus }): JSX.Element {
+function AgentBadge({ agent, pane }: { agent: AgentStatus | null | undefined; pane: PaneMeta }): JSX.Element {
+  // 이 알림 영역은 AI가 확인되기 전부터 같은 요소로 있다(비어 있거나 "확인 중"만 싣는다) — 낭독기는 이미 있는 영역의
+  // 변화를 읽고, 글과 함께 새로 생긴 영역은 읽지 않을 수 있다.
+  const notice = useAgentSlotNotice(pane);
+  if (!agent) return <span className="pane-launch-stamp-live" role="status">{notice}</span>;
   const session = agentSessionBadgeLabel(agent);
   // 현재 모델·effort(/model·/effort 즉시 반영). 잠정값은 흐리게 구분한다.
   // mcode는 pane·탭 제목 라벨(paneStatusLabel)이 모델·effort를 싣는다 — 화면 상태줄이

@@ -194,8 +194,10 @@ impl MissionService {
         let mut changes = Vec::new();
         let mut intents = Vec::new();
         for run in snapshot.runs.iter().filter(|r| r.holds_execution_slot()) {
-            let (next, intent) = super::outbox::prepare_cancel(run, &now);
+            let (next, released, intent) =
+                super::outbox::prepare_cancel(run, &snapshot.workspaces, &now);
             changes.push(Entity::Run(Box::new(next)));
+            changes.extend(released);
             intents.extend(intent);
         }
         for task in snapshot.tasks.iter().filter(|t| !t.state.is_terminal()) {

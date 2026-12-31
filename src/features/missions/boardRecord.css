@@ -1,0 +1,245 @@
+/* Size the record against the space left after the team list and terminal splits. */
+[data-board-record] {
+  container: board-record / inline-size;
+  --record-edge: color-mix(in srgb, var(--accent) 12%, var(--border));
+}
+[data-board-record] .mission-board-back {
+  color: var(--accent);
+  font-weight: 600;
+}
+[data-board-record] .mission-detail-header {
+  padding: 10px;
+  gap: 8px;
+  background: var(--bg);
+}
+[data-board-record] .mission-detail-header > * { flex-shrink: 0; }
+.board-record-summary {
+  --signal: #bfcee9;
+  display: grid;
+  grid-template-columns: clamp(90px, 17cqi, 148px) minmax(0, 1fr);
+  align-items: center;
+  gap: 12px;
+  padding: 8px 12px 8px 8px;
+  background: linear-gradient(115deg, #1e3454, #15233b);
+  color: #f2f6ff;
+  border: 1px solid #3a5072;
+  border-radius: 13px;
+  box-shadow: inset 0 1px #ffffff12, 0 3px 0 #101e3533;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.board-record-summary:is([data-state=running], [data-state=succeeded]) { --signal: #67efd0; }
+.board-record-summary:is([data-state=failed], [data-state=blocked], [data-state=interrupted]) { --signal: #ffaaa1; }
+.board-record-summary:is([data-state=ready], [data-state=planned], [data-state=saving],
+  [data-state=awaiting_input], [data-state=awaiting_review]) { --signal: #ffd485; }
+.board-record-summary .board-record-seat {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  place-items: center;
+  align-self: stretch;
+  padding: 2px;
+  color: var(--signal);
+  border-radius: 8px;
+}
+.board-record-seat svg[viewBox] { width: 100%; }
+.board-record-seat b {
+  position: absolute;
+  top: 4px;
+  left: 4px;
+  border-radius: 5px;
+  padding: 2px 5px;
+  font-size: 12px;
+  background: #101e35;
+}
+.board-record-info { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; min-width: 0; }
+.board-record-info .mission-detail-title-row { gap: 5px 10px; }
+.board-record-info .mission-detail-title { font-size: 16px; line-height: 1.45; }
+.board-record-info .mission-detail-title:focus-visible { outline: 2px solid #8cd3ff; }
+.board-record-info .mission-detail-title-row .mission-task-state-label {
+  color: var(--signal);
+  white-space: normal;
+}
+.board-record-info .mission-detail-meta { line-height: 1.5; gap: 4px 14px; }
+.board-record-info :is(.muted, .mission-detail-meta dt, .mission-info-icon) { color: #bdcde5; }
+.board-record-info .mission-detail-meta dd { color: #f2f6ff; font-weight: 600; }
+[data-board-record] .mission-detail-tabs {
+  align-items: center;
+  overflow-x: auto;
+  padding: 5px 10px;
+  gap: 4px;
+}
+[data-board-record] .mission-detail-tab {
+  white-space: nowrap;
+  border-radius: 7px;
+  padding: 7px 12px;
+}
+[data-board-record] .mission-detail-tab.active {
+  background: color-mix(in srgb, var(--accent) 13%, var(--bg));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 45%, transparent);
+  color: var(--accent);
+  font-weight: 650;
+}
+[data-board-record] .mission-detail-body { min-width: 0; }
+[data-board-record] .mission-detail-section-title {
+  margin-block: 12px 6px;
+  font-size: 14px;
+  color: var(--fg);
+}
+[data-board-record] :is(.mission-verification-list, .mission-changes-list) {
+  font-size: 13px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+  border-radius: 10px;
+  background: var(--bg-panel);
+  border: 1px solid var(--record-edge);
+  gap: 0;
+}
+[data-board-record] :is(.mission-verification-list, .mission-changes-list) li { padding: 7px 12px; }
+[data-board-record] :is(.mission-verification-list, .mission-changes-list) li + li {
+  border-top: 1px solid var(--border);
+}
+[data-board-record] :is(.mission-detail-body, [role=tabpanel]) > button[aria-expanded] {
+  align-self: flex-start;
+  margin-bottom: 6px;
+}
+[data-board-record] .orchestration-result {
+  border: 1px solid var(--record-edge);
+  border-radius: 8px;
+  padding: 12px;
+  background: var(--bg-panel);
+  line-height: 1.6;
+}
+[data-board-record] .mission-activity-filters {
+  padding: 2px 2px 6px;
+  border-bottom: 0;
+  gap: 5px;
+}
+[data-board-record] [data-activity-filter] {
+  border-radius: 7px;
+  background: var(--bg-panel);
+  border-color: var(--border);
+}
+[data-board-record] [data-activity-filter]:hover { border-color: var(--accent); }
+[data-board-record] [data-activity-filter] span { font-weight: 700; }
+[data-board-record] [data-activity-filter=highlights] { color: var(--accent); }
+
+/* A single reading column with raised event labels along the activity timeline. */
+[data-board-record] .mission-activity[data-reading] .mission-activity-log {
+  margin: 0;
+  padding: clamp(12px, 2cqi, 24px);
+  border: 1px solid var(--record-edge);
+  border-radius: 12px;
+  line-height: 1.8;
+  background: var(--bg-panel);
+  user-select: text;
+}
+[data-board-record] .activity-reader {
+  max-width: 50rem;
+  padding-inline-start: 20px;
+  background: linear-gradient(var(--record-edge), var(--record-edge)) 6px 0 / 2px 100% no-repeat;
+}
+[data-board-record] .activity-reader [data-reading-row=heading] { color: var(--accent); }
+[data-board-record] .activity-reader :is([data-reading-row=prose], [data-reading-row=heading]) {
+  position: relative;
+  word-break: keep-all;
+}
+[data-board-record] .activity-reader :is([data-reading-row=heading], [data-reading-row=prose]:first-child,
+  :is([data-reading-row=event], [data-reading-row=problem], [data-reading-row=space]) + [data-reading-row=prose])::before {
+  content: "";
+  position: absolute;
+  left: -17px;
+  top: 0.9em;
+  transform: translateY(-50%);
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 3px var(--bg-panel);
+}
+[data-board-record] .activity-reader :is([data-reading-row=event], [data-reading-row=problem]) {
+  --event-color: var(--accent);
+  position: relative;
+  margin-block: 8px;
+  padding: 7px 10px;
+  background: color-mix(in srgb, var(--event-color) 5%, var(--bg));
+  border: 1px solid color-mix(in srgb, var(--event-color) 23%, var(--border));
+  border-radius: 8px;
+  box-shadow: 0 2px 0 color-mix(in srgb, var(--event-color) 9%, transparent);
+}
+[data-board-record] .activity-reader [data-event-kind^=review] { --event-color: var(--warn); }
+[data-board-record] .activity-reader [data-event-kind=files] { --event-color: var(--ok); }
+[data-board-record] .activity-reader [data-reading-row=problem] { --event-color: var(--danger); }
+[data-board-record] .activity-reader .mission-activity-context { --event-color: var(--fg-muted); }
+[data-board-record] .activity-reader [data-current-issue] {
+  outline: 2px solid var(--danger);
+  background: color-mix(in srgb, var(--danger) 14%, var(--bg));
+}
+[data-board-record] .activity-reader [data-reading-row] > strong {
+  display: inline-block;
+  margin-inline-end: 4px;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--event-color) 12%, transparent);
+  color: var(--event-color);
+  font-family: inherit;
+}
+[data-board-record] .activity-reader :is([data-reading-row=event], [data-reading-row=problem])::before {
+  content: "";
+  position: absolute;
+  top: 12px;
+  left: -20px;
+  width: 12px;
+  height: 14px;
+  background: conic-gradient(from 60deg, #0004 120deg, #0001 120deg 240deg, #fff3 240deg), var(--event-color);
+  clip-path: polygon(50% 0, 100% 25%, 100% 75%, 50% 100%, 0 75%, 0 25%);
+}
+
+/* Keep controls and notices scrollable without reducing the log height. */
+@container board-record (min-width: 960px) {
+  [data-board-record] .mission-detail {
+    display: grid;
+    grid-template-columns: clamp(292px, 30cqi, 368px) minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+    flex-basis: 0;
+  }
+  [data-board-record] .mission-detail-header {
+    grid-row: 1 / -1;
+    max-height: none;
+    border: 0;
+    border-inline-end: 1px solid var(--border);
+    gap: 12px;
+    padding: 12px;
+  }
+  .board-record-summary { grid-template-columns: minmax(0, 1fr); padding: 10px; }
+  .board-record-seat svg[viewBox] { max-width: 200px; }
+  .board-record-seat b { padding: 3px 8px; font-size: 14px; }
+  .board-record-info .mission-detail-meta { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0; }
+  .board-record-info .mission-detail-meta > div {
+    padding-block: 6px;
+    border-top: 1px solid #bbd4f524;
+  }
+  .board-record-info .mission-detail-meta dd { margin-inline-start: auto; text-align: end; }
+  [data-board-record] .mission-detail-body { grid-column: 2; grid-row: 2; }
+  [data-board-record] .mission-detail-header + .mission-detail-body { grid-row: 1 / -1; }
+}
+@container board-record (max-width: 760px) {
+  .mission-workspace [data-board-record] .mission-detail-header { max-height: 40%; }
+  [data-board-record] .mission-activity-search { flex-basis: 8rem; max-width: none; }
+  [data-board-record] .mission-activity-tools:not(:empty) {
+    display: flex;
+    align-items: center;
+    flex: 1 1 100%;
+    overflow-x: auto;
+    gap: 5px;
+    padding: 3px;
+  }
+}
+@container board-record (max-width: 520px) {
+  [data-board-record] .mission-detail-header { padding: 6px; }
+  .board-record-summary { grid-template-columns: 72px minmax(0, 1fr); gap: 8px; }
+  .board-record-seat b { top: 1px; left: 1px; font-size: 11px; }
+  .board-record-info .mission-detail-title { font-size: 14px; }
+  [data-board-record] .mission-detail-tab { padding: 5px 8px; }
+  [data-board-record] .mission-activity[data-reading] .mission-activity-log { padding: 10px 8px; }
+}

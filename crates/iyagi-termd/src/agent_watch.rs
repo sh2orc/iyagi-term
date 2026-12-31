@@ -234,6 +234,19 @@ pub fn stamp_command_agent(
     argv: &[String],
     pid: u32,
 ) {
+    stamp_launch(state, workload_id, program, argv, pid, true);
+}
+
+/// `confirmed`가 아니면 명령만 보고 한 임시 식별이다: `agent`가 아니라 `launch_stamp`에 적어 화면에만
+/// 알리고, 감시가 그 CLI를 트리에서 보면 `agent`로 옮긴다.
+fn stamp_launch(
+    state: &Arc<DaemonState>,
+    workload_id: &WorkloadId,
+    program: &str,
+    argv: &[String],
+    pid: u32,
+    confirmed: bool,
+) {
     let Some(agent) = detect_agent_in_command(program, argv) else {
         return;
     };
@@ -243,8 +256,13 @@ pub fn stamp_command_agent(
     };
     let (cwd, pty_session_id) = {
         let mut guard = entry.lock().unwrap_or_else(|p| p.into_inner());
-        if guard.agent.as_ref().is_none_or(|a| a.agent != agent) {
-            guard.agent = Some(AgentStatus {
+        let slot = if confirmed {
+            &mut guard.agent
+        } else {
+            &mut guard.launch_stamp
+        };
+        if slot.as_ref().is_none_or(|a| a.agent != agent) {
+            *slot = Some(AgentStatus {
                 agent: agent.to_string(),
                 pid,
                 detected_at_ms: state.now_ms(),
@@ -280,6 +298,45 @@ pub fn stamp_command_agent(
             },
         );
     }
+}
+
+/// 실행이 찍어 둔 대화를 감시가 트리에서 확인해 주기를 기다리는 시간. 지나도록 그 에이전트가 안
+/// 보이면 전과 같이 배지를 내린다.
+const LAUNCH_STAMP_GRACE_MS: u64 = 10_000;
+
+/// 셸 실행: 이어 받을 대화를 명령에 적어 보냈으면(`--resume <id>` 등) 실행 시점에 그 대화를 찍고
+/// 찍었는지 돌려준다. 감시 루프는 CLI가 자기 세션 파일을 쓴 뒤에야 id를 알아내므로, 그 몇 초 사이에
+/// 새로고침한 화면이 같은 대화를 한 번 더 띄웠다. 터미널 UI의 `env -u` 런처는 벗기고 본다. id를 적지
+/// 않은 실행(일반 셸·새 대화)은 찍지 않는다 — 전과 같이 감시 루프가 본 것만 싣는다.
+///
+/// 명령만 보고 한 임시 식별이다. 요약(스냅샷·통지)에만 싣고 데몬 안에서는 AI 터미널로 보지 않는다 —
+/// 이름만 같은 프로그램에 자동 입력이 가지 않게. 감시가 그 CLI를 트리에서 보면 그때 AI 터미널이 된다.
+pub fn stamp_shell_resume(
+    state: &Arc<DaemonState>,
+    workload_id: &WorkloadId,
+    program: &str,
+    argv: &[String],
+    pid: u32,
+) -> bool {
+    let (program, argv) = agent_session::strip_env_launcher(program, argv);
+    let resumes = detect_agent_in_command(&program, &argv)
+        .is_some_and(|agent| session_id_from_argv(agent, &argv).is_some());
+    if resumes {
+        stamp_launch(state, workload_id, &program, &argv, pid, false);
+    }
+    resumes
+}
+
+/// 방금 찍은 대화의 CLI가 아직 제 모습(실행 파일 이름·프로세스 제목)을 갖추지 못해 트리에서 안 보일
+/// 뿐인가. [`LAUNCH_STAMP_GRACE_MS`] 동안은 그렇게 본다.
+fn launch_stamp_pending(state: &Arc<DaemonState>, workload_id: &WorkloadId, now: u64) -> bool {
+    state.workload_entry(workload_id).is_some_and(|entry| {
+        let guard = entry.lock().unwrap_or_else(|p| p.into_inner());
+        guard
+            .launch_stamp
+            .as_ref()
+            .is_some_and(|stamp| now.saturating_sub(stamp.detected_at_ms) < LAUNCH_STAMP_GRACE_MS)
+    })
 }
 
 /// 감시 루프: 1초마다 살아 있는 셸 세션의 트리를 훑고 변화가 있을 때만
@@ -569,6 +626,10 @@ fn tick(
         });
 
         let Some((agent, pid)) = detected else {
+            // 실행이 방금 찍은 대화는 감시가 그 CLI를 한 번 보기 전까지 내리지 않는다.
+            if launch_stamp_pending(state, &workload_id, now) {
+                continue;
+            }
             // 에이전트가 사라졌다: 배지를 내리고 세션을 닫는다.
             if let Some(previous) = watched.remove(&workload_id) {
                 if previous.persisted.is_some() {
@@ -638,6 +699,8 @@ fn tick(
         };
         let (broadcast, persist) = {
             let mut guard = entry.lock().unwrap_or_else(|p| p.into_inner());
+            // 감시가 CLI를 봤다: 임시 식별은 여기서 끝난다(같은 에이전트면 아래에서 대화를 넘겨받는다).
+            let stamp = guard.launch_stamp.take();
             let previous = guard.agent.as_ref();
             let mut status = AgentStatus {
                 agent: agent.clone(),
@@ -667,9 +730,16 @@ fn tick(
                 // 버렸다는 뜻이고(RESOLVE_FAILURE_LIMIT), 다시 실으면 버린
                 // 의미가 없다.
                 None => {
-                    if let Some(previous) = previous.filter(|p| {
-                        p.agent == agent && p.pid == pid && !observed_source(p.session_source)
-                    }) {
+                    // 실행이 찍어 둔 대화는 감시가 처음 본 그 CLI에 넘겨준다(런처가 띄운 다른 pid여도).
+                    let stamp = stamp
+                        .as_ref()
+                        .filter(|s| previous.is_none() && s.agent == agent);
+                    if let Some(previous) = previous
+                        .filter(|p| {
+                            p.agent == agent && p.pid == pid && !observed_source(p.session_source)
+                        })
+                        .or(stamp)
+                    {
                         status.session_id = previous.session_id.clone();
                         status.session_name = previous.session_name.clone();
                         status.session_source = previous.session_source;
@@ -805,7 +875,9 @@ fn clear_agent_status(state: &Arc<DaemonState>, workload_id: &WorkloadId) {
     };
     let cleared = {
         let mut guard = entry.lock().unwrap_or_else(|p| p.into_inner());
-        guard.agent.take().is_some()
+        // 확인을 기다리던 임시 식별도 함께 내린다.
+        let stamp = guard.launch_stamp.take();
+        guard.agent.take().or(stamp).is_some()
     };
     if cleared {
         state.workload_state_changed(workload_id);

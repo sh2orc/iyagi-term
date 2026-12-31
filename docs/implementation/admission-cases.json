@@ -19,7 +19,13 @@
     {"id": "too-many-slots", "set": {"new": {"reservation_bytes": 2147483648, "cpu_slots": 5}}, "expected": "RESOURCE_UNSCHEDULABLE"},
     {"id": "critical", "set": {"pressure": "CRITICAL"}, "expected": "WAIT_HOST_PRESSURE"},
     {"id": "warning-enough-room", "set": {"pressure": "WARNING"}, "expected": "ADMIT"},
-    {"id": "concurrency", "set": {"running": [
+    {"id": "concurrency", "set": {"total_bytes": 68719476736, "available_bytes": 51539607552, "logical_cpus": 32, "running": [
+      {"reservation_bytes": 2147483648, "resident_bytes": 1073741824, "cpu_slots": 1},
+      {"reservation_bytes": 2147483648, "resident_bytes": 1073741824, "cpu_slots": 1},
+      {"reservation_bytes": 2147483648, "resident_bytes": 1073741824, "cpu_slots": 1},
+      {"reservation_bytes": 2147483648, "resident_bytes": 1073741824, "cpu_slots": 1},
+      {"reservation_bytes": 2147483648, "resident_bytes": 1073741824, "cpu_slots": 1},
+      {"reservation_bytes": 2147483648, "resident_bytes": 1073741824, "cpu_slots": 1},
       {"reservation_bytes": 2147483648, "resident_bytes": 1073741824, "cpu_slots": 1},
       {"reservation_bytes": 2147483648, "resident_bytes": 1073741824, "cpu_slots": 1}
     ]}, "expected": "WAIT_CONCURRENCY"},

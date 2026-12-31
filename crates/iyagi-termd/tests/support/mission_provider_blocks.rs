@@ -568,3 +568,158 @@ fn automatic_technical_block_replans_once_and_reaches_verified_acceptance() {
     }));
     actor.shutdown();
 }
+
+fn writer(
+    key: &str,
+    paths: Value,
+    depends_on: Value,
+    replaces: Value,
+    ctx: &Value,
+) -> ProviderTaskSpec {
+    serde_json::from_value(json!({
+        "local_key":key, "title":key, "kind":"implement", "role":"builder", "required":true,
+        "parent_key":null, "depends_on_keys":depends_on, "objective_text":key,
+        "requirement_ids":[ctx["requirements"][0]["id"]], "input_artifact_ids":[], "allowed_paths":paths,
+        "expected_outputs":["patch"], "verification_ids":[], "specialty":null, "binding_id":null,
+        "replacement_of":replaces
+    }))
+    .unwrap()
+}
+
+fn plan(ctx: &Value, tasks: Vec<ProviderTaskSpec>, retire: Vec<Value>) -> Arc<dyn AgentAdapter> {
+    scripted(script(ProviderResult::Plan {
+        based_on_plan_revision: ctx["plan_revision"].as_u64().unwrap() as u32,
+        tasks,
+        retire_task_ids: serde_json::from_value(json!(retire)).unwrap(),
+        rationale_text: "Divide the work.".into(),
+    }))
+}
+
+fn split() -> Arc<dyn AgentAdapter> {
+    scripted(script(ProviderResult::Blocked {
+        code: "task_split".into(),
+        report_text: "api.txt and ui.txt can be written at the same time.".into(),
+    }))
+}
+
+#[test]
+fn a_writer_divides_its_task_and_the_parts_are_merged() {
+    let rig = Rig::new(
+        true,
+        &[
+            "ls-files",
+            "--error-unmatch",
+            "api.txt",
+            "ui.txt",
+            "notes.txt",
+        ],
+    );
+    let normal = factory(Arc::new(Mutex::new(vec![])));
+    let mut actor = rig.actor(Arc::new(move |run| {
+        let ctx = context(run);
+        if ctx["task_kind"] == "implement" && ctx["objective"] == "big" {
+            assert!(run
+                .prompt_stdin
+                .contains("return blocked with code task_split"));
+            return Ok(split());
+        }
+        if ctx["task_kind"] != "plan" {
+            return normal(run);
+        }
+        if ctx["plan_revision"] == 0 {
+            let big = writer(
+                "big",
+                json!(["api.txt", "ui.txt"]),
+                json!([]),
+                Value::Null,
+                &ctx,
+            );
+            let notes = writer(
+                "notes",
+                json!(["notes.txt"]),
+                json!(["big"]),
+                Value::Null,
+                &ctx,
+            );
+            return Ok(plan(&ctx, vec![big, notes], vec![]));
+        }
+        let objective: Value = serde_json::from_str(ctx["objective"].as_str().unwrap()).unwrap();
+        assert_eq!(objective["code"], "task_split");
+        assert!(objective["instruction"]
+            .as_str()
+            .unwrap()
+            .contains("one task per part"));
+        let old = &objective["blocked_task_id"];
+        let notes = ctx["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["title"] == "notes");
+        let notes = &notes.unwrap()["id"];
+        Ok(plan(
+            &ctx,
+            vec![
+                writer("api", json!(["api.txt"]), json!([]), old.clone(), &ctx),
+                writer("ui", json!(["ui.txt"]), json!([]), old.clone(), &ctx),
+                writer(
+                    "notes",
+                    json!(["notes.txt"]),
+                    json!(["api", "ui"]),
+                    notes.clone(),
+                    &ctx,
+                ),
+            ],
+            vec![old.clone(), notes.clone()],
+        ))
+    }));
+    rig.tick_until(&mut actor, |s| s.mission.phase == Phase::AwaitingAcceptance);
+    let snapshot = rig.snapshot();
+    assert_eq!(snapshot.mission.open_decision_count, 0);
+    assert!(!snapshot.decisions.iter().any(is_blocked_decision));
+    let done = |title: &str| {
+        snapshot.tasks.iter().any(|t| {
+            t.title == title && t.replacement_of.is_some() && t.state == TaskState::Succeeded
+        })
+    };
+    assert!(done("api") && done("ui") && done("notes"));
+    assert!(
+        snapshot.tasks.iter().all(|t| t.repair_cycle == 0),
+        "dividing work spends no repair cycle"
+    );
+    actor.shutdown();
+}
+
+#[test]
+fn a_task_that_never_stops_dividing_reaches_the_user() {
+    let rig = Rig::new(true, &["status", "--porcelain"]);
+    let prompts = Arc::new(Mutex::new(vec![]));
+    let seen = prompts.clone();
+    let mut actor = rig.actor(Arc::new(move |run| {
+        let ctx = context(run);
+        if ctx["task_kind"] != "plan" {
+            let offered = run
+                .prompt_stdin
+                .contains("return blocked with code task_split");
+            seen.lock().unwrap().push(offered);
+            return Ok(split());
+        }
+        let old = serde_json::from_str::<Value>(ctx["objective"].as_str().unwrap())
+            .map_or(Value::Null, |objective| {
+                objective["blocked_task_id"].clone()
+            });
+        let retire = if old.is_null() {
+            vec![]
+        } else {
+            vec![old.clone()]
+        };
+        let same = writer("same", json!(["api.txt", "ui.txt"]), json!([]), old, &ctx);
+        Ok(plan(&ctx, vec![same], retire))
+    }));
+    rig.tick_until(&mut actor, |s| s.decisions.iter().any(is_blocked_decision));
+    assert_eq!(
+        *prompts.lock().unwrap(),
+        [true, true, true, false],
+        "three divisions, then the offer ends and the user decides"
+    );
+    actor.shutdown();
+}

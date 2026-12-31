@@ -15,6 +15,23 @@ export function isRedactedGoal(goal?: string): boolean {
   return goal?.trim() === "[redacted]";
 }
 
+// The daemon's fixed keychain-failure sentences (writer.rs `key_read_failed`) say "API key" and
+// "credential" as plain words and carry no value. Only an exact match is kept, so the screen can
+// name the cause instead of showing "[redacted]".
+const KEY_STORE_FAILURE = /^(?:the saved API key could not be read from the OS credential store|the OS credential store is unavailable, so the API key cannot be saved or read) \(credential_[a-z]+(?: -?\d+)?\)$/;
+// The reason inside the daemon's "asked to wait" sentence is written by the model, and it often names what is
+// missing ("needs the database password"). When it trips the mask, only the reason is hidden: the fixed words
+// around it tell the user the AI is waiting for them, and carry nothing of the model's text.
+const HOLD = /^(the AI asked to wait for the user \()(.+)(\) — asking again later)$/;
+
+/** What a failure detail may show: itself, the hold sentence with its reason hidden, or "[redacted]". */
+export function detailText(value: string): string {
+  const sentence = value.trim();
+  if (KEY_STORE_FAILURE.test(sentence)) return value;
+  const hold = HOLD.exec(sentence);
+  return hold && auditText(hold[2]) === "[redacted]" ? `${hold[1]}[redacted]${hold[3]}` : auditText(value);
+}
+
 export function maskEntry(entry: Entry): Entry {
   if (entry.audit && ((entry.audit.feedback != null && !feedbackOptions.some(reason => reason === entry.audit?.feedback))
     || (entry.audit.duplicate != null && typeof entry.audit.duplicate !== "boolean"))) {
@@ -31,8 +48,8 @@ export function maskEntry(entry: Entry): Entry {
     entry = { ...entry, audit: { ...entry.audit, safety: undefined } };
   }
   if (hidden) entry = { ...entry, text: null, detail: null };
-  const mask = (value?: string | null) => value && (entry.reason_code === "secret-prompt" ? "[redacted]" : auditText(value));
-  const name = mask(entry.name), text = mask(entry.text), detail = mask(entry.detail);
+  const mask = (value?: string | null, read = auditText) => value && (entry.reason_code === "secret-prompt" ? "[redacted]" : read(value));
+  const name = mask(entry.name), text = mask(entry.text), detail = mask(entry.detail, detailText);
   return name === entry.name && text === entry.text && detail === entry.detail ? entry : { ...entry, name, text, detail };
 }
 
@@ -54,11 +71,11 @@ export function maskReview(rule: AutomationRule): AutomationRule {
     }
     // The provider's explanation can mention a key without including a value.
     // Inspect the remaining diagnostic as well, including any trailing fields.
-    if (target.detail && auditText(target.detail.replace(/invalid api key provided for this organization/gi, "")) === "[redacted]") {
-      changed = true;
-      return { ...target, detail: "[redacted]" };
-    }
-    return target;
+    const detail = target.detail?.replace(/invalid api key provided for this organization/gi, "");
+    const shown = detail ? detailText(detail) : detail;
+    if (shown === detail) return target;
+    changed = true;
+    return { ...target, detail: shown };
   });
   return changed ? { ...rule, targets } : rule;
 }

@@ -1,4 +1,4 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type KeyboardEvent } from "react";
 import defaults from "../../../docs/orchestration/defaults.json";
 import { confirmationKeys, dismissConfirmation, showConfirmation } from "../../app/dialogFocus";
 import type { ArtifactRef } from "../../generated/ArtifactRef";
@@ -8,6 +8,9 @@ import { useI18n } from "../../i18n";
 import { getMissionClient, subscribeMissionClient } from "./clientAccess";
 import { roleLabel } from "./labels";
 import { readVerifiedText } from "./verifiedArtifact";
+
+// 누르고 있는 Enter의 반복은 받지 않는다: 창을 연 Enter가 초점을 받은 닫기를 누르고, 초점이 돌아온 단추가 창을 다시 열었다.
+const ignoreHeldEnter = (event: KeyboardEvent) => { if (event.key === "Enter" && event.repeat) event.preventDefault(); };
 
 /** Inspect the mission snapshot, including roles that have no task yet. */
 export function RoleInstructions({ mission, currentRole }: { mission: Mission; currentRole?: Role | null }) {
@@ -30,12 +33,12 @@ export function RoleInstructions({ mission, currentRole }: { mission: Mission; c
   if (!entries?.length || mission.state === "draft") return null;
   const close = () => select(null);
   return <>
-    <button ref={opener} type="button" aria-haspopup="dialog" data-testid="role-instructions"
+    <button ref={opener} type="button" aria-haspopup="dialog" data-testid="role-instructions" onKeyDown={ignoreHeldEnter}
       onClick={() => select((entries.find(item => item.role === currentRole) ?? entries[0]).role)}>
       {t("missions.instructions.open", { count: entries.length })}
     </button>
     {active && <dialog ref={dialog} className="mission-instructions" aria-labelledby={id}
-      aria-describedby={id + "-description"} {...confirmationKeys(close)}>
+      aria-describedby={id + "-description"} {...confirmationKeys(close)} onKeyDownCapture={ignoreHeldEnter}>
       <header>
         <h3 id={id}>{t("missions.instructions.title")}</h3>
         <button type="button" aria-keyshortcuts="Escape" onClick={close}>{t("missions.common.close")}</button>

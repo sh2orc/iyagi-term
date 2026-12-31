@@ -91,6 +91,7 @@ import {
   endTimeText,
   phraseError,
   holdNeedsAttention,
+  interruptionToken,
   isLiveRule,
   matchingRule,
   outgoingFullText,
@@ -101,6 +102,7 @@ import {
   scheduledQuotaRetryAt,
   specCommitsEnabled,
   specFullAccess,
+  targetLostInput,
   targetNeedsAttention,
   triggerSummary,
   UNIT_MS,
@@ -109,16 +111,21 @@ import {
 import {
   defaultForm,
   defaultTriggerForAgents,
+  endedRuleHasTargets,
   endPreset,
   formFromRule,
   formHasDraft,
   groupByTab,
   liveTerminals,
+  namedTerminals,
+  targetTerminals,
   nextLocalHour,
   onceFireTime,
   oncePlan,
   oncePreset,
   repeatedLocalTime,
+  restartableRules,
+  restartedSpec,
   ruleFormError,
   resumedSessions,
   specFromForm,
@@ -130,8 +137,10 @@ import {
   type LiveTerminal,
   type TextMode,
 } from "./automationForm";
+import { createQuietWorkbenchSelector } from "./quietPanes";
+import { closedTerminalName } from "../notifications/terminalNames";
 import { HandoffModelSettings } from "../terminal/HandoffModelFields";
-import { automationConnectionGuard, changeRuleStatus, confirmProviderPause, fieldMutationFor, fireUnreceivedTargets, forgetFailureNotices, invalidateRuleReads, isUnknownMethod, pauseAllActiveRules, resumeAllPausedRules, pauseRules, pollAutomation, pollAutomationIfCurrent, refreshReviewIfCurrent, regenerateReview, resolveInterruptedTurn, retryTarget, reviewRequestFor, rulesBeforeCreate, submitReview, useAutomationStore, type AutomationReviewDraft, type CachedTarget } from "./automationStore";
+import { automationConnectionGuard, changeRuleStatus, confirmProviderPause, fieldMutationFor, fireUnreceivedTargets, forgetFailureNotices, forgetResumeFailure, invalidateRuleReads, isUnknownMethod, pauseAllActiveRules, resumeAllPausedRules, restartEndedRules, pauseRules, pollAutomation, pollAutomationIfCurrent, refreshReviewIfCurrent, regenerateReview, resolveInterruptedTurn, retryTarget, reviewRequestFor, rulesBeforeCreate, submitReview, useAutomationStore, type AutomationReviewDraft, type CachedTarget } from "./automationStore";
 import { copyText } from "../copyText";
 import { isAutomationDraftStale } from "./draftFreshness";
 import { sessionOutputRevision } from "../terminal/activity";
@@ -142,6 +151,7 @@ import type { TerminalRegistry } from "../terminal/registry";
 import { AutomationRunBar, writingProgress } from "./AutomationRunBar";
 import { AutomationDelivery, deliveryLabel, targetAnnouncement } from "./AutomationDelivery";
 import { VirtualizedRuleList } from "./VirtualizedRuleList";
+import { holdViewBelow } from "./holdViewBelow";
 
 // 화면과 함께 받은 문구를 첫 렌더 전에 등록한다. 다시 열거나 언어를 바꿔도 추가 요청은 없다.
 registerCatalog("automationPage", automationPageCatalog);
@@ -207,6 +217,8 @@ function needsIntervention(target: AutomationTargetState): boolean {
   return !!target.progress?.commit || (target.phase !== "done" && (
     targetNeedsAttention(target) || !!interruptionToken(target) || target.reason_code === "edit-review"
     || target.reason_code === "left-unsent" || RETRY_FAILURE_REASONS.has(target.reason_code ?? "")
+    // 입력 권한·셸이 바뀌어 작성이 취소된 대상은 결정 토큰이 없어도 사람이 확인해 재개할 때까지 멈춰 있다.
+    || targetLostInput(target)
   ));
 }
 
@@ -243,7 +255,9 @@ function repeatSendRisk(rule: AutomationRule) {
   if (!wouldRepeat) return null;
   // 일부 입력은 이미 터미널에 남아 재시도할 수 없다. 전체 실행은 성공한 대상에만 다시 보낼 수 있다.
   if (rule.targets.some(target => target.phase !== "done" &&
-    (target.reason_code === "left-unsent" || target.reason_code === "submit-timeout"))) return "partial";
+    (target.reason_code === "left-unsent" || target.reason_code === "submit-timeout"
+      // 쓰기 결과를 받지 못한 터미널도 같다 — 글이 뒤늦게 닿을 수 있어 받지 않은 터미널로 세지 않는다.
+      || target.reason_code === "delivery-unconfirmed"))) return "partial";
   // 못 보낸 글은 데몬이 저절로 다시 보낸다. AI 규칙에는 그 터미널만 다시 시도하는 길이 있고, 한 글 규칙에는
   // 기다리는 길밖에 없다.
   if (rule.targets.some(canRetryAiTarget)) return writer ? "failed" : "processing";
@@ -498,6 +512,11 @@ function scrollInAutomation(element: HTMLElement, mode: "center" | "if-needed" =
   if (mode === "if-needed" && target.top >= bounds.top && target.bottom <= bounds.top + height) return;
   const zoom = viewport.currentCSSZoom || 1;
   viewport.scrollTop += (target.top - bounds.top - Math.max(margin, (height - target.height) / 2)) / zoom;
+}
+
+/** 초점이 본문이나 화면 제목에 머물러 있다 — 사람이 아직 어디에도 들어가지 않아, 목록을 움직여도 하던 일을 가리지 않는다. */
+function focusAtRest(): boolean {
+  return document.activeElement === document.body || document.activeElement?.id === "automation-title";
 }
 
 function focusInAutomation(field: HTMLElement | null | undefined) {
@@ -863,7 +882,7 @@ function creationsFor(client: AutomationPageClient | null) {
 
 function newRuleForm(): AutomationFormState {
   const { tabs, panes, automationLeafId } = useWorkbenchStore.getState();
-  const preselect = liveTerminals(tabs, panes).find(terminal => terminal.leafId === automationLeafId) ?? null;
+  const preselect = targetTerminals(tabs, panes).find(terminal => terminal.leafId === automationLeafId) ?? null;
   // 전역 기본값은 새 규칙의 시작값일 뿐이다 — 고친 규칙은 저장된 spec.full_access를 그대로 읽는다.
   return { ...defaultForm(preselect, Date.now()), fullAccess: usePreferences.getState().automationFullAccess };
 }
@@ -941,12 +960,16 @@ export function AutomationPage({ client, handoffController }: {
 }): JSX.Element {
   const { t, language } = useI18n();
   const tabs = useWorkbenchStore((s) => s.tabs);
-  const panes = useWorkbenchStore((s) => s.panes);
+  // 작업 중인 CLI마다 초당 한 번 오는 스피너 프레임과 초당 사용량 표본으로는 화면 전체를 다시 그리지 않는다.
+  // 재개 판정이 읽는 작업 연결도 여기서 구독한다 — 그 값이 바뀌면 다시 그린다.
+  const workbench = useWorkbenchStore(useMemo(createQuietWorkbenchSelector, []));
+  const { panes } = workbench;
   const homeDir = useWorkbenchStore((s) => s.homeDir);
   const rules = useAutomationStore((s) => s.rules);
   const draftReadFailed = useAutomationStore((s) => s.draftReadFailed);
   const recent = useAutomationStore((s) => s.history);
   const pauseFailures = useAutomationStore((s) => s.pauseFailures);
+  const resumeFailures = useAutomationStore((s) => s.resumeFailures);
   const regenerations = useAutomationStore(s => s.regenerations);
   const unconfirmed = rules.filter(rule => rule.status === "active" && pauseFailures.has(rule.rule_id));
   const unsupported = useAutomationStore((s) => s.unsupported);
@@ -972,7 +995,12 @@ export function AutomationPage({ client, handoffController }: {
   const scheduleItems = useScheduleStore((s) => s.items);
   const scheduleLoadError = useScheduleStore((s) => s.loadError);
   const scheduleRetrying = useScheduleStore((s) => s.loadError && s.pageLoading);
-  const live = useMemo(() => liveTerminals(tabs, panes), [tabs, panes]);
+  const live = useMemo(() => targetTerminals(tabs, panes), [tabs, panes]);
+  // 이름과 순번은 대상이 아닌 터미널(다른 호스트의 것, 끝나고 자리에 남은 것)까지 세어 붙인다 — 알림·토스트가 같은
+  // 터미널을 같은 이름으로 부르고(noticeLabel), 탭에 놓인 순서대로 센 순번이어야 화면에서 그 터미널을 찾는다.
+  const named = useMemo(() => namedTerminals(tabs, panes), [tabs, panes]);
+  // 다른 호스트에서 연 터미널은 대상 목록에 없다 — 말없이 빠지지 않게 그 수를 알린다.
+  const otherHosts = useMemo(() => liveTerminals(tabs, panes).length - live.length, [tabs, panes, live]);
   const emptyTargetKey = useMemo(() => {
     if (live.length) return null;
     let failed = false;
@@ -1086,6 +1114,35 @@ export function AutomationPage({ client, handoffController }: {
       return new Map(previous).set(id, open);
     });
   }, []);
+  // 카드의 펼침은 "사람이 누른 값 ?? 마운트 때 한 번 정한 값"이라, 보고 있는 동안 생긴 확인 대기는 접힌 채 가려진다.
+  // 새 확인 대기(터미널·결정 토큰 기준)가 생긴 규칙을 한 번 펼친다 — 같은 상태의 반복 갱신에는 쓰지 않으므로 사람이
+  // 다시 접으면 접힌 채고, 풀릴 때도 건드리지 않는다.
+  const waitingSeen = useRef<ReadonlySet<string> | null>(null);
+  const restoreView = useRef<(() => void) | null>(null);
+  useEffect(() => {
+    const seen = waitingSeen.current;
+    const waiting = new Set<string>();
+    const opened = new Set<string>();
+    for (const rule of rules) {
+      for (const row of rule.targets) {
+        const token = interruptionToken(row) ?? (targetLostInput(row) ? row.reason_code : null);
+        if (!token) continue;
+        const key = `${rule.rule_id}\0${row.session_id}\0${token}`;
+        waiting.add(key);
+        // 첫 실행(화면에 들어올 때)은 카드가 마운트되며 스스로 정한다.
+        if (seen && !seen.has(key)) opened.add(rule.rule_id);
+      }
+    }
+    waitingSeen.current = waiting;
+    if (!opened.size) return;
+    // 보이는 곳보다 위의 카드가 늘어나도 보고 있던 항목이 밀리지 않게, 펼치기 전 위치를 잡아 두었다가 그린 직후 맞춘다.
+    restoreView.current = holdViewBelow([...opened].map(id => document.getElementById(`automation-rule-${id}`)));
+    for (const id of opened) expandRule(id, true);
+  }, [rules, expandRule]);
+  useLayoutEffect(() => {
+    restoreView.current?.();
+    restoreView.current = null;
+  }, [expandedRules]);
   const [location, setLocation] = useState<RuleLocation | null>(null);
   const locateRule = useCallback((next: RuleLocation) => {
     expandRule(next.ruleId, true);
@@ -1180,11 +1237,19 @@ export function AutomationPage({ client, handoffController }: {
     setJump({ ...next, trigger });
   };
   // 터미널 이름표는 목록 검색(대상 터미널 이름으로 찾기)에서도 쓰므로 필터보다 먼저 만든다.
-  const labels = useMemo(() => terminalLabels(live), [live]);
+  const labels = useMemo(() => terminalLabels(named), [named]);
   const liveSessionIds = useMemo(() => new Set(live.map((terminal) => terminal.sessionId)), [live]);
   const leafBySession = useMemo(() => new Map(live.map(p => [p.sessionId, p.leafId] as const)), [live]);
+  // 기한이 지난 규칙은 "모두 다시 시작"에서 빠진다 — 기한이 남은 규칙이 있는 동안만 초마다 지난 기한을 센다.
+  // 값이 지난 기한의 수인 까닭: 다시 그린 뒤에도 바뀐 값으로 남아야 React가 그 렌더를 버리지 않는다.
+  const restartEnds = rules.flatMap(rule => rule.ended_reason === "daemon-restart" && rule.spec.end_at_ms != null ? [rule.spec.end_at_ms] : []);
+  const passedEnds = () => restartEnds.filter(end => Date.now() >= end).length;
+  useSyncExternalStore(passedEnds() < restartEnds.length ? subscribeSecond : noSubscription, passedEnds, () => 0);
+  const restartable = restartableRules(rules, live, workbench, Date.now());
+  // 탭에서 뺀 터미널은 빠지기 직전의 이름으로 부른다(알림과 같은 이름) — 대상은 이 컴퓨터의 세션이라 세션 id가 곧 그 키다.
+  // 이 창에서 놓인 적이 없는 터미널은 이름이 없다.
   const labelFor = useCallback(
-    (sessionId: string): string => labels.get(sessionId) ?? t("automation.list.closedPane"),
+    (sessionId: string): string => labels.get(sessionId) ?? closedTerminalName(sessionId) ?? t("automation.list.closedPane"),
     [labels, t],
   );
   const ruleSearch = searchText(ruleQuery.trim());
@@ -1221,6 +1286,7 @@ export function AutomationPage({ client, handoffController }: {
       const id = rule.rule_id;
       const n = rule.targets.filter(needsIntervention).length;
       if (n || actionErrors.has(ruleErrorKey(id)) || recoveries.has(id) || pauseFailures.has(id)
+          || (rule.status !== "active" && resumeFailures?.has(id))
           || (rule.status === "paused" && rule.call_budget?.remaining === 0)) {
         counts.attention++;
         attention.set(id, n || 1);
@@ -1229,7 +1295,7 @@ export function AutomationPage({ client, handoffController }: {
         || (ruleStatusFilter === "attention" && attention.has(id));
     });
     return { visibleRules, counts, attention };
-  }, [matches, ruleStatusFilter, actionErrors, recoveries, pauseFailures]);
+  }, [matches, ruleStatusFilter, actionErrors, recoveries, pauseFailures, resumeFailures]);
   useLayoutEffect(() => {
     if (jump && !visibleRules.some(rule => rule.rule_id === jump.ruleId)) finishJump(jump.trigger);
   }, [jump, visibleRules, finishJump]);
@@ -1373,7 +1439,7 @@ export function AutomationPage({ client, handoffController }: {
   const { form, setForm, replaceForm, currentForm, hasDraft } = useRuleForm();
   // 연결 복구 중인 기존 선택은 해제할 수 있게 표시하되 실행 가능한 대상에는 넣지 않는다.
   const pickerTargets = useMemo(() => form.sessionIds.some(id => !liveSessionIds.has(id))
-    ? liveTerminals(tabs, panes, form.sessionIds) : live, [form.sessionIds, liveSessionIds, tabs, panes, live]);
+    ? targetTerminals(tabs, panes, form.sessionIds) : live, [form.sessionIds, liveSessionIds, tabs, panes, live]);
   const pickerIds = useMemo(() => pickerTargets === live ? liveSessionIds
     : new Set(pickerTargets.map(item => item.sessionId)), [pickerTargets, live, liveSessionIds]);
   const waitingForTarget = form.targetKind === "sessions" && form.sessionIds.some(id =>
@@ -1421,6 +1487,18 @@ export function AutomationPage({ client, handoffController }: {
       && (target.phase === "paused" || (target.phase === "held" && holdNeedsAttention(target.reason_code)))));
     return (needsPerson ?? watching[0])?.rule_id ?? null;
   }, [rules, contextSession]);
+  // 이번 방문에서 이미 찾아간 현재 규칙 — 긴 목록이 카드를 떼었다가 다시 붙일 때 또 찾아가지 않게 카드가 적어 둔다.
+  const [locatedRules] = useState(() => new Set<string>());
+  // 이번 방문의 첫 현재 규칙이 긴 목록의 아직 붙지 않은 카드면 목록이 그 카드를 한 번 붙이게 한다 — 붙은 카드가 스스로
+  // 찾아간다. 그 뒤로는 현재 규칙을 찾아간 것으로 적어, 스크롤하다 처음 붙는 카드가 화면을 끌어가지 않게 한다.
+  // undefined: 아직 현재 규칙이 없었다 · 문자열: 그 규칙의 카드를 붙이는 중(한 번의 그리기) · null: 끝났다.
+  const [entryRuleId, setEntryRuleId] = useState<string | null>();
+  useEffect(() => {
+    if (entryRuleId) setEntryRuleId(null);
+    else if (contextRuleId && entryRuleId === undefined) {
+      setEntryRuleId(!locatedRules.has(contextRuleId) && focusAtRest() ? contextRuleId : null);
+    } else if (contextRuleId) locatedRules.add(contextRuleId);
+  }, [contextRuleId, entryRuleId, locatedRules]);
   // 고치거나 복사한 규칙과 작성 중 선택한 터미널이 끝나면 선택에서 빼고 그 수를 알린다.
   const endedTargets = useMemo(() => {
     const sourceId = form.editingRuleId ?? form.copiedFromRuleId;
@@ -1983,6 +2061,10 @@ export function AutomationPage({ client, handoffController }: {
             if (latestForm.goal !== form.goal) notifyRuleResult(t("automation.form.goalChanged"));
             else if (latestForm.name !== form.name) notifyRuleResult(t("automation.form.nameChanged"));
             else if (draftCreations.get(latestForm) === creation) notifyRuleResult(t("automation.form.settingsChanged"));
+          } else if (!spec.writer && formElement.isConnected
+            && form.sessionIds.some(id => !latestForm.sessionIds.includes(id) && latestForm.endedSessionIds?.includes(id))) {
+            // 직접 입력 규칙도 조회 중에 고른 터미널이 끝나 선택에서 빠지면 만들지 않았음을 알린다.
+            notifyRuleResult(t("automation.form.settingsChanged"));
           }
           return;
         }
@@ -2151,6 +2233,8 @@ export function AutomationPage({ client, handoffController }: {
       });
       if (saved === null || !acceptResult()) return;
       if (editId) syncInputs();
+      // 고친 설정에는 지난 재개 거절 이유가 맞지 않을 수 있다 — 저장이 확인되면 그 이유를 지우고, 이 화면이 든 같은 오류도 치운다.
+      if (editId && forgetResumeFailure(editId)) setActionError(ruleErrorKey(editId));
       // 편집 탭의 후속 조회가 늦거나 실패해도 실행 탭에 저장 확인을 바로 전달한다.
       if (editId && saved.rule_id === editId && form.editBase?.writer && editChanged(form.editBase, saved.spec)) {
         ruleChanges.current?.postMessage([editId]);
@@ -2266,16 +2350,51 @@ export function AutomationPage({ client, handoffController }: {
     [client, pendingRequests, finishRequest, fires, setActionError, startRequest, t],
   );
 
+  // 버튼이 사라질 때 키보드 탐색은 목록에서 이어간다. 탭으로 멈추면
+  // 검색 키보드를 열거나 읽고 있던 위치를 옮기지 않는다.
+  // "모두 다시 시작"을 누른 때와 그 단추의 자리 — 같은 자리의 이어지는 누름(두 번 누르기·두 번 두드리기)을 가려낸다.
+  const restartPress = useRef<{ at: number; box: DOMRect } | null>(null);
+  // "모두 멈춤"을 누른 때 — 그 자리에 온 "모두 재개"를 같은 두드림의 둘째 두드림이 누르지 않게 한다.
+  const pausedAllAt = useRef(-Infinity);
+  // 머리줄 단추를 지금 누르는 입력 장치(`pointerdown`이 알린다 — WebKit의 `click`은 터치도 mouse라고 한다).
+  const headerPointer = useRef("mouse");
+  const leaveHeaderAction = (event: { currentTarget: Element; detail: number }) => {
+    if (event.currentTarget !== document.activeElement) return;
+    if (event.detail === 0) ruleSearchRef.current?.focus();
+    else headingRef.current?.focus({ preventScroll: true });
+  };
+
   // 여러 규칙이 여러 터미널에 입력하고 있을 때 한 번에 세운다 — 카드마다 누르는 사이에도 AI가 보낸다.
   const changeAll = (pause: boolean) =>
     run(PAUSE_ALL_KEY, async (c) => {
       if (pause) for (const { abort } of fires.getState()) abort?.abort();
       const { ids, failed } = pause ? await pauseAllActiveRules(c) : await resumeAllPausedRules(c);
+      // "모두 재개"가 거절된 규칙은 멈춘 채로 남는다 — 알림은 첫 이유만 잠깐 보이고, 규칙마다의 이유는 스토어의
+      // resumeFailures가 그 행에 남긴다(화면을 떠났다 돌아와도). 이 화면에 남아 있던 지난 오류는 치운다.
+      if (!pause) for (const id of ids) setActionError(ruleErrorKey(id));
       if (failed.length > 0) {
         flashToast(t(pause ? "automation.list.pauseAllFailed" : "automation.list.resumeAllFailed", { n: failed.length, reason: ruleRequestErrorText(failed[0].reason, t) }));
         return;
       }
       flashToast(t(pause ? "automation.list.pausedAll" : "automation.list.resumedAll", { n: ids.length }));
+    });
+
+  // 데몬이 재시작하면 고른 터미널을 겨누던 규칙이 한꺼번에 끝난다 — 터미널을 이어서 연 뒤 한 번에 다시 돌린다.
+  const restartAll = () =>
+    run(PAUSE_ALL_KEY, async (c) => {
+      const { ids, failed } = await restartEndedRules(c);
+      // 거절된 규칙은 끝난 채로 남는다 — 이유를 그 행에 남기고, 다시 켜진 규칙의 지난 오류는 치운다.
+      for (const id of ids) {
+        setActionError(ruleErrorKey(id), failed.has(id) ? ruleRequestErrorText(failed.get(id), t) : undefined);
+      }
+      const done = ids.length - failed.size;
+      const notice = [
+        done > 0 ? t("automation.list.restartedAll", { n: done }) : "",
+        failed.size > 0 ? t("automation.list.restartAllFailed", {
+          n: failed.size, reason: ruleRequestErrorText(failed.values().next().value, t),
+        }) : "",
+      ].filter(Boolean).join(" ");
+      if (notice) flashToast(notice);
     });
 
   const dispatchRuleAction = useCallback((
@@ -2291,7 +2410,19 @@ export function AutomationPage({ client, handoffController }: {
         if (failed.length) flashToast(ruleRequestErrorText(failed[0].reason, t));
         return;
       }
-      if (action === "resume") return changeRuleStatus(c, ruleId, action);
+      if (action === "resume") {
+        // 데몬 재시작으로 끝난 규칙은 대상을 이어서 열린 터미널로 바꿔 다시 돌린다 — 규칙마다 편집해 저장하지 않게.
+        const workbench = useWorkbenchStore.getState();
+        const saved = useAutomationStore.getState().rules.find(rule => rule.rule_id === ruleId);
+        const restart = saved && restartedSpec(saved, liveTerminals(workbench.tabs, workbench.panes), workbench);
+        await changeRuleStatus(c, ruleId, action, restart ?? undefined);
+        if (restart?.target.kind !== "sessions" || saved?.spec.target.kind !== "sessions") return;
+        const n = restart.target.session_ids.length;
+        const skipped = new Set(saved.spec.target.session_ids).size - n;
+        flashToast(t("automation.list.restarted", { n })
+          + (skipped > 0 ? " " + t("automation.list.restartedSkipped", { n: skipped }) : ""));
+        return;
+      }
       if (action === "fire_now") forgetFailureNotices(ruleId);
       // 이탈 후에도 접수 기록은 정리하되 이전 화면에서 알리거나 재전송하지 않는다.
       const sameConnection = automationConnectionGuard(c);
@@ -2305,8 +2436,12 @@ export function AutomationPage({ client, handoffController }: {
         try {
           const updated = await c.automationUpdate({
             rule_id: ruleId, action,
-            ...(requestId ? { expected_rule_revision: expectedRevision, request_id: requestId, expected_session_ids: expectedSessions } : {}),
-            ...(requestId && expectedGeneration != null ? { expected_fire_generation: expectedGeneration } : {}),
+            ...(requestId ? { expected_rule_revision: expectedRevision, request_id: requestId } : {}),
+            // 설정 버전이 없는 한 글 규칙도 누를 때 본 터미널을 적는다 — 그새 한 터미널만 받았으면 데몬이 거절해, 받은 터미널에만 같은 글이 다시 가지 않는다.
+            ...(action === "fire_now" && expectedSessions ? { expected_session_ids: expectedSessions } : {}),
+            // 한 글 규칙의 전송 세대는 요청 ID 없이도 싣는다 — 누를 때 본 뒤로 이 규칙이 보냈으면 데몬이 거절해, 모두 받은 뒤의 늦은 누름도 다시 쓰지 않는다.
+            ...(expectedGeneration != null && (requestId || (action === "fire_now" && expectedSessions))
+              ? { expected_fire_generation: expectedGeneration } : {}),
           });
           const outcome = requestId && updated.rule_id === ruleId ? fireOutcome(updated.targets, requestId) : "unconfirmed";
           if (requestId && outcome === "unconfirmed") {
@@ -2348,9 +2483,12 @@ export function AutomationPage({ client, handoffController }: {
             const latestState = useAutomationStore.getState();
             const latest: AutomationRuleSnapshot | undefined = latestState.rules.find(item => item.rule_id === ruleId);
             const latestSessions = latest ? executionSessions(latest) : [];
+            // 이어 가는 것은 규칙의 버전뿐이다 — 보내는 곳은 누를 때 본 터미널 그대로다. 그 사이 대상이 달라졌으면
+            // 최신 대상으로 돌려 보내지 않고 데몬의 거절 이유를 카드에 남긴다(다시 누른 요청만 새 대상에 간다).
             if (latestState.error === null && latest?.status === "active" && latest.spec.protected !== true &&
-                latest.rule_revision != null && latestSessions.length && !hasUnsavedFireChanges(latest, latestState.draft)) {
-              return send(latest.rule_revision, latestSessions, latest.fire_generation, true);
+                latest.rule_revision != null && latestSessions.length && !hasUnsavedFireChanges(latest, latestState.draft) &&
+                sameSelection(expectedSessions ?? [], latestSessions)) {
+              return send(latest.rule_revision, expectedSessions, latest.fire_generation, true);
             }
           }
           throw err;
@@ -2419,16 +2557,16 @@ export function AutomationPage({ client, handoffController }: {
           const saved = verified.rules.find(item => item.rule_id === ruleId);
           const otherLocks = executionLocks(verified.rules, fires.getState().filter(item => item !== request));
           const follow = followLatest && rule.spec.protected !== true && saved?.spec.protected !== true;
-          const nextSessions = saved && follow ? executionSessions(saved, sessionId, editRevision) : sessions;
-          if (verified.error !== null || saved?.status !== "active" || !nextSessions.length ||
+          // 비보호 규칙이 이어 가는 것은 최신 목표·세대뿐이다 — 보내는 곳은 누를 때 본 터미널 그대로여야 한다.
+          if (verified.error !== null || saved?.status !== "active" ||
             (sessionId === undefined && hasUnsavedFireChanges(saved, verified.draft)) ||
-            (!follow && (editChanged(rule.spec, saved.spec) ||
-              !sameSelection(sessions, executionSessions(saved, sessionId, editRevision)))) ||
-            otherLocks.ruleIds.has(ruleId) || nextSessions.some(id => otherLocks.sessions.has(id))) {
+            (!follow && editChanged(rule.spec, saved.spec)) ||
+            !sameSelection(sessions, executionSessions(saved, sessionId, editRevision)) ||
+            otherLocks.ruleIds.has(ruleId) || sessions.some(id => otherLocks.sessions.has(id))) {
             flashToast(t("automation.toast.checkRule"));
             return;
           }
-          await execute(nextSessions, follow ? saved : undefined);
+          await execute(sessions, follow ? saved : undefined);
         });
       };
       await acquire(0);
@@ -3111,7 +3249,45 @@ export function AutomationPage({ client, handoffController }: {
           </h1>
           <p>{t("automation.description")}</p>
         </div>
-        <div className="automation-header-actions">
+        <div
+          className="automation-header-actions"
+          // "모두 다시 시작"이 사라진 자리에는 다른 단추가 온다(넓은 창: 새로 생긴 "모두 멈춤", 좁은 창: "새 규칙").
+          // 같은 누름의 이어지는 누름(두 번 누르기)이 그 단추를 누르지 않게 한다.
+          onPointerDownCapture={event => { headerPointer.current = event.pointerType; }}
+          onClickCapture={event => {
+            const press = restartPress.current;
+            if (!press) return;
+            // 마우스는 누름 횟수(detail)로 가린다 — 그 자리에 새로 생긴 "모두 멈춤"을 새로 누르면 바로 듣는다.
+            // 터치는 두 번 두드려도 횟수가 1로 오는 브라우저가 있어(WebKit) 0.5초 안에 같은 자리를 두드린 것도 센다.
+            // shortcut: 터치는 0.5초 안에 같은 자리의 새 두드림도 듣지 않는다(`touch-action`은 확대만 끄고 횟수는 그대로다),
+            // WebKit이 둘째 두드림을 횟수 2로 알리면 이 시간 규칙을 뺀다.
+            const again = event.detail > 1 || (headerPointer.current !== "mouse" && event.timeStamp - press.at < 500
+              && event.clientX >= press.box.left && event.clientX <= press.box.right
+              && event.clientY >= press.box.top && event.clientY <= press.box.bottom);
+            if (again) event.stopPropagation();
+            else restartPress.current = null;
+          }}
+        >
+          {restartable.length > 0 && (
+            <button
+              type="button"
+              className="automation-resume-all"
+              data-testid="restart-all-automation"
+              title={t("automation.list.restartAllHint", { n: restartable.length })}
+              disabled={pendingKeys.size > 0 || !client}
+              onClick={event => {
+                // 켜는 동작은 이어지는 누름(두 번 누르기)으로 실행하지 않는다.
+                if (event.detail > 1) return;
+                // 키보드로 누르면(detail 0) 포커스가 옮겨 가 이어지는 누름이 없다.
+                restartPress.current = event.detail > 0
+                  ? { at: event.timeStamp, box: event.currentTarget.getBoundingClientRect() } : null;
+                leaveHeaderAction(event);
+                void restartAll();
+              }}
+            >
+              {t("automation.list.restartAll", { n: restartable.length })}
+            </button>
+          )}
           <button type="button" className="automation-jump" onClick={() => formHeadingRef.current?.focus()}>
             {t(editing ? "automation.form.edit" : "automation.form.new")}
           </button>
@@ -3140,14 +3316,15 @@ export function AutomationPage({ client, handoffController }: {
               title={activeCount ? t("automation.list.pauseAllHint", { n: activeCount }) : t("automation.resumeAllHint", { n: pausedCount })}
               disabled={[...pendingKeys].some(key => !activeCount || !fireAbort(pending, key)) || !client}
               onClick={event => {
-                // 모두 멈춤 직후 같은 위치의 두 번째 클릭으로 기존에 멈춘 규칙까지 켜지 않는다.
-                if (!activeCount && event.detail > 1) return;
-                // 버튼이 사라질 때 키보드 탐색은 목록에서 이어간다. 탭으로 멈추면
-                // 검색 키보드를 열거나 읽고 있던 위치를 옮기지 않는다.
-                if (event.currentTarget === document.activeElement) {
-                  if (event.detail === 0) ruleSearchRef.current?.focus();
-                  else headingRef.current?.focus({ preventScroll: true });
-                }
+                if (activeCount) pausedAllAt.current = event.timeStamp;
+                // 모두 멈춤 직후 같은 위치의 두 번째 클릭으로 기존에 멈춘 규칙까지 켜지 않는다. 터치는 둘째 두드림도
+                // 누름 횟수 1로 오는 브라우저가 있어(WebKit) 멈춤을 두드린 뒤 0.5초 안의 두드림도 듣지 않는다.
+                // shortcut: 터치는 멈춤 뒤 0.5초 안의 새 "모두 재개" 두드림도 듣지 않는다, WebKit이 둘째 두드림을 횟수 2로 알리면 이 시간 규칙을 뺀다.
+                else if (event.detail > 1 || (headerPointer.current !== "mouse" && event.timeStamp - pausedAllAt.current < 500)) return;
+                // 방금 켠 규칙도 같은 누름의 이어지는 누름이 그 자리에 온 "모두 멈춤"으로 멈추지 않는다("모두 다시 시작"과 같다).
+                else restartPress.current = event.detail > 0
+                  ? { at: event.timeStamp, box: event.currentTarget.getBoundingClientRect() } : null;
+                leaveHeaderAction(event);
                 void changeAll(activeCount > 0);
               }}
             >
@@ -3225,6 +3402,16 @@ export function AutomationPage({ client, handoffController }: {
             if (event.key === "Enter" && event.repeat && !isImeKey(event)
               && event.target instanceof HTMLInputElement && event.target.form === event.currentTarget
               && (event.target.type === "text" || event.target.type === "number")) event.preventDefault();
+            // 여러 줄 칸의 Enter는 줄바꿈이다 — Ctrl/⌘+Enter가 '만들기'·'저장' 단추를 누른다(꺼진 단추는 듣지 않는다).
+            if (event.key === "Enter" && (event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && !isImeKey(event)
+              && event.target instanceof HTMLTextAreaElement && event.target.form === event.currentTarget) {
+              event.preventDefault();
+              if (event.repeat) return;
+              // 단추에 초점을 두고 누른다 — 만든 규칙으로 초점을 옮기는 처리가 단추를 누른 때와 같아진다.
+              const button = event.currentTarget.querySelector<HTMLButtonElement>('button[type="submit"]');
+              button?.focus();
+              button?.click();
+            }
           }}
           onFocus={event => {
             // 브라우저의 Tab 스크롤은 고정된 만들기 줄 뒤의 단추도 보이는 것으로 판단한다.
@@ -3311,6 +3498,7 @@ export function AutomationPage({ client, handoffController }: {
                   <TerminalPicker
                     emptyKey={pickerTargets.length ? null : emptyTargetKey}
                     live={pickerTargets}
+                    named={named}
                     selected={form.sessionIds}
                     homeDir={homeDir}
                     query={terminalQuery}
@@ -3325,6 +3513,7 @@ export function AutomationPage({ client, handoffController }: {
                   ) : null}
                 </>
               )}
+              {otherHosts > 0 && <small className="automation-hint">{t("automation.form.target.otherHosts", { n: otherHosts })}</small>}
             </fieldset>
 
             <fieldset className="automation-field automation-basic-field" disabled={busy && isOnce}>
@@ -4045,7 +4234,7 @@ export function AutomationPage({ client, handoffController }: {
               }}>{t("automation.list.resetFilters")}</button>
             </div>
           ) : (
-            <VirtualizedRuleList id="automation-rule-results" rules={visibleRules} focusRule={focusRuleStatus} revealRuleId={jump?.ruleId ?? location?.ruleId}
+            <VirtualizedRuleList id="automation-rule-results" rules={visibleRules} focusRule={focusRuleStatus} revealRuleId={jump?.ruleId ?? location?.ruleId ?? entryRuleId ?? undefined}
               label={t("automation.list.title")} hint={t("automation.list.keyboardHint")}
               hintId="automation-rules-keyboard-hint"
               renderRule={(rule, index) => (
@@ -4073,6 +4262,7 @@ export function AutomationPage({ client, handoffController }: {
                     ? processing : undefined}
                   editing={form.editingRuleId === rule.rule_id}
                   current={rule.rule_id === contextRuleId}
+                  locatedRules={locatedRules}
                   justCreated={rule.rule_id === savedRule}
                   confirmingDelete={confirmDelete?.id === rule.rule_id}
                   canResume={
@@ -4080,9 +4270,7 @@ export function AutomationPage({ client, handoffController }: {
                       // 도는 규칙도 멈춘 터미널(직접 입력·AI가 사람을 부름)이 있으면 다시 돌린다.
                       || (rule.status === "active" && rule.targets.some((target) => target.reason_code !== "edit-review" && target.reason_code !== "left-unsent" &&
                         target.phase === "paused" && !interruptionToken(target) && target.review_status !== "pending" && target.review_status !== "partial"))
-                      || (rule.status === "ended"
-                        && (rule.spec.target.kind === "all"
-                          || rule.spec.target.session_ids.some((id) => liveSessionIds.has(id)))))
+                      || endedRuleHasTargets(rule, live, workbench))
                   }
                   scopeChanged={rule.rule_id === changedScopeId}
                   writerNotice={rule === editedRule ? writerNotice : undefined}
@@ -4099,8 +4287,11 @@ export function AutomationPage({ client, handoffController }: {
                   error={actionErrors.get(ruleErrorKey(rule.rule_id))?.message ??
                     (rule.status === "active" && rule.targets.some((target: CachedTarget) => target.retryUnconfirmed)
                       ? t("automation.target.retryUnconfirmed") : undefined) ??
-                    (pauseFailures.has(rule.rule_id) && !pendingKeys.has(ruleErrorKey(rule.rule_id)) && !pendingKeys.has(PAUSE_ALL_KEY)
-                      ? ruleRequestErrorText(pauseFailures.get(rule.rule_id), t) : null)}
+                    (pendingKeys.has(ruleErrorKey(rule.rule_id)) || pendingKeys.has(PAUSE_ALL_KEY) ? null
+                      : pauseFailures.has(rule.rule_id) ? ruleRequestErrorText(pauseFailures.get(rule.rule_id), t)
+                      // 재개가 거절된 이유 — 화면을 떠났다 돌아와도 남아 있고, 그 규칙이 켜지면 보이지 않는다.
+                      : rule.status !== "active" && resumeFailures?.has(rule.rule_id)
+                        ? ruleRequestErrorText(resumeFailures.get(rule.rule_id), t) : null)}
                   labelFor={labelFor}
                   onAction={runRuleAction}
                   onQuickHandoff={handoffController && rule.status === "active" && rule.spec.writer ? quickHandoff : undefined}
@@ -5202,20 +5393,25 @@ const TerminalPickerRow = memo(function TerminalPickerRow({ item, label, checked
   homeDir: string | null;
   onToggle: (sessionId: string, on: boolean) => void;
 }) {
+  // 이름(aria-label)에는 AI CLI와 폴더가 들지 않고, 폴더는 두 열 이상이면 숨어 마우스 툴팁에만 남는다 — Tab으로 고를 때도
+  // 들리게 설명으로 잇는다(숨은 요소도 가리키면 설명에 든다).
+  const id = useId();
+  const details = [item.agent && `${id}-agent`, item.cwd && `${id}-cwd`].filter(Boolean).join(" ");
   return (
     <label className="automation-picker-item" title={item.cwd ?? undefined}>
       <input
         type="checkbox"
         aria-label={label}
+        aria-describedby={details || undefined}
         checked={checked}
         onChange={(event) => onToggle(item.sessionId, event.target.checked)}
       />
       <span className="automation-picker-title" title={label}>
         {label}
       </span>
-      {item.agent && <span className="automation-picker-agent">{agentDisplayName(item.agent)}</span>}
+      {item.agent && <span id={`${id}-agent`} className="automation-picker-agent">{agentDisplayName(item.agent)}</span>}
       {item.cwd && (
-        <span className="automation-picker-cwd" title={item.cwd}>
+        <span id={`${id}-cwd`} className="automation-picker-cwd" title={item.cwd}>
           {abbreviateHome(item.cwd, homeDir)}
         </span>
       )}
@@ -5226,6 +5422,8 @@ const TerminalPickerRow = memo(function TerminalPickerRow({ item, label, checked
 function TerminalPicker(props: {
   emptyKey: string | null;
   live: readonly LiveTerminal[];
+  /** 이름과 순번을 세는 목록 — 고를 수 없는 다른 호스트의 터미널도 든다. */
+  named: readonly LiveTerminal[];
   selected: readonly string[];
   homeDir: string | null;
   query: string;
@@ -5243,7 +5441,7 @@ function TerminalPicker(props: {
   const selectionToggle = useRef<HTMLButtonElement>(null);
   const picker = useRef<HTMLDivElement>(null);
   const firstTerminal = () => picker.current?.querySelector<HTMLInputElement>(".automation-picker-item input") ?? null;
-  const labels = useMemo(() => terminalLabels(props.live), [props.live]);
+  const labels = useMemo(() => terminalLabels(props.named), [props.named]);
   const searching = !selectedOnly && !!query;
   const searchRows = useMemo(() => {
     if (!searching) return null;
@@ -5266,7 +5464,7 @@ function TerminalPicker(props: {
       terms.every(({ term, windowsTerm }) => text.includes(term) || paths.includes(windows ? windowsTerm : term))
     ).map(row => row.item);
   }, [query, props.live, selectionFilter, searchRows]);
-  const groups = useMemo(() => groupByTab(visible, props.live), [visible, props.live]);
+  const groups = useMemo(() => groupByTab(visible, props.named), [visible, props.named]);
   const hiddenSelected = useMemo(() => {
     if (!query) return 0;
     const hidden = new Set(selected);
@@ -5474,12 +5672,6 @@ function HandoffSection({ value, sources, ruleId, blocked, busy, labelFor, onCha
 
 type InterruptionDecision = (ruleId: string, sessionId: string, revision: string, token: string, resume: boolean) => void;
 
-function interruptionToken(state: AutomationTargetState) {
-  return state.phase === "paused" && !state.in_flight && !state.review_status &&
-    (state.reason_code === "ai-focus-changed" || state.reason_code === "ai-input-changed" ||
-      state.reason_code === "ai-input-cancelled") ? state.review_id : undefined;
-}
-
 function isPendingReview(state: AutomationTargetState): boolean {
   return state.phase === "paused" && state.reason_code === "ai-approval" && state.review_status === "pending"
     && state.pending_text != null && !state.in_flight;
@@ -5541,6 +5733,8 @@ const RuleCard = memo(function RuleCard(props: {
   editing: boolean;
   /** 화면을 연 터미널을 보는 규칙 — 표시하고 처음 한 번 보이는 곳으로 스크롤한다. */
   current: boolean;
+  /** 이번 방문에서 이미 찾아간 현재 규칙의 id — 화면이 한 벌을 모든 카드에 준다. */
+  locatedRules: Set<string>;
   justCreated: boolean;
   virtualPosition?: number;
   virtualSetSize?: number;
@@ -5623,7 +5817,12 @@ const RuleCard = memo(function RuleCard(props: {
   useEffect(() => {
     // 처음 열 때만 규칙을 찾아간다. 승인 뒤 다른 규칙이 우선이 돼도 작업 중인 초점을 가리지 않는다.
     const card = cardRef.current;
-    if (!current || !card || (document.activeElement !== document.body && document.activeElement?.id !== "automation-title")) return;
+    // 긴 목록은 화면 밖 카드를 떼었다가 스크롤해 돌아오면 다시 붙인다 — 현재 규칙인 채로 다시 붙을 때 또 찾아가면
+    // 스크롤하던 화면이 이 카드로 끌려간다. 붙어 있는 동안 현재 규칙에서 벗어났다 돌아오면 전처럼 다시 찾아간다.
+    if (!current) props.locatedRules.delete(rule.rule_id);
+    if (!current || !card || props.locatedRules.has(rule.rule_id)) return;
+    props.locatedRules.add(rule.rule_id);
+    if (!focusAtRest()) return;
     const body = card.closest(".automation-body");
     if (body && card.offsetHeight > body.clientHeight) scrollInAutomation(card);
     else card.scrollIntoView({ block: "nearest" });
@@ -5797,8 +5996,10 @@ const RuleCard = memo(function RuleCard(props: {
     (state) => aiConnectionPauseReason(state) !== null,
   );
   // 이미 응답을 기다리는 항목은 처음부터 보인다. 상태 갱신 때문에 읽던 카드가 갑자기 접히지 않게 한다.
+  // 작성이 취소된 채 재개·취소를 기다리는 대상도 같다 — 접힌 카드는 그 사유와 카드의 재개 단추를 가린다.
   const [initiallyOpen] = useState(() => manual || props.pendingExecution || rule.targets.some(row =>
-    row.in_flight === true || isPendingReview(row) || isPartialRecovery(row) || !!row.progress?.commit || isDraftReady(rule, row)));
+    row.in_flight === true || isPendingReview(row) || isPartialRecovery(row) || !!row.progress?.commit || isDraftReady(rule, row)
+    || !!interruptionToken(row) || targetLostInput(row)));
   const collapseBlocked = props.confirmingDelete || !!props.error;
   const open = (props.expanded ?? initiallyOpen) || collapseBlocked || confirmRepeat || !!jump || !!location;
   // 대상이 많은 접힌 카드는 처음 펼칠 때 행을 만든다. 이후에는 접어도 편집 상태를 유지한다.
@@ -6051,7 +6252,9 @@ const RuleCard = memo(function RuleCard(props: {
               <summary aria-label={reviewLabel(t("automation.editReview.review"))}>{t("automation.editReview.review")}</summary>
               <p style={{ whiteSpace: "pre-wrap" }}>{spec.writer?.goal}</p>
               {target.in_flight && <p role="status">{t("automation.editReview.wait")}</p>}
-              <p>{t(spec.submit || specFullAccess(spec) ? "automation.editReview.submit" : "automation.editReview.type", { target: label })}</p>
+              {/* 지금 보내기 단추의 도움말과 같은 순서다 — 보호 규칙은 다시 작성한 입력도 승인(또는 게시된 실행 정책)을 거친다. */}
+              <p>{t(mayAuto ? "automation.safe.runHint" : compose ? "automation.editReview.approval"
+                : spec.submit || specFullAccess(spec) ? "automation.editReview.submit" : "automation.editReview.type", { target: label })}</p>
               <button type="button" disabled={disabled || target.in_flight || !!recoveryId || props.blockedSessions?.has(id)}
                 aria-label={reviewLabel(t("automation.editReview.apply"))} onClick={() => decide(true)}>{t("automation.editReview.apply")}</button>
             </details>
@@ -6617,10 +6820,15 @@ const TargetRow = memo(function TargetRow(props: {
       // 목록이 먼저 갱신되고 카드에는 아직 이전 ID가 남아 있는 순간에는 성공 표시를 유지한다.
       const rule = useAutomationStore.getState().rules.find(r => r.rule_id === props.ruleId);
       if (rule?.targets.some(target => target.session_id === state.session_id && target.review_id === state.review_id)) {
+        // 렌더 중에 비운 편집 상태는 같은 상태에 밀린 갱신이 있으면 다음 렌더에 남지 않는다. 표시를 끈 뒤에는
+        // '여기서 적용한 결과'라는 판단을 다시 내릴 수 없으므로, 같은 판단을 큐에 남는 갱신으로 함께 넣는다.
+        if (state.fields_applied && applyingKey !== reviewKey && !recoveryEdits) {
+          setEditor(current => current?.key === applyingKey ? undefined : current);
+        }
         setApplyingKey(undefined);
       }
     }
-  }, [fieldMutation, reviewKey, applyingKey, props.ruleId, state.session_id, state.review_id, state.fields_applied]);
+  }, [fieldMutation, reviewKey, applyingKey, recoveryEdits, props.ruleId, state.session_id, state.review_id, state.fields_applied]);
   // 일시정지 중에도 거절·되돌리기는 가능하지만, 목록 조회 실패 후에는 검토 ID를 먼저 다시 확인한다.
   const reviewSyncRequired = useAutomationStore(s => (reviewPending || partialRecovery) && s.reviewSyncRequired);
   const listFailed = useAutomationStore(s => (reviewPending || partialRecovery) && s.error !== null);
@@ -6739,7 +6947,10 @@ const TargetRow = memo(function TargetRow(props: {
     : riskyDraft
       ? reviewed ? "notifications.action.copyReviewedDraft" : "notifications.action.reviewDraft"
       : "notifications.action.copyDraft";
-  const actionLabel = (action: string) => t("automation.draft.actionFor", { action, target: props.label });
+  // 같은 터미널을 보는 규칙이 여럿이면 터미널 이름만으로는 어느 규칙의 단추인지 가릴 수 없다 — 규칙 이름도 담는다.
+  const actionLabel = (action: string) => t("automation.draft.actionFor", { action, target: context });
+  const handoffText = reservation ? t("automation.handoff.reserved", { name: handoffTargetName(reservation.provider) })
+    : t("automation.handoff.choose");
   // 기본은 한 줄(터미널·단계·횟수)이다 — 초안·검토·근거는 눌러서 본다.
   // 검토·복구·커밋·초안이 있는 행은 접지 않는다: 바로가기와 승인 단추가 가려지면 안 된다.
   const needsAction = needsIntervention(state) || aiFailure || reviewPending || partialRecovery || aiDraftReady || attention;
@@ -6767,7 +6978,9 @@ const TargetRow = memo(function TargetRow(props: {
         </button>
       )}
       {props.leafId ? (
-        <button type="button" className="automation-target-name" onClick={() => revealSession(state.session_id)}>
+        // 이름이 터미널뿐이면 무엇을 하는 단추인지 알 수 없다 — 동작을 이름에 담는다(보이는 글은 터미널 이름 그대로다).
+        <button type="button" className="automation-target-name" onClick={() => revealSession(state.session_id)}
+          aria-label={t("automation.draft.actionFor", { action: t("terminalOverview.jump"), target: props.label })}>
           {props.label}
         </button>
       ) : <span className="automation-target-name">{props.label}</span>}
@@ -7077,9 +7290,9 @@ const TargetRow = memo(function TargetRow(props: {
           {t("automation.draft.closeReview")}
         </button>
       )}
-      {source && props.handoffRuleId && <button type="button" onClick={() =>
+      {source && props.handoffRuleId && <button type="button" aria-label={actionLabel(handoffText)} onClick={() =>
         useWorkbenchStore.getState().openModal({ kind: "handoff", source, automationRuleId: props.handoffRuleId })}>
-        {reservation ? t("automation.handoff.reserved", { name: handoffTargetName(reservation.provider) }) : t("automation.handoff.choose")}
+        {handoffText}
       </button>}
     </li>
   );
@@ -7483,7 +7696,7 @@ const HistoryRow = memo(function HistoryRow(props: {
   return (
     <li className={`automation-history-row change-${entry.change}${open ? "" : " collapsed"}`}>
       <span id={rowId + "-time"} className="automation-history-time">{time}</span>
-      <span id={rowId + "-change"} className="automation-history-change">
+      <span id={rowId + "-change"} className="automation-history-change" data-status={status}>
         {t(decision ? `automation.review.${decision}` : status === entry.change ? changeKey(entry.change) : `automation.history.state.${status}`)}
       </span>
       {props.ruleName !== undefined ? (
@@ -7491,13 +7704,15 @@ const HistoryRow = memo(function HistoryRow(props: {
         // 요청이 진행 중인 동안은 글자로 바꾸지 않고 눌리지 않게만 한다 — 깜빡이지 않게.
         <button
           type="button"
-          id={rowId + "-rule"}
           className="automation-target-name automation-history-rule"
-          title={t("automation.form.edit")}
+          // 이름이 규칙 이름뿐이면 무엇을 하는 단추인지 알 수 없다 — 이 행의 터미널 단추처럼 동작을 이름에 담는다.
+          aria-label={t("automation.draft.actionFor", { action: t("automation.form.edit"), target: name })}
           disabled={!props.onEditRule}
           onClick={e => props.onEditRule?.(entry.rule_id, e.currentTarget)}
         >
-          {name}
+          {/* 상세 요약은 이 글을 제 이름으로 읽는다 — 단추의 동작 문구가 섞이지 않게 id는 글에 둔다.
+              툴팁도 글에 둔다: 단추에 두면 이름에 든 "규칙 편집"을 설명으로 한 번 더 읽는다. */}
+          <span id={rowId + "-rule"} title={t("automation.form.edit")}>{name}</span>
         </button>
       ) : (
         <span id={rowId + "-rule"} className="automation-history-rule" title={name}>
@@ -7572,12 +7787,14 @@ const HistoryRow = memo(function HistoryRow(props: {
         props.live ? (
           <button
             type="button"
-            id={rowId + "-target"}
             className="automation-target-name"
-            title={t("search.journal.goto")}
+            // 이름이 터미널뿐이면 무엇을 하는 단추인지 알 수 없다 — 규칙 카드의 대상 행처럼 동작을 이름에 담는다.
+            aria-label={t("automation.draft.actionFor", { action: t("terminalOverview.jump"), target: auditText(props.labelFor(sessionId)) })}
             onClick={() => revealSession(sessionId)}
           >
-            {auditText(props.labelFor(sessionId))}
+            {/* 상세 요약은 이 글을 제 이름으로 읽는다 — 단추의 동작 문구가 섞이지 않게 id는 글에 둔다.
+                툴팁도 글에 둔다: 단추에 두면 이름에 든 "터미널로 이동"을 설명으로 한 번 더 읽는다. */}
+            <span id={rowId + "-target"} title={t("search.journal.goto")}>{auditText(props.labelFor(sessionId))}</span>
           </button>
         ) : (
           <span id={rowId + "-target"} className="automation-history-target">{auditText(props.labelFor(sessionId))} · {sessionId.slice(-8)}</span>

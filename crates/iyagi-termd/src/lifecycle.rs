@@ -101,6 +101,7 @@ pub fn assess_reconciliation(
             shell_pid: None,
             kimi_handoff_effort: None,
             agent: None,
+            launch_stamp: None,
             heavy_task: None,
             finalized: true,
             claude_provider: None,

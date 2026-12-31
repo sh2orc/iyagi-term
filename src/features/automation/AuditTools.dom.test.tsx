@@ -86,3 +86,30 @@ it("기록 내보내기 취소 후 다운로드가 차단되면 권한 확인을
     download.mockRestore();
   }
 });
+
+// 실제 브라우저에서 Enter keydown을 막으면 단추의 클릭이 생기지 않는다(automation-history-privacy.spec.ts).
+it("기록 도구의 단추는 누르고 있는 Enter의 반복을 받지 않는다: 내보내기와 확인을 여는 단추, 키 전파를 끊는 확인창 안까지", async () => {
+  const page: AutomationHistorySlice = {
+    history: [{ event_id: "1", at_ms: 100, change: "updated", rule_id: "rule", reason_code: "approved" }],
+    total: 1, matched: 1, revision: "v1", pending_save: false, retention_days: 0,
+    next_before: null, catalog: [], catalog_next: null,
+  };
+  const host = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(host);
+  try {
+    await act(async () => root.render(<AuditTools client={{} as AutomationPageClient} filter={{}} page={page} reload={vi.fn()} />));
+    const named = (name: string) => [...host.querySelectorAll("button")].find(button => button.textContent === name)!;
+    const targets = [named(t("automation.history.download", { format: "CSV" })), named(t("automation.history.clear")),
+      host.querySelector("dialog button")!];
+    const stopped = (repeat: boolean) => targets.map(target => {
+      const event = new KeyboardEvent("keydown", { key: "Enter", repeat, bubbles: true, cancelable: true });
+      act(() => { target.dispatchEvent(event); });
+      return event.defaultPrevented;
+    });
+    expect(stopped(true)).toEqual([true, true, true]);
+    expect(stopped(false)).toEqual([false, false, false]);
+  } finally {
+    act(() => root.unmount());
+    host.remove();
+  }
+});

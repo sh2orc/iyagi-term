@@ -5,6 +5,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act } from "react";
 import { ResultReview, type ResultReviewProps } from "./ResultReview";
+import { RpcClientError } from "../daemon/client";
 import { getMissionClient } from "./clientAccess";
 import * as manifestUtils from "./manifest";
 import {
@@ -1219,6 +1220,74 @@ describe("변경·검증 내용", () => {
       expect(q(details, "verification-log-body")?.textContent).toBe(text);
       expect(q<HTMLInputElement>(ui.container, "human-check")?.checked).toBe(true);
       expect(onRefresh).not.toHaveBeenCalled();
+    } finally { ui.unmount(); }
+  });
+
+  it.each(["result", "report"] as const)("보관 기간이 지난 본문은 안내만 보이고 재시도를 권하지 않는다 (리뷰 %s)", async part => {
+    const client = installMockClient();
+    const { mission, candidate, verification, reviewRun } = await stage();
+    const text = (value: unknown) => uploadMockText(client, JSON.stringify(value));
+    const [manifest, snapshot, log, report] = await Promise.all(["manifest", "snapshot", "log", "report"].map(text));
+    const result = await text({ kind: "review", candidate_id: candidate.id, findings: [], report_ref: report });
+    seedStore({
+      candidates: [{ ...candidate, manifest_ref: manifest }],
+      runs: [{ ...reviewRun, result_ref: result }],
+      verifications: [{ ...verification, task_id: "missing-task", command_snapshot_ref: snapshot, log_ref: log }],
+    });
+    const read = client.artifactRead.bind(client);
+    const expired = new Set([manifest.id, snapshot.id, log.id, part === "result" ? result.id : report.id]);
+    const reads: string[] = [];
+    vi.spyOn(client, "artifactRead").mockImplementation(async params => {
+      if (!expired.has(params.artifact_id)) return read(params);
+      reads.push(params.artifact_id);
+      throw new RpcClientError("CONTENT_EXPIRED", "expired");
+    });
+    const ui = render(mission, { onOpenTask: vi.fn() });
+    const notice = t("missions.error.code.contentExpired");
+    try {
+      await flushAsync();
+      click(ui.container.querySelector('[data-testid="verification-log"] summary')!);
+      if (part === "report") click(ui.container.querySelector(".mission-review-report button")!);
+      await flushAsync();
+      expect(q(ui.container, "result-diff-summary")?.textContent).toBe(notice);
+      expect(ui.container.querySelector(".result-review-command")?.textContent).toBe(notice);
+      expect(q(ui.container, "verification-log")?.textContent).toContain(notice);
+      if (part === "result") {
+        const row = q(ui.container, "checklist-review")!;
+        expect(row.textContent).toContain(notice);
+        // 다시 읽을 수 없으니 리뷰 할 일을 연다.
+        expect(q(row, "checklist-link")?.textContent).toBe(t("missions.result.openTask"));
+        expect(ui.container.querySelector(".mission-review-notice")?.textContent?.trim()).toBe(notice);
+      } else {
+        expect(ui.container.querySelector(".mission-review-report")?.textContent).toContain(notice);
+      }
+      expect([...ui.container.querySelectorAll("button")].map(button => button.textContent))
+        .not.toContain(t("missions.common.retry"));
+      expect(ui.container.querySelector("[role=alert]")).toBeNull();
+      expect(new Set(reads)).toEqual(expired);
+      expect(reads).toHaveLength(expired.size);
+    } finally { ui.unmount(); }
+  });
+
+  it("만료된 리뷰 기록이 있어도 다른 기록이 일시 오류로 실패했으면 재시도를 남긴다", async () => {
+    const client = installMockClient();
+    const { mission, reviewTask, reviewRun } = await stage();
+    const older = await uploadMockText(client, "older");
+    seedStore({ runs: [fakeRun(mission.id, reviewTask, "succeeded", {
+      started_at: "2026-09-13T01:00:00.000Z", result_ref: older,
+    }), reviewRun] });
+    const read = client.artifactRead.bind(client);
+    vi.spyOn(client, "artifactRead").mockImplementation(async params => {
+      if (params.artifact_id === older.id) throw new RpcClientError("CONTENT_EXPIRED", "expired");
+      if (params.artifact_id === reviewRun.result_ref!.id) throw new RpcClientError("STORAGE_UNAVAILABLE", "busy", true);
+      return read(params);
+    });
+    const ui = render(mission);
+    try {
+      await flushAsync();
+      const row = q(ui.container, "checklist-review")!;
+      expect(row.textContent).toContain(t("missions.flow.reviewEvidence.failed"));
+      expect(q(row, "checklist-link")?.textContent).toBe(t("missions.common.retry"));
     } finally { ui.unmount(); }
   });
 

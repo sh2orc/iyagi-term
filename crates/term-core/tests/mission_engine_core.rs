@@ -83,6 +83,7 @@ fn mission(binding: &Id) -> Mission {
             role: Role::Lead,
             primary_binding_id: binding.clone(),
             fallback_binding_ids: Vec::new(),
+            pool_binding_ids: None,
         }],
         plan_revision: 0,
         candidate_id: None,
@@ -92,6 +93,7 @@ fn mission(binding: &Id) -> Mission {
         created_at: String::new(),
         updated_at: String::new(),
         archived_at: None,
+        content_pinned_at: None,
         accepted_at: None,
         failure_code: None,
     }

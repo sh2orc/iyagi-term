@@ -160,10 +160,10 @@ function FleetPeerNote({ message, cursor, target, onReply, onNoteSender, onLoade
   const [retry, setRetry] = useState(0);
   const body = useArtifactText(message.body_ref, retry);
   const note = useTeamNote(message, body.text);
-  // 원문 조회 실패나 로딩 중 닫기는 새 메모 확인으로 처리하지 않는다.
+  // 원문 조회 실패나 로딩 중 닫기는 새 메모 확인으로 처리하지 않는다. 만료된 원문은 더 읽을 것이 없으므로 확인한 것으로 본다.
   useLayoutEffect(() => {
-    if (!body.error && body.text !== null) onLoaded?.();
-  }, [body.error, body.text, onLoaded]);
+    if (body.expired || (!body.error && body.text !== null)) onLoaded?.();
+  }, [body.expired, body.error, body.text, onLoaded]);
   const sender = note.sender && note.senderRunId && note.sender.id !== message.target_task_id ? {
     task: note.sender, runId: note.senderRunId,
   } : null;
@@ -195,6 +195,7 @@ function FleetPeerNote({ message, cursor, target, onReply, onNoteSender, onLoade
     onNoteSender({ taskId: visibleSender, reply: () => replyAction.current?.() });
     return () => onNoteSender(null);
   }, [onNoteSender, visibleSender]);
+  if (body.expired) return <small role="status">{t("missions.error.code.contentExpired")}</small>;
   if (body.error) return <button type="button" className="fleet-note-retry" onClick={event => {
     if (document.activeElement === event.currentTarget) {
       event.currentTarget.closest<HTMLElement>(".fleet-note-preview, .fleet-agent-chat")?.focus({ preventScroll: true });

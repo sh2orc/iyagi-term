@@ -1,0 +1,51 @@
+/* One card per CLI. Everything the person decides here fits in one glance: who works, on which model. */
+.swarm { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.swarm > p { margin: 0; }
+.swarm > strong { font-size: 14px; }
+.swarm-clis { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 186px), 1fr)); gap: 8px; }
+.swarm-cli {
+  --cli: var(--fg-muted);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+.swarm-cli[data-llm="codex"] { --cli: #5999ed; }
+.swarm-cli[data-llm="claude"] { --cli: #e4865e; }
+.swarm-cli[data-llm="claude:zai-coding-plan"] { --cli: #45baa0; }
+.swarm-cli[data-llm="claude:minimax-m-plan"] { --cli: #d9a92b; }
+.swarm-cli[data-llm="kimi"] { --cli: #10c8e6; }
+.swarm-cli[data-llm="gemini"] { --cli: #9f88ed; }
+.swarm-cli[data-on] { border-color: var(--cli); background: color-mix(in srgb, var(--cli) 9%, transparent); }
+.swarm-cli[data-failed] { border-color: var(--danger); }
+.swarm-cli-head { display: flex; flex: 1; align-items: flex-start; justify-content: space-between; gap: 6px; }
+.swarm .swarm-cli-head > select { max-width: 124px; min-height: 26px; padding-block: 2px; font-size: 12px; }
+.swarm-cli > select { width: 100%; min-width: 0; }
+.swarm .swarm-cli-name {
+  display: grid;
+  flex: 1;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-self: stretch;
+  align-content: start;
+  align-items: center;
+  gap: 8px;
+  min-height: 26px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.swarm-cli-name input { accent-color: var(--cli); margin: 0; }
+.swarm .swarm-cli-name small { grid-column: 2; font-weight: 400; overflow-wrap: anywhere; }
+.swarm-cli-failure { margin: 0; color: var(--danger); font-size: 12px; overflow-wrap: anywhere; }
+.swarm-flow { display: flex; flex-wrap: wrap; gap: 6px 10px; margin: 0; align-items: center; }
+.swarm-flow > div { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.swarm-flow > div:not(:last-child)::after { content: "→"; color: var(--fg-muted); }
+.swarm-flow dt { color: var(--fg-muted); }
+.swarm-flow dd { margin: 0; font-weight: 600; overflow-wrap: anywhere; }
+.swarm-flow dd small { margin-inline-start: 6px; font-weight: 400; }
+.swarm-others { margin: 0; padding: 0; list-style: none; font-size: 12px; }
+@media (max-width: 620px), (any-pointer: coarse) {
+  .swarm .swarm-cli-name, .swarm select, .swarm .swarm-cli-head > select { min-height: 44px; }
+}

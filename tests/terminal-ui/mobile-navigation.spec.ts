@@ -315,6 +315,40 @@ test("키보드로 열린 목록에서 제거하면 이웃 항목과 홈의 원�
   await expect(session).toBeInViewport({ ratio: 1 });
 });
 
+/**
+ * 호스트가 지워지면 그 호스트의 열린 항목도 사라진다. 초점이 그 항목에 있었다면 이웃 항목으로 옮기지만, 호스트 관리에서
+ * 키보드로 지울 때는 초점이 호스트 관리에 있다 — 예전에는 방금 본 터미널의 항목(홈으로 돌아올 때 초점을 받는다)을
+ * 여전히 초점 있는 항목으로 기억해, 그 호스트를 지우면 초점이 화면 아래 열린 목록으로 끌려갔다.
+ */
+test("초점이 있던 열린 항목이 호스트와 함께 사라지면 이웃 항목으로 가고, 호스트 관리에서 키보드로 지우면 초점이 호스트 관리에 남는다", async ({ page }) => {
+  await openPair(page, "Office B");
+  await page.evaluate(async () => {
+    window.__mockHosts!.add("host-c", "Office C");
+    const path = "/src/features/bridge/ipc.ts";
+    const { tauriIpcAdapter } = await import(path);
+    tauriIpcAdapter.invoke = async (command: string) => {
+      if (command !== "hosts_remove") throw new Error(command);
+      return true;
+    };
+  });
+  await openAndReturn(page, "Office C");
+  const entries = page.locator(".mobile-open-terminal");
+  const row = (id: string) => page.locator(`.host-row[data-host-id="${id}"]`);
+  const click = (button: HTMLElement) => button.click();
+  // 누른 단추가 초점을 받지 않을 때(WebKit의 터치)처럼 초점을 항목에 둔 채 지운다.
+  await entries.filter({ hasText: "Office B" }).focus();
+  await page.locator(".mobile-home > button").evaluate(click);
+  await row("host-b").locator("button").last().evaluate(click);
+  await row("host-b").locator("button.danger").evaluate(click);
+  await expect(entries).toHaveCount(2);
+  await expect(entries.filter({ hasText: "Office C" })).toBeFocused();
+
+  await row("host-c").locator("button").last().press("Enter");
+  await row("host-c").locator("button.danger").press("Enter");
+  await expect(entries).toHaveCount(1);
+  await expect(page.locator(".host-local button")).toBeFocused();
+});
+
 test("창을 좁혀도 선택한 항목이 보이고 옆 항목의 제거 단추는 한 번에 눌린다", async ({ page }) => {
   await page.setViewportSize({ width: 375, height: 667 });
   await openPair(page, "Deployment Staging East");

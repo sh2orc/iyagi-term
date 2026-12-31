@@ -1,6 +1,7 @@
 import type { Binding } from "../../generated/Binding";
 import type { Policy } from "../../generated/Policy";
 import type { Role } from "../../generated/Role";
+import type { RoleBinding } from "../../generated/RoleBinding";
 import type { RuntimeKind } from "../../generated/RuntimeKind";
 import type { TeamTemplate } from "../../generated/TeamTemplate";
 import { canAssignRole, isExperimentalBinding, roleTaskKind, validResourcePolicy } from "./bindingSupport";
@@ -73,6 +74,9 @@ export function policyWithReviewMode(policy: Policy, requireReview: boolean): Po
   if (requireReview) return { ...policy, require_independent_review: true };
   return { ...policy, require_independent_review: false, allowed_roles: policy.allowed_roles.filter((role) => role !== "reviewer") };
 }
+
+/** Every connection that takes a role's new tasks: the primary and the CLIs that share its work. */
+export const roleMembers = (entry: RoleBinding) => [entry.primary_binding_id, ...(entry.pool_binding_ids ?? [])];
 
 /** 리뷰 생략이면 reviewer 역할 연결을 뺀다. */
 export function missionRoleBindings<T extends { role: Role }>(bindings: readonly T[], requireReview: boolean): T[] {

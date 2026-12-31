@@ -1,8 +1,8 @@
-import { memo, useCallback, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type Ref } from "react";
+import { createContext, memo, useCallback, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type Ref } from "react";
 import type { Mission } from "../../generated/Mission";
 import { useI18n } from "../../i18n";
 import { missionStateLabelKey, missionTitleIds, phaseLabelKey, primaryCliNames } from "./labels";
-import { ambiguousRepositoryNames, fleetAttention, isFinishedMissionState, repositoryName } from "./missionStatus";
+import { ambiguousRepositoryNames, fleetAttention, isFinishedMissionState, isRunningMissionState, repositoryName } from "./missionStatus";
 import { groupMissions, type GroupBoardDraft, MissionGroupBoard } from "./MissionGroups";
 import type { MissionGroup } from "./groupStorage";
 import { useMapSelection } from "./useMapSelection";
@@ -16,10 +16,12 @@ function lane(mission: Mission): Lane {
   if (attention === "acceptance") return "review";
   if (attention) return "action";
   if (isFinishedMissionState(mission.state)) return "ended";
-  return mission.state === "running" ? "working" : "waiting";
+  return isRunningMissionState(mission.state) ? "working" : "waiting";
 }
 
 export type MissionMapView = "cards" | "groups" | "spaces" | "status" | "repository";
+// 3D 구역 머리말의 '편집'이 그 그룹의 편집기를 연다. 새 AI 작업이 꺼져 그룹 화면이 없으면 값도 없다.
+export const GroupEditContext = createContext<((group: MissionGroup) => void) | undefined>(undefined);
 
 function groupLanes(missions: Mission[], byRepo: boolean) {
   const groups = new Map<string, Mission[]>();
@@ -100,6 +102,8 @@ interface MapProps {
   onLeaveCards?: () => void;
   onLeaveSpaces?: () => void;
   missions: Mission[];
+  /** 결과를 아직 확인하지 못했다. 빈 배열을 0건으로 안내하지 않는다. */
+  countUnknown?: boolean;
   pins?: ReadonlySet<string>;
   cliByBinding: ReadonlyMap<string, string> | null;
   onOpen: (mission: Mission) => void;
@@ -137,6 +141,24 @@ export const MissionMap = memo(function MissionMap(props: MapProps) {
     if (next !== mode) saveViewDraft();
     (props.onViewChange ?? setLocalView)(next);
   };
+  const focusEditor = useRef(false);
+  const editGroup = (group: MissionGroup) => {
+    // 그룹 화면이 하던 대로 다른 그룹의 미저장 초안은 옆에 두고, 이 그룹에 남긴 초안이 있으면 이어 연다.
+    const editors = new Map(boardDraft?.editors);
+    const open = boardDraft?.editing;
+    if (open?.state) editors.set(open.group?.id, open.state);
+    const state = editors.get(group.id);
+    editors.delete(group.id);
+    setBoardDraft({ editing: { group, state }, editors });
+    focusEditor.current = true;
+    setView("groups");
+  };
+  useLayoutEffect(() => {
+    // 누른 버튼은 3D 공간과 함께 사라지므로 열린 편집기의 이름 입력에서 이어간다.
+    if (!focusEditor.current || mode !== "groups") return;
+    focusEditor.current = false;
+    map.current?.querySelector<HTMLInputElement>('.mission-group-editor input[type="text"]')?.focus();
+  });
   useLayoutEffect(() => {
     // 복귀 후에는 편집기가 초안을 관리한다. 저장·취소한 내용은 다시 복원하지 않는다.
     if (!props.inspectorOnly && mode === "groups" && boardDraft) setBoardDraft(null);
@@ -151,7 +173,7 @@ export const MissionMap = memo(function MissionMap(props: MapProps) {
     </button>);
   return <section ref={map} className="mission-map" aria-label={t("missions.map.title")}>
     <header>
-      <strong>{t("missions.map.title")} <b>{props.missions.length}</b></strong>
+      <strong>{t("missions.map.title")} {(props.missions.length > 0 || !props.countUnknown) && <b>{props.missions.length}</b>}</strong>
       {props.cards && props.missions.length > 0 && <span className={mode === "spaces" ? "muted" : "mission-sr-only"}>
         {t(mode === "spaces" ? "missions.fleet.spaceHint" : !props.inspector ? "missions.fleet.inspectHint"
           : props.missions.length > 1 ? "missions.fleet.switchHint" : "missions.fleet.closeHint")}
@@ -167,12 +189,17 @@ export const MissionMap = memo(function MissionMap(props: MapProps) {
           <summary>{mode === "cards" || mode === "spaces" ? t("missions.map.other") : t(`missions.map.${mode}`)}</summary>
           <div>{otherViews}</div>
         </details> : otherViews}
+        {/* 이름 변경·삭제가 '다른 보기' 안에만 있으면 찾지 못한다. 같은 그룹 화면을 머리줄에서 바로 연다. */}
+        {props.cards && props.onCreate && <button type="button" data-manage-groups aria-pressed={mode === "groups"}
+          onClick={() => setView("groups")}>{t("missions.groups.manage")}</button>}
       </div>
     </header>
     {props.replyShortcuts}
     <div className="mission-map-layout" data-inspecting={!!props.inspector || undefined}>
       <div className="mission-map-content">
-        {mode === "cards" ? props.cards : mode === "spaces" ? props.spaces : mode === "groups" && props.onCreate
+        {mode === "cards" ? props.cards : mode === "spaces"
+          ? <GroupEditContext.Provider value={props.onCreate && editGroup}>{props.spaces}</GroupEditContext.Provider>
+          : mode === "groups" && props.onCreate
           ? <MissionGroupBoard {...props} onCreate={props.onCreate} filtered={!!props.filtered}
               boardDraft={boardDraft} readBoard={readBoard} onLeaveBoard={setBoardDraft} />
           : <MissionLanes {...props} byRepo={mode === "repository"} />}

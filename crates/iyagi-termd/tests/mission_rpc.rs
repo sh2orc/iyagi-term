@@ -354,9 +354,12 @@ fn mission_create_snapshot_events_and_control_roundtrip() {
 
     // 6. Control: start (draft→running), pause (running→paused instantly —
     // no live runs exist before the engine), cancel (paused→stopping→cancelled).
-    let control = |client: &mut Client, action: &str, revision: &str| {
-        client
-            .request(
+    // The engine may advance the started mission in between on a slow host: re-apply
+    // on the revision the conflict names, as a client does.
+    let control = |client: &mut Client, action: &str, expected: &Value| -> Value {
+        let mut revision = expected.as_str().unwrap().to_string();
+        for _ in 0..5 {
+            let outcome = client.request(
                 "mission.control",
                 json!({
                     "request_id": uuid(),
@@ -364,10 +367,23 @@ fn mission_create_snapshot_events_and_control_roundtrip() {
                     "expected_revision": revision,
                     "action": action,
                 }),
-            )
-            .expect(action)
+            );
+            match outcome {
+                Err(error) if error["code"] == "REVISION_CONFLICT" => {
+                    let current = &error["details"]["current_revision"];
+                    revision = current.as_str().unwrap().to_string();
+                }
+                outcome => {
+                    let result = outcome.expect(action);
+                    let next = revision.parse::<u64>().unwrap() + 1;
+                    assert_eq!(result["revision"], next.to_string());
+                    return result;
+                }
+            }
+        }
+        panic!("{action} kept conflicting");
     };
-    let started = control(&mut client, "start", "1");
+    let started = control(&mut client, "start", &json!("1"));
     assert_eq!(started["revision"], "2");
     let started_snapshot = client
         .request(
@@ -387,12 +403,9 @@ fn mission_create_snapshot_events_and_control_roundtrip() {
         "start atomically creates the first Lead task"
     );
     assert_eq!(tasks[0]["value"]["kind"], "plan");
-    let paused = control(&mut client, "pause", "2");
-    assert_eq!(paused["revision"], "3");
-    let resumed = control(&mut client, "resume", "3");
-    assert_eq!(resumed["revision"], "4");
-    let cancelled = control(&mut client, "cancel", "4");
-    assert_eq!(cancelled["revision"], "5");
+    let paused = control(&mut client, "pause", &started["revision"]);
+    let resumed = control(&mut client, "resume", &paused["revision"]);
+    let cancelled = control(&mut client, "cancel", &resumed["revision"]);
 
     // 7. Stale revision is a REVISION_CONFLICT with current_revision detail.
     let stale = client.request(
@@ -406,7 +419,7 @@ fn mission_create_snapshot_events_and_control_roundtrip() {
     );
     let stale = stale.unwrap_err();
     assert_eq!(stale["code"], "REVISION_CONFLICT");
-    assert_eq!(stale["details"]["current_revision"], "5");
+    assert_eq!(stale["details"]["current_revision"], cancelled["revision"]);
 
     // 8. mission.list shows the mission; the archived list does not.
     let listed = client
@@ -419,15 +432,8 @@ fn mission_create_snapshot_events_and_control_roundtrip() {
     assert_eq!(items.len(), 1);
     assert_eq!(items[0]["id"], mission_id.as_str());
 
-    // 9. mission.changed hints arrived on the control connection.
-    let mut changed = 0;
-    while let Some(_event) = client.pop_event("mission.changed") {
-        changed += 1;
-    }
-    assert!(
-        changed >= 5,
-        "expected mission.changed hints, got {changed}"
-    );
+    // 9. The hint for the newest commit arrived on the control connection.
+    client.wait_mission_seq(cancelled["revision"].as_str().unwrap().parse().unwrap());
 
     daemon.kill();
 }
@@ -935,4 +941,74 @@ fn binding_save_rejects_the_resource_policies_a_terminal_launch_rejects() {
     binding.resource_policy.memory_max_bytes = None;
     assert!(save(&mut client, &binding).is_ok());
     daemon.kill();
+}
+
+/// Older daemons could save a task over one frame. It is read in pieces, and pieces of two
+/// revisions are never joined.
+#[test]
+fn a_task_over_one_frame_is_listed_in_parts_and_starts_over_when_it_changes() {
+    let data = tempfile::tempdir().expect("isolated daemon data");
+    let repo = tempfile::tempdir().expect("isolated repository");
+    let path = repo.path().canonicalize().unwrap();
+    init_repository(&path);
+    let daemon = DaemonProc::spawn_on(data.path().into(), "mission-parts", None);
+    let (mut client, _) = Client::control(&daemon.endpoint, &daemon.token);
+    let mut create = |title: &str| {
+        let goal = upload_artifact(&mut client, "text/plain", b"goal");
+        let params = create_params(goal, path.to_str().unwrap(), title);
+        client.request("mission.create", params).unwrap()
+    };
+    let older = create("Older")["mission_id"].clone();
+    let big = create("Big");
+    let requirements: Vec<Value> = (0..32)
+        .map(|_| json!({"id": uuid(), "text": "\"가".repeat(512), "verification_ids": [], "human_check": true}))
+        .collect();
+    let db = rusqlite::Connection::open(data.path().join("data/iyagi.db")).unwrap();
+    db.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+    let changed = db
+        .execute(
+            "UPDATE orch_missions SET document_json = json_set(document_json, '$.requirements', json(?1)) WHERE id = ?2",
+            [json!(requirements).to_string(), big["mission_id"].as_str().unwrap().into()],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+
+    let list = |client: &mut Client, cursor: &Value| {
+        let params = json!({"cursor": cursor, "limit": 50, "archived": false});
+        client.request("mission.list", params).unwrap()
+    };
+    let first = list(&mut client, &Value::Null);
+    assert_eq!(first["offset"], 0);
+    // A client that cannot join pieces must not take this page for a complete one.
+    assert!(first.get("items").is_none() && first.get("next_cursor").is_none());
+    let second = list(&mut client, &first["part_cursor"]);
+    assert!(second["offset"].as_u64().unwrap() > 0);
+
+    client
+        .request(
+            "mission.control",
+            json!({
+                "request_id": uuid(), "mission_id": big["mission_id"],
+                "expected_revision": big["revision"], "action": "cancel",
+            }),
+        )
+        .unwrap();
+    let mut page = list(&mut client, &second["part_cursor"]);
+    assert_eq!(page["offset"], 0, "the changed task starts over");
+    let mut text = page["part"].as_str().unwrap().to_string();
+    while page.get("part_cursor").is_some() {
+        page = list(&mut client, &page["part_cursor"]);
+        assert_eq!(page["offset"], text.len());
+        text += page["part"].as_str().unwrap();
+    }
+    let read: Value = serde_json::from_str(&text).unwrap();
+    assert!(text.len() > 65_536);
+    assert_eq!(read["state"], "cancelled");
+    assert_eq!(read["requirements"], json!(requirements));
+
+    // The listing goes on from the task's first place: nothing is repeated or left out.
+    let rest = list(&mut client, &page["next_cursor"]);
+    assert_eq!(rest["items"].as_array().unwrap().len(), 1);
+    assert_eq!(rest["items"][0]["id"], older);
+    assert_eq!(rest["next_cursor"], Value::Null);
 }

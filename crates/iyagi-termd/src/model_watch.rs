@@ -683,7 +683,7 @@ fn claude_current(
 /// `<claude_home>/projects/<slug(cwd)>/<session>.jsonl`. 프로젝트 디렉터리가 있는데
 /// 파일만 없으면 아직 기록 전이다(다음에 다시). 디렉터리 이름 규칙이 다른 경우
 /// (긴 경로 등)에만 세션 id로 폴백 검색한다.
-fn claude_transcript_path(
+pub(crate) fn claude_transcript_path(
     claude_home: &Path,
     session_id: &str,
     cwd: Option<&str>,
@@ -906,7 +906,11 @@ fn codex_current(
 
 /// 세션 id의 rollout 파일. 열린 파일(구버전)을 먼저 보고, 없으면
 /// `<codex_home>/sessions/YYYY/MM/DD/`를 최근 날짜부터 훑는다.
-fn find_codex_rollout(codex_home: &Path, session_id: &str, pid: Option<u32>) -> Option<PathBuf> {
+pub(crate) fn find_codex_rollout(
+    codex_home: &Path,
+    session_id: &str,
+    pid: Option<u32>,
+) -> Option<PathBuf> {
     let suffix = format!("{session_id}.jsonl");
     let is_match = |path: &Path| {
         path.file_name()

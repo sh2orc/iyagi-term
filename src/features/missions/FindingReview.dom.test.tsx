@@ -3,6 +3,7 @@ import type { Finding } from "../../generated/Finding";
 import { FindingReview } from "./FindingReview";
 import { MISSION_TEXT_MAX_BYTES, uploadTextArtifact } from "./artifactUpload";
 import { t, useI18nStore } from "../../i18n";
+import { RpcClientError } from "../daemon/client";
 import { click, fakeMission, fakeRef, flushAsync, installMockClient, renderUi, resetAllMissionState, setValue, uploadMockText } from "./testSupport";
 
 vi.mock("./artifactUpload", async original => ({ ...await original<typeof import("./artifactUpload")>(), uploadTextArtifact: vi.fn() }));
@@ -82,6 +83,36 @@ it.each(["ko", "en"] as const)("%s 리뷰 지적 본문 중 선택한 해제 사
     expect(read.mock.calls[2][0].artifact_id).toBe(reason.id);
     expect([...ui.container.querySelectorAll(".mission-finding-body")].map(node => node.textContent))
       .toEqual([t("missions.finding.bodyError"), "이전 버전에서만 발생합니다."]);
+  } finally { ui.unmount(); }
+});
+
+it("보관 기간이 지난 리뷰 근거는 만료만 안내하고 일시 오류가 난 해제 사유만 다시 읽는다", async () => {
+  const { client, props } = setup();
+  const evidence = await uploadMockText(client, "검토 근거");
+  const reason = await uploadMockText(client, "이전 버전에서만 발생합니다.");
+  let busy = true;
+  const original = client.artifactRead.bind(client);
+  const read = vi.spyOn(client, "artifactRead").mockImplementation(async params => {
+    if (params.artifact_id === evidence.id) throw new RpcClientError("CONTENT_EXPIRED", "expired");
+    if (busy) throw new RpcClientError("STORAGE_UNAVAILABLE", "busy", true);
+    return original(params);
+  });
+  const finding: Finding = { ...props.finding, resolution: "dismissed", evidence_ref: evidence, resolution_ref: reason };
+  const ui = renderUi(<FindingReview {...props} finding={finding} />);
+  const bodies = () => [...ui.container.querySelectorAll(".mission-finding-body")];
+  try {
+    await flushAsync();
+    expect(bodies().map(node => node.textContent)).toEqual([t("missions.error.code.contentExpired"), t("missions.finding.bodyError")]);
+    expect(bodies()[0].getAttribute("role")).toBe("status");
+    expect(bodies()[0].getAttribute("aria-busy")).toBe("false");
+    const buttons = [...ui.container.querySelectorAll("button")];
+    expect(buttons.map(button => button.textContent)).toEqual([t("missions.finding.retryReason")]);
+    busy = false;
+    click(buttons[0]);
+    await flushAsync();
+    expect(bodies().map(node => node.textContent)).toEqual([t("missions.error.code.contentExpired"), "이전 버전에서만 발생합니다."]);
+    expect(ui.container.querySelector("button")).toBeNull();
+    expect(read.mock.calls.filter(([params]) => params.artifact_id === evidence.id)).toHaveLength(1);
   } finally { ui.unmount(); }
 });
 

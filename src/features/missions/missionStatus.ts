@@ -17,6 +17,11 @@ export function isFinishedMissionState(state: MissionState): boolean {
   return FINISHED_STATES.has(state);
 }
 
+/** 일시정지나 중단을 눌러도 CLI의 종료를 확인할 때까지는 실행 중이다. */
+export function isRunningMissionState(state: MissionState): boolean {
+  return RUNNING_STATES.has(state);
+}
+
 /** 작업 목록의 그룹(표시 순서 = 이 배열 순서). 보관됨은 별도 목록이다. */
 export const MISSION_LIST_GROUPS = ["decision", "acceptance", "active", "finished", "archived"] as const;
 export type MissionListGroup = (typeof MISSION_LIST_GROUPS)[number];

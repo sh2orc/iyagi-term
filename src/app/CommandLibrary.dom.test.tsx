@@ -121,6 +121,63 @@ it("템플릿 삭제 실패 후 Escape로 확인을 취소하면 오류를 닫�
   }
 });
 
+it("템플릿 삭제 확인은 새로 누른 것만 받는다 — 더블클릭·두 번 두드리기의 둘째 누름은 확인을 닫지도 삭제하지도 않는다", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const entry = { id: "build", name: "Build", pattern: "npm run build", at_ms: 1, pinned: false, outcome: null };
+  const terminalPalette = vi.fn().mockRejectedValue(new Error("offline"));
+  const host = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(host);
+  // 누른 수단은 pointerdown에만 실린다 — 클릭은 누름 횟수와 시각만 가지고, 키보드로 누르면 pointerdown이 없다.
+  const press = (target: Element, pointerType: string, detail: number, at: number) => act(async () => {
+    if (detail > 0) target.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, pointerType }));
+    const click = new MouseEvent("click", { bubbles: true, cancelable: true, detail });
+    Object.defineProperty(click, "timeStamp", { value: at });
+    target.dispatchEvent(click);
+  });
+  const remove = () => host.querySelector<HTMLButtonElement>("button[aria-expanded]")!;
+  const group = () => host.querySelector('[role="group"]');
+  const cancel = () => group()!.querySelector<HTMLButtonElement>("button[aria-keyshortcuts]")!;
+  const confirm = () => group()!.querySelector<HTMLButtonElement>("button[aria-describedby]")!;
+  try {
+    act(() => root.render(<CommandEditor client={{ terminalPalette }} target="local"
+      view={{ scope: "templates", edit: entry }} navigate={vi.fn()} />));
+    // 마우스 더블클릭: 둘째 클릭(누름 횟수 2)은 삭제 단추에도, 그 자리에 온 취소·삭제 확인에도 듣지 않는다.
+    await press(remove(), "mouse", 1, 1000);
+    for (const target of [remove(), cancel(), confirm()]) await press(target, "mouse", 2, 1100);
+    expect(group()).not.toBeNull();
+    expect(terminalPalette).not.toHaveBeenCalled();
+    // 마우스로 새로 누른 것(누름 횟수 1)은 바로 듣는다.
+    await press(cancel(), "mouse", 1, 1101);
+    expect(group()).toBeNull();
+    // 터치: 둘째 두드림이 누름 횟수 1로 와도 확인을 띄운 두드림에서 0.5초 안이면 듣지 않는다.
+    await press(remove(), "touch", 1, 5000);
+    for (const target of [remove(), cancel(), confirm()]) await press(target, "touch", 1, 5499);
+    expect(group()).not.toBeNull();
+    expect(terminalPalette).not.toHaveBeenCalled();
+    // 키보드(누름 횟수 0)는 기다리지 않는다.
+    await act(async () => cancel().click());
+    expect(group()).toBeNull();
+    // 0.5초는 확인을 띄운 두드림부터 센다 — 받지 않은 두드림이 기다림을 늘리지 않는다.
+    await press(remove(), "touch", 1, 9000);
+    await press(confirm(), "touch", 1, 9499);
+    expect(terminalPalette).not.toHaveBeenCalled();
+    await press(confirm(), "touch", 1, 9500);
+    expect(terminalPalette).toHaveBeenCalledTimes(1);
+    expect(terminalPalette).toHaveBeenCalledWith({ action: "delete", id: entry.id });
+    // 터치 뒤 키보드로 연 확인은 앞선 두드림의 수단을 이어받지 않는다.
+    await press(cancel(), "mouse", 1, 12000);
+    await press(remove(), "touch", 1, 13000);
+    await press(cancel(), "touch", 1, 14000);
+    await press(remove(), "keyboard", 0, 14000);
+    await press(confirm(), "mouse", 1, 14001);
+    expect(terminalPalette).toHaveBeenCalledTimes(2);
+  } finally {
+    act(() => root.unmount());
+    host.remove();
+    vi.unstubAllGlobals();
+  }
+});
+
 it("가려져 실행할 수 없는 명령은 선택하지 않고 방향키로 건너뛴다", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   const entries = [

@@ -1,6 +1,8 @@
 import { act } from "react";
 import { expect, it, vi } from "vitest";
 import { t } from "../../i18n";
+import type { ExecRecord } from "../../generated/ExecRecord";
+import { fleetActivity } from "./FleetProgress";
 import { newBinding } from "./configuration";
 import { InspectorExecutionCounts } from "./MissionFleet";
 import { notifyBindingEdited } from "./usePendingBinding";
@@ -16,6 +18,53 @@ import {
   resetAllMissionState,
   uploadMockText,
 } from "./testSupport";
+
+it("프로세스가 종료된 실행은 작업 탭을 열지 않아도 저장 지연으로 구분한다", async () => {
+  resetAllMissionState();
+  const client = installMockClient({ resourceIntervalMs: 0 });
+  const mission = fakeMission({ semantic_revision: "5" });
+  const tasks = [0, 1].map(ordinal => fakeTask(mission.id, "running", { ordinal }));
+  const runs = tasks.map(task => fakeRun(mission.id, task, "running", { exec_id: "exec-" + task.id }));
+  const execs = runs.map(run => ({
+    id: run.exec_id, run_id: run.id, mission_id: mission.id, state: "exited",
+    ended_at: new Date(Date.now() - 3600000).toISOString(), exit_code: 0,
+  } as ExecRecord));
+  const read = vi.spyOn(client, "missionSnapshot").mockResolvedValue({
+    mission_id: mission.id, snapshot_id: "closed", at_seq: "5", revision: "5",
+    expires_at: mission.created_at, next_cursor: null, entities: [
+      { kind: "mission", value: mission },
+      ...tasks.map(value => ({ kind: "task" as const, value })),
+      ...runs.map(value => ({ kind: "run" as const, value })),
+      ...execs.map(value => ({ kind: "exec" as const, value })),
+    ],
+  });
+  const view = (revision: string) => <InspectorExecutionCounts mission={{ ...mission, revision }}
+    primaryClis="" refreshKey="same" showOutput={true} onDecision={vi.fn()} />;
+  const ui = renderUi(view("5"));
+  try {
+    await flushAsync(12);
+    const status = ui.container.querySelector("[data-execution-status]");
+    expect(status?.textContent).toContain(t("missions.team.liveCount", { count: 0 }));
+    expect(status?.textContent).toContain(t("missions.process.resultStalled") + " 2");
+    expect(ui.container.querySelectorAll("button[data-fleet-run]")).toHaveLength(0);
+    const reads = read.mock.calls.length;
+    ui.rerender(view("6"));
+    await flushAsync(12);
+    expect(read).toHaveBeenCalledTimes(reads);
+  } finally {
+    ui.unmount();
+    client.dispose();
+    resetAllMissionState();
+  }
+});
+
+it("진행률은 실제 실행과 결과 저장을 따로 보여 준다", () => {
+  const row = { mission_id: "m", revision: "5", total: 3, done: 0, running: 1, finalizing: 2,
+    current_task: "API", automatic_wait: 0, running_binding_ids: [] };
+  expect(fleetActivity(t, row)?.label).toContain(t("missions.process.savingResult") + " 2");
+  expect(fleetActivity(t, { ...row, running: 0, current_task: null }, true)?.label)
+    .toBe(t("missions.process.resultStalled") + " 2");
+});
 
 it.each([false, true])("통합 관제 검사기는 배정 모델 조회에 실패하면 안내하고 배정 정보만 다시 읽는다 · 같은 연결 %s", async sameId => {
   resetAllMissionState();

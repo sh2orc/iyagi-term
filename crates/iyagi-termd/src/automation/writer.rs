@@ -768,6 +768,20 @@ fn resolve_endpoint(
     Ok(resolved)
 }
 
+/// 저장된 연결 가운데 `base_url`의 키로 `model`을 부를 곳 — 그 연결을 지웠으면 None.
+pub(super) fn endpoint_at(
+    state: &DaemonState,
+    base_url: &str,
+    model: &str,
+) -> Result<Option<Endpoint>, String> {
+    let pending = with_store(state, |store| Ok(store.pending_endpoint(Some(base_url))))
+        .map_err(|error| error.message)?;
+    Ok(resolve_endpoint(state, pending)?.map(|endpoint| Endpoint {
+        model: model.to_owned(),
+        ..endpoint
+    }))
+}
+
 // Credentials are deliberately not versioned. A pinned endpoint never
 // borrows a saved key for another address (even a different path).
 pub(super) fn endpoint_for(
@@ -1735,7 +1749,7 @@ fn reply_content(answer: &Value) -> Result<String, Failure> {
     }
 }
 
-fn agent_name(agent: Option<&str>) -> &str {
+pub(super) fn agent_name(agent: Option<&str>) -> &str {
     match agent {
         Some("claude") => "Claude Code",
         Some("codex") => "Codex CLI",

@@ -39,6 +39,7 @@ import { useShellProfileStore } from "../stores/shellProfileStore";
 import { useWorkbenchStore } from "../store/workbenchStore";
 import { useCompositionKeys } from "./useCompositionKeys";
 import { keepTabStops } from "./plainTabStops";
+import { pointerMoved } from "./pointerMoved";
 import { useI18n, useI18nStore, useLanguageSaveFailed } from "../i18n";
 import { registerCatalog } from "../i18n/core";
 import { settingsPageCatalog } from "../i18n/settingsPageCatalog";
@@ -111,6 +112,9 @@ export function SettingsPage({ client, platform, hosts }: { client: DaemonClient
   const resultsRef = useRef<HTMLUListElement>(null);
   const [highlight, setHighlight] = useState<{ id: string; group: SettingsGroupId } | null>(null);
   const [resetStep, setResetStep] = useState<"initial" | "confirm" | "closed">("initial");
+  // 초기화 영역을 누른 수단은 pointerdown에서 읽는다 — WebKit은 두드림의 클릭을 mouse로 알린다.
+  const resetPointer = useRef("");
+  const resetTapAt = useRef(-Infinity);
   const [capabilities, setCapabilities] = useState<Capabilities | null>(null);
   const [loadError, setLoadError] = useState(false);
   const [capabilityAttempt, retryCapabilities] = useReducer((n: number) => n + 1, 0);
@@ -124,6 +128,7 @@ export function SettingsPage({ client, platform, hosts }: { client: DaemonClient
   useEffect(() => keepTabStops(contentRef.current), []);
   const probe = getManagedRunDeps()?.probe ?? null;
   const [profileCloseAttempt, setProfileCloseAttempt] = useState(0);
+  const cancelProfileDelete = useRef<(() => void) | null>(null);
   const onProfileDirtyChange = useCallback((dirty: boolean) => {
     if (useWorkbenchStore.getState().profileDirty !== dirty) useWorkbenchStore.setState({ profileDirty: dirty });
     if (!dirty) setProfileCloseAttempt(0);
@@ -155,6 +160,18 @@ export function SettingsPage({ client, platform, hosts }: { client: DaemonClient
     if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
     if (useWorkbenchStore.getState().modal !== null) return;
     event.preventDefault();
+    // 사용자 셸 삭제 확인이 열려 있으면 목록 밖에서 누른 Esc도 그 확인만 닫는다 — 초점과 고치던 값은 그대로 둔다.
+    const shellCancel = event.currentTarget.querySelector<HTMLButtonElement>(
+      '.settings-panel:not([hidden]) .custom-shell-list [aria-keyshortcuts="Escape"]');
+    if (shellCancel) {
+      shellCancel.click();
+      return;
+    }
+    // 실행 프로필 삭제 확인도 같다 — 그 단추는 누르면 지우므로 패널이 내준 취소 함수를 부른다.
+    if (group === "profiles" && cancelProfileDelete.current) {
+      cancelProfileDelete.current();
+      return;
+    }
     const target = event.target;
     if (target instanceof HTMLElement && target.matches("input, textarea, select")) {
       target.blur();
@@ -436,7 +453,7 @@ export function SettingsPage({ client, platform, hosts }: { client: DaemonClient
                       }}
                       onMouseMove={() => {
                         // 결과 단추에 초점이 있으면 Enter로 열릴 항목을 선택 상태로 유지한다.
-                        if (!resultsRef.current?.contains(document.activeElement)) setActiveResult(index);
+                        if (pointerMoved() && !resultsRef.current?.contains(document.activeElement)) setActiveResult(index);
                       }}
                       onClick={() => openResult(entry)}
                     >
@@ -451,7 +468,15 @@ export function SettingsPage({ client, platform, hosts }: { client: DaemonClient
           <div className="settings-nav-footer" onKeyDown={event => {
             // 초기화와 취소 사이에서 초점이 바뀔 때 누르고 있던 Enter가 다음 버튼까지 누르지 않게 한다.
             if (event.key === "Enter" && event.repeat) event.preventDefault();
-          }}>
+          }}
+            onPointerDownCapture={event => { resetPointer.current = event.pointerType; }}
+            onClickCapture={event => {
+              // 더블클릭의 둘째 클릭도 같다 — 첫 클릭으로 그 자리에 온 단추(되돌리기·취소·초기화)를 누르지 않게 한다.
+              // shortcut: 터치는 둘째 두드림이 누름 횟수 1로 오기도 해(WebKit) 0.5초 안의 새 두드림도 받지 않는다, 횟수 2로 알리면 뺀다.
+              const tap = event.detail > 0 && resetPointer.current === "touch";
+              if (event.detail > 1 || (tap && event.timeStamp - resetTapAt.current < 500)) event.stopPropagation();
+              else resetTapAt.current = tap ? event.timeStamp : -Infinity;
+            }}>
             {resetStep === "confirm" ? (
               <>
                 <p className="muted" id="settings-reset-description">{t("settings.resetAllConfirm")}</p>
@@ -497,7 +522,7 @@ export function SettingsPage({ client, platform, hosts }: { client: DaemonClient
             <>
               {group === "profiles" && showCapabilityRetry && capabilityNotice}
               <ProfilesPanel probe={probe} platform={platform === "windows" ? "windows" : "other"} capabilities={capabilities} showCompatibility={false}
-                onDirtyChange={onProfileDirtyChange} closeAttempt={profileCloseAttempt} />
+                onDirtyChange={onProfileDirtyChange} closeAttempt={profileCloseAttempt} cancelDeleteRef={cancelProfileDelete} />
             </>
           ))}
           {panel("shortcuts", <ShortcutsPanel platform={platform} />)}

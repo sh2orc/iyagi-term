@@ -138,6 +138,10 @@ export function paneResumeCommand(pane: {
  * claude는 이어서 열면 설정(완전 자율·샌드박스)과 상관없이 모든 권한을 허용한다(소유자 지시
  * 2026-12-21). `false`는 실행이 아니라 복사용 명령이라 플래그를 붙이지 않는다.
  *
+ * `readOnlyCwd`는 AI 작업 실행의 codex 대화다(runConversations.ts). 설정과 상관없이 그 폴더에서 읽기
+ * 전용으로 시작하고 변경은 사용자가 승인한다. Codex는 넘기지 않은 권한과 폴더를 원래 실행의 값으로
+ * 되살리므로 승인자(기본값은 AI 자동 검토)까지 모두 넘긴다.
+ *
  * 인자로 쓸 수 없는 세션 id면 null이다 — 호출자는 아무것도 실행하지 않고
  * 문구만 남긴다(옵션 주입 방어선, isSafeSessionId).
  */
@@ -145,8 +149,12 @@ export function resumeArgv(
   agent: ResumableAgent,
   sessionId: string,
   autonomy: boolean | AutonomySetting,
+  readOnlyCwd?: string,
 ): string[] | null {
   if (!isSafeSessionId(sessionId)) return null;
+  if (agent === "codex" && readOnlyCwd !== undefined) {
+    return ["resume", sessionId, "-C", readOnlyCwd, "-a", "on-request", "-s", "read-only", "-c", "approvals_reviewer=user"];
+  }
   if (agent === "codex") return ["resume", sessionId, ...autonomyArgv("codex", [], autonomy)];
   if (agent === "claude") {
     return autonomyArgv("claude", ["--resume", sessionId], autonomy && { enabled: true, sandbox: false, network: false });

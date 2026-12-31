@@ -8,7 +8,7 @@
  */
 
 import { isFinishedWorkload, isStartingRecoveryPending } from "../../store/workloadState";
-import { indexWorkloadPanes, workloadListAgent } from "./workloadTitle";
+import { indexWorkloadPanes, spokenTitle, workloadListAgent } from "./workloadTitle";
 import { syncHandoffs, useHandoffRules } from "../terminal/autoHandoff";
 import { AgentIcon } from "../terminal/AgentIcon";
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
@@ -31,6 +31,9 @@ import {
 } from "../monitor/statusStrings";
 import { displayMetric, formatCores, formatGiB, parseU64 } from "../monitor/format";
 import { queueRows } from "../monitor/queueContext";
+import { createQuietPanesSelector } from "../automation/quietPanes";
+import { LivePaneTitle } from "./LivePaneTitle";
+import { persistedTitle, withoutStatusGlyph } from "../terminal/osc";
 import { QueuedPolicyEditor } from "./QueuedPolicyEditor";
 import { JobOverview, QueuedPrioritySelect } from "./JobOverview";
 import { AiRunList } from "./AiRunList";
@@ -126,7 +129,10 @@ function QueueDrawerContent(): JSX.Element {
       finished.push(w);
     }
   }
-  const panes = useWorkbenchStore((s) => s.panes);
+  // 스피너 프레임·사용량 표본만 바뀐 터미널 목록에는 깨지 않는다 — 작업 중인 터미널마다 초당 한 번 오는 프레임에 서랍 전체를
+  // 다시 그렸다. 이름은 스피너를 떼고 보이고(displayTitle), 사용량은 작업 요약에서 읽는다. 스피너까지 보이는 인계 예약
+  // 행만 원본 터미널의 제목을 따로 구독한다(LivePaneTitle).
+  const panes = useWorkbenchStore(useMemo(createQuietPanesSelector, []));
   const paneIndex = useMemo(() => indexWorkloadPanes(panes), [panes]);
   // 가용 메모리만 표본에 의존한다. 사유가 생략되면 작업의 queue_reason을 사용할 수 있다.
   const needsSamples = useMemo(() => queue.some(entry =>
@@ -220,29 +226,34 @@ function QueueDrawerContent(): JSX.Element {
         <h3>{t("handoff.reservations")}</h3>
         {recoverable.map(row => {
           const hasTarget = row.status === "completed" || row.status === "interrupted";
-          const sourcePane = paneIndex.handoffSource(row.source_id);
-          const sourceName = sourcePane?.terminalTitle || sourcePane?.title || row.cwd || row.source_id;
-          const source = sourceName === row.source_id ? sourceName : `${sourceName} (${row.source_id})`;
-          const actionLabel = (key: string) => t("handoff.reservationAction", { action: t(key), source });
           const change = (action: "resume" | "cancel" | "ack") => syncHandoffs(() =>
             controller.handoffRules({ action, request_id: row.request_id, source_id: row.source_id }))
             .catch(() => controller.toast(t("handoff.changed")));
-          return <div className="queue-entry" key={row.request_id}>
-            <span title={row.cwd ?? row.source_id}>{source} → {row.provider}</span>
-            {row.status === "review" && <p>{t("handoff.review")}</p>}
-            {row.status === "interrupted" && <p>{t("handoff.interrupted")}</p>}
-            {row.status === "completed" && <p>{t("handoff.targetReady")}</p>}
-            <div className="queue-entry-actions">
-              {hasTarget && row.session_id && row.workload_id && <button aria-label={actionLabel("handoff.viewTarget")} onClick={() => {
-                if (!controller.focusSessionPane(row.session_id!)) {
-                  controller.attachSessionAt(row.session_id!, row.workload_id!, { kind: "new-tab", atIndex: useWorkbenchStore.getState().tabs.length });
-                }
-              }}>{t("handoff.viewTarget")}</button>}
-              {row.status === "review" && <button aria-label={actionLabel("handoff.resumeCheckpoint")} onClick={() => void change("resume")}>{t("handoff.resumeCheckpoint")}</button>}
-              {hasTarget ? <button aria-label={actionLabel("handoff.dismiss")} onClick={() => void change("ack")}>{t("handoff.dismiss")}</button>
-                : <button aria-label={actionLabel("handoff.disarm")} onClick={() => void change("cancel")}>{t("handoff.disarm")}</button>}
-            </div>
-          </div>;
+          // 원본 이름은 스피너까지 그대로 보인다 — 이 행만 그 터미널의 프레임을 따라 다시 그린다.
+          return <LivePaneTitle key={row.request_id} leafId={paneIndex.handoffSource(row.source_id)?.leafId}>{liveTitle => {
+            const withId = (name: string) => name === row.source_id ? name : `${name} (${row.source_id})`;
+            const source = withId(liveTitle || row.cwd || row.source_id);
+            // 단추 이름에는 스피너 프레임을 넣지 않는다 — 화면 낭독기가 읽는 이름이 프레임마다 바뀌지 않게(보이는 이름은 그대로 돈다).
+            // 제목이 스피너 같은 글리프뿐이면 떼고 남는 이름이 없다 — 세션 ID만 남기지 않고 창이 닫힌 때처럼 폴더로 부른다.
+            const spoken = withId(liveTitle && withoutStatusGlyph(liveTitle).trim() ? persistedTitle(liveTitle) : row.cwd || row.source_id);
+            const actionLabel = (key: string) => t("handoff.reservationAction", { action: t(key), source: spoken });
+            return <div className="queue-entry">
+              <span title={row.cwd ?? row.source_id}>{source} → {row.provider}</span>
+              {row.status === "review" && <p>{t("handoff.review")}</p>}
+              {row.status === "interrupted" && <p>{t("handoff.interrupted")}</p>}
+              {row.status === "completed" && <p>{t("handoff.targetReady")}</p>}
+              <div className="queue-entry-actions">
+                {hasTarget && row.session_id && row.workload_id && <button aria-label={actionLabel("handoff.viewTarget")} onClick={() => {
+                  if (!controller.focusSessionPane(row.session_id!)) {
+                    controller.attachSessionAt(row.session_id!, row.workload_id!, { kind: "new-tab", atIndex: useWorkbenchStore.getState().tabs.length });
+                  }
+                }}>{t("handoff.viewTarget")}</button>}
+                {row.status === "review" && <button aria-label={actionLabel("handoff.resumeCheckpoint")} onClick={() => void change("resume")}>{t("handoff.resumeCheckpoint")}</button>}
+                {hasTarget ? <button aria-label={actionLabel("handoff.dismiss")} onClick={() => void change("ack")}>{t("handoff.dismiss")}</button>
+                  : <button aria-label={actionLabel("handoff.disarm")} onClick={() => void change("cancel")}>{t("handoff.disarm")}</button>}
+              </div>
+            </div>;
+          }}</LivePaneTitle>;
         })}
       </section>}
       <section className="queue-list" tabIndex={-1} aria-label={t("queue.aria.list")}>
@@ -430,6 +441,9 @@ const WorkloadRow = memo(function WorkloadRow(props: {
   // 한 번 누르면 실행 중인 터미널(AI 세션 포함)이 바로 끝났다 — 바로 옆이 "일시정지"다.
   // 한 번 더 눌러야 끝내고, 잠시 두면 원래대로 돌아간다.
   const [termination, setTermination] = useState<"idle" | "confirm" | "pending">("idle");
+  // 누른 수단은 pointerdown에서 읽는다 — WebKit은 두드림의 클릭을 mouse로 알린다.
+  const pointer = useRef("");
+  const tappedAt = useRef(-Infinity);
   const terminateLabel = t(termination === "pending" ? "queue.terminatePending"
     : termination === "confirm" ? "queue.terminateConfirm" : "queue.terminate");
   useEffect(() => {
@@ -442,8 +456,10 @@ const WorkloadRow = memo(function WorkloadRow(props: {
     // 살아 있는 세션만 pane으로 연결할 수 있다(queued는 session이 없다 — U14).
     void controller.attachWorkloadTerminal(workload.workload_id, { expectedHostId: workloadHostId(workload) });
   };
+  // 단추 이름은 제목이 스피너뿐이어도 프레임마다 바뀌지 않는다(spokenTitle) — 보이는 제목은 아래에서 그대로 돈다.
+  const spoken = spokenTitle(title, workload);
   const actionLabel = (action: string) => t("queue.workloadAction", {
-    title: hostLabel ? `${hostLabel} · ${title}` : title, id: workload.workload_id, action,
+    title: hostLabel ? `${hostLabel} · ${spoken}` : spoken, id: workload.workload_id, action,
   });
 
   return (
@@ -493,11 +509,20 @@ const WorkloadRow = memo(function WorkloadRow(props: {
               type="button"
               aria-label={actionLabel(terminateLabel)}
               disabled={termination === "pending"}
-              onClick={() => {
+              // 확인은 새로 누른 것만 받는다 — 더블클릭의 둘째 클릭과 길게 누른 Enter의 반복은 첫 누름에 이어진 동작이다.
+              onKeyDown={event => { if (event.key === "Enter" && event.repeat) event.preventDefault(); }}
+              onPointerDown={event => { pointer.current = event.pointerType; }}
+              onClick={event => {
+                if (event.detail > 1) return;
                 if (termination === "idle") {
+                  // 키보드로 누르면(누름 횟수 0) pointerdown이 없어 앞선 누름의 수단이 남아 있다.
+                  tappedAt.current = event.detail > 0 && pointer.current === "touch" ? event.timeStamp : -Infinity;
                   setTermination("confirm");
                   return;
                 }
+                // WebKit은 두 번 두드리기의 둘째 두드림도 누름 횟수 1로 알려 위에서 걸리지 않는다.
+                // shortcut: 터치로 확인을 띄운 뒤 0.5초 안에는 새로 두드린 것도 받지 않는다, WebKit이 둘째 두드림을 횟수 2로 알리면 뺀다.
+                if (event.timeStamp - tappedAt.current < 500) return;
                 setTermination("pending");
                 void controller.cancelWorkload(workload.workload_id, workloadHostId(workload), workload.state)
                   .finally(() => setTermination("idle"));

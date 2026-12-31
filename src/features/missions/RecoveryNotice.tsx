@@ -1,10 +1,13 @@
 import type { Run } from "../../generated/Run";
 import { useI18n } from "../../i18n";
+import { isReconciledDecision, selectOpenDecisions } from "./selectors";
 import { useMissionStore } from "./store";
 import { StatusNotice } from "./StatusNotice";
 
-export function RecoveryNotice({ run }: { run: Run | null }): JSX.Element | null {
+export function RecoveryNotice({ run, onOpenDecision }: { run: Run | null; onOpenDecision?: (id: string) => void }): JSX.Element | null {
   const { t } = useI18n();
+  const decision = useMissionStore((s) => run ? selectOpenDecisions(s, run.mission_id)
+    .find((d) => isReconciledDecision(d) && d.requesting_run_id === run.id) : undefined);
   if (!run || !["unknown", "interrupted"].includes(run.state)) return null;
   const ended = run.reconciliation_ref !== null;
   return (
@@ -13,6 +16,9 @@ export function RecoveryNotice({ run }: { run: Run | null }): JSX.Element | null
         testId="recovery-notice"
         line={t(ended ? "missions.recovery.summary" : "missions.notice.recoveryUnconfirmed")}
         details={<p>{t(ended ? "missions.recovery.ended" : "missions.recovery.unconfirmed")}</p>}
+        actions={decision && onOpenDecision && (
+          <button type="button" className="primary" onClick={() => onOpenDecision(decision.id)}>{t("missions.board.recoveryOptions")}</button>
+        )}
       />
       <RecoveryCoverageNotice run={run} />
     </>

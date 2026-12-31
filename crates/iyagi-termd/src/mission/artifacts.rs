@@ -53,6 +53,17 @@ pub struct ArtifactStore {
 
 type ArtifactError = (MissionErrorCode, String);
 
+// Publication may have moved the file before a DB failure. Once both
+// paths are absent the caller can restart this one uncommitted upload.
+fn upload_io_error(error: std::io::Error) -> ArtifactError {
+    let code = match error.kind() {
+        std::io::ErrorKind::NotFound => MissionErrorCode::NotFound,
+        std::io::ErrorKind::UnexpectedEof => MissionErrorCode::IntegrityFailed,
+        _ => MissionErrorCode::StorageUnavailable,
+    };
+    (code, format!("upload file: {error}"))
+}
+
 impl ArtifactStore {
     pub fn new(storage: Arc<Storage>, root: PathBuf) -> Self {
         ArtifactStore {
@@ -66,6 +77,13 @@ impl ArtifactStore {
 
     pub(super) fn workspaces_dir(&self, mission: &Id) -> PathBuf {
         self.root.join(mission.as_str()).join("workspaces")
+    }
+
+    pub(super) fn pending_patch_path(&self, mission: &Id, run: &Id) -> PathBuf {
+        self.root
+            .join(mission.as_str())
+            .join("pending")
+            .join(format!("{run}.json"))
     }
 
     pub(super) fn activity_path(&self, mission: &Id, run: &Id) -> PathBuf {
@@ -224,11 +242,11 @@ impl ArtifactStore {
             .read(true)
             .append(true)
             .open(&temp_path)
-            .map_err(|e| (MissionErrorCode::Internal, format!("upload file: {e}")))?;
+            .map_err(upload_io_error)?;
         let file_len = file
             .metadata()
             .map(|meta| meta.len() as i64)
-            .map_err(|e| (MissionErrorCode::Internal, format!("upload file: {e}")))?;
+            .map_err(upload_io_error)?;
         if offset > upload.next_offset {
             return Err((
                 MissionErrorCode::InvalidArgument,
@@ -253,7 +271,7 @@ impl ArtifactStore {
                 let mut existing = vec![0u8; (end - start) as usize];
                 file.seek(SeekFrom::Start(start as u64))
                     .and_then(|_| file.read_exact(&mut existing))
-                    .map_err(|e| (MissionErrorCode::Internal, format!("upload file: {e}")))?;
+                    .map_err(upload_io_error)?;
                 if existing != data[..existing.len()] {
                     return Err((
                         MissionErrorCode::RequestConflict,
@@ -289,7 +307,7 @@ impl ArtifactStore {
             let mut existing = vec![0; retained];
             file.seek(SeekFrom::Start(upload.next_offset as u64))
                 .and_then(|_| file.read_exact(&mut existing))
-                .map_err(|e| (MissionErrorCode::Internal, format!("upload replay: {e}")))?;
+                .map_err(upload_io_error)?;
             if existing != data[..retained] {
                 return Err((
                     MissionErrorCode::RequestConflict,
@@ -299,11 +317,76 @@ impl ArtifactStore {
         }
         file.write_all(&data[retained..])
             .and_then(|_| file.sync_data())
-            .map_err(|e| (MissionErrorCode::Internal, format!("upload append: {e}")))?;
+            .map_err(|e| {
+                (
+                    MissionErrorCode::StorageUnavailable,
+                    format!("upload append: {e}"),
+                )
+            })?;
         self.storage
             .mission_upload_advance(params.upload_id.clone(), upload.next_offset, new_offset)
             .map_err(store_artifact_error)?;
         Ok(new_offset as u64)
+    }
+
+    /// A daemon-owned patch already has all bytes locally. If the chunk
+    /// cursor keeps failing, finish this same staging file without another
+    /// cursor update. The usual commit still checks the whole file.
+    pub(super) fn finish_local_upload(
+        &self,
+        mission: &Id,
+        id: &Id,
+        media_type: &str,
+        digest: &str,
+        body: &[u8],
+    ) -> Result<(), ArtifactError> {
+        let upload = self
+            .storage
+            .mission_upload(id)
+            .map_err(store_artifact_error)?
+            .ok_or_else(|| (MissionErrorCode::NotFound, "pending upload expired".into()))?;
+        if upload.mission_id.as_ref() != Some(mission)
+            || upload.expected_bytes != body.len() as i64
+            || upload.media_type != media_type
+            || upload.expected_sha256 != digest
+            || upload.temp_relative_path != format!("uploads/{id}.part")
+        {
+            return Err((
+                MissionErrorCode::IntegrityFailed,
+                "pending upload changed".into(),
+            ));
+        }
+        if upload.committed_artifact_id.is_some() {
+            return Ok(());
+        }
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .append(true)
+            .open(self.artifacts_root().join(upload.temp_relative_path))
+            .map_err(upload_io_error)?;
+        let stored = file.metadata().map_err(upload_io_error)?.len();
+        if stored < upload.next_offset as u64 || stored > body.len() as u64 {
+            return Err((
+                MissionErrorCode::IntegrityFailed,
+                "pending upload length changed".into(),
+            ));
+        }
+        let (prefix, rest) = body.split_at(stored as usize);
+        file.seek(SeekFrom::Start(0)).map_err(upload_io_error)?;
+        let mut buffer = [0; 16 * 1024];
+        for expected in prefix.chunks(buffer.len()) {
+            let actual = &mut buffer[..expected.len()];
+            file.read_exact(actual).map_err(upload_io_error)?;
+            if &*actual != expected {
+                return Err((
+                    MissionErrorCode::IntegrityFailed,
+                    "pending upload prefix changed".into(),
+                ));
+            }
+        }
+        file.write_all(rest)
+            .and_then(|_| file.sync_data())
+            .map_err(upload_io_error)
     }
 
     /// commit: verify length + SHA-256, fsync, rename into place, register
@@ -346,11 +429,11 @@ impl ArtifactStore {
                     .write(true)
                     .open(&body)
             })
-            .map_err(|e| (MissionErrorCode::Internal, format!("upload file: {e}")))?;
+            .map_err(upload_io_error)?;
         let file_len = file
             .metadata()
             .map(|meta| meta.len() as i64)
-            .map_err(|e| (MissionErrorCode::Internal, format!("upload file: {e}")))?;
+            .map_err(upload_io_error)?;
         if file_len != upload.expected_bytes {
             return Err((
                 MissionErrorCode::InvalidArgument,
@@ -363,9 +446,7 @@ impl ArtifactStore {
         let mut hasher = Sha256::new();
         let mut buffer = [0u8; 64 * 1024];
         loop {
-            let read = file
-                .read(&mut buffer)
-                .map_err(|e| (MissionErrorCode::Internal, format!("hash read: {e}")))?;
+            let read = file.read(&mut buffer).map_err(upload_io_error)?;
             if read == 0 {
                 break;
             }
@@ -384,15 +465,23 @@ impl ArtifactStore {
         }
         // fsync then atomic rename into the sharded body path.
         file.sync_all()
-            .map_err(|e| (MissionErrorCode::Internal, format!("fsync: {e}")))?;
+            .map_err(|e| (MissionErrorCode::StorageUnavailable, format!("fsync: {e}")))?;
         drop(file);
         if let Some(parent) = body.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| (MissionErrorCode::Internal, format!("body dir: {e}")))?;
+            std::fs::create_dir_all(parent).map_err(|e| {
+                (
+                    MissionErrorCode::StorageUnavailable,
+                    format!("body dir: {e}"),
+                )
+            })?;
         }
         if !published {
-            std::fs::rename(&temp_path, &body)
-                .map_err(|e| (MissionErrorCode::Internal, format!("publish: {e}")))?;
+            std::fs::rename(&temp_path, &body).map_err(|e| {
+                (
+                    MissionErrorCode::StorageUnavailable,
+                    format!("publish: {e}"),
+                )
+            })?;
         }
         restrict_permissions(&body);
         #[cfg(unix)]

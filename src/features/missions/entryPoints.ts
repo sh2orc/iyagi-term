@@ -7,7 +7,8 @@
  */
 
 import { t } from "../../i18n";
-import { flashToast, useWorkbenchStore, type ModalState, type TabState, type WorkbenchState } from "../../store/workbenchStore";
+import { confirmPageNavigation } from "../../app/pageRoutes";
+import { flashToast, newTabId, useWorkbenchStore, type ModalState, type TabState, type WorkbenchState } from "../../store/workbenchStore";
 import type { MissionListFilter, MissionSort } from "./MissionList";
 import type { AgentFilter } from "./FleetAgents";
 import type { BatchPickerReturn, BatchPosition } from "./MissionBatch";
@@ -49,7 +50,7 @@ const listReturns = new WeakMap<TabState | ModalState, ListReturn>();
 
 type CreateRequest = NonNullable<WorkbenchState["missionCreate"]>;
 
-// Keep navigation state in memory when the composer replaces the fleet modal.
+// Keep navigation state in memory while the composer is open.
 export function openMissionFromFleet(scope: Omit<ListReturn, "source">, options: {
   teamFirst?: true; groupId?: string; path?: string | null;
   fresh?: boolean; draftId?: number; templateId?: string;
@@ -80,8 +81,10 @@ export function returnToMissionFleet(request: CreateRequest, savedTeam?: ListRet
   if (store.missionCreate !== request) return;
   store.closeMissionCreate();
   if (!origin || origin.source !== store.activeTabId || store.modal || store.page !== "terminal") return;
+  const target = savedTeam ? { ...origin, savedTeam } : origin;
+  if (target.fleetPage !== undefined) return showFleet(undefined, target);
   const modal = { kind: "mission-list" } as const;
-  listReturns.set(modal, savedTeam ? { ...origin, savedTeam } : origin);
+  listReturns.set(modal, target);
   store.openModal(modal);
 }
 
@@ -113,11 +116,9 @@ export function openFailedMissionFleet(): void {
 
 // 오피스를 거쳐 돌아와도 관제의 검색 조건과 선택을 유지한다. 창을 닫으면 함께 사라진다.
 export function openFleetOffice(missionId: string, scope: Pick<ListReturn,
-  "query" | "filter" | "sort" | "fleetPage" | "fleetView" | "dashboardPosition" | "batchPicker" | "batchPosition">) {
+  "query" | "filter" | "sort" | "scrollTop" | "fleetPage" | "fleetView" | "dashboardPosition" | "batchPicker" | "batchPosition">) {
   const store = useWorkbenchStore.getState();
-  const modal = { kind: "ai-office", missionId } as const;
-  listReturns.set(modal, { ...scope, source: store.activeTabId, inspectedId: missionId });
-  store.openModal(modal);
+  showOffice({ missionId }, { ...scope, source: store.activeTabId, inspectedId: missionId });
 }
 
 // 상단 버튼은 현재 화면에서 직접 선택한 좌석만 이어받는다. 목록으로 돌아갈 위치는 복사하지 않는다.
@@ -126,24 +127,40 @@ export function openWorkspaceOffice(missionId?: string) {
   const seat = ui?.rightPane === "detail" && ui.selectedByUser && ui.selectedTaskId
     ? { taskId: ui.selectedTaskId, recordId: ui.selectedRunId ?? undefined,
       detailTab: ui.selectedRunId ? undefined : officeDetailTab(ui.detailTab) } : undefined;
-  useWorkbenchStore.getState().openModal({
-    kind: "ai-office", missionId, seat, fromBoard: ui?.rightPane === "board",
-  });
+  showOffice({ missionId, seat, fromBoard: ui?.rightPane === "board" });
 }
 
 // Returning through the board must keep the original room, search and pinned log.
 export function openBoardOffice(missionId: string) {
   const store = useWorkbenchStore.getState();
-  const modal = { kind: "ai-office", missionId, fromBoard: true } as const;
   const tab = store.tabs.find(item => item.id === store.activeTabId);
   const origin = tab?.kind === "mission" && tab.missionId === missionId ? listReturns.get(tab) : undefined;
-  if (origin?.inspectedId === missionId && origin.fleetPage !== undefined) listReturns.set(modal, origin);
-  store.openModal(modal);
+  showOffice({ missionId, fromBoard: true },
+    origin?.inspectedId === missionId && origin.fleetPage !== undefined ? origin : undefined);
+}
+
+type OfficeTab = Extract<TabState, { kind: "ai-office" }>;
+
+export function activeOfficeTab(store: WorkbenchState) {
+  return store.tabs.find((tab): tab is OfficeTab => tab.kind === "ai-office" && tab.id === store.activeTabId);
+}
+
+function showOffice(destination: Pick<OfficeTab, "missionId" | "fromBoard" | "seat">, origin?: ListReturn) {
+  const store = useWorkbenchStore.getState();
+  if (!canOpenMonitor(store)) return;
+  const existing = store.tabs.find((tab): tab is OfficeTab => tab.kind === "ai-office");
+  const tab: OfficeTab = existing && !destination.missionId ? existing : {
+    kind: "ai-office", id: existing?.id ?? newTabId(), title: t("missions.office.title"),
+    visit: (existing?.visit ?? 0) + 1, ...destination,
+  };
+  if (origin) listReturns.set(tab, origin);
+  activateMonitorTab(store, tab, existing);
 }
 
 // 상단에서 직접 연 오피스는 뒤에 있는 탭의 목록 기록을 물려받지 않는다.
 export function fleetOfficeReturn(store: WorkbenchState) {
-  return store.modal?.kind === "ai-office" ? listReturns.get(store.modal) : undefined;
+  const tab = activeOfficeTab(store);
+  return tab && listReturns.get(tab);
 }
 
 // 고정한 로그와 공간·카드 탐색 위치는 대화 상대와 독립적으로 유지한다.
@@ -161,17 +178,16 @@ function withChat(origin: ListReturn | undefined, missionId: string, chat?: Flee
 
 export function rememberOfficeChat(missionId: string, chat?: FleetChatPosition, visit?: NoteVisit) {
   const store = useWorkbenchStore.getState();
-  const { modal } = store;
-  if (modal?.kind !== "ai-office" || modal.missionId !== missionId) return;
-  const origin = listReturns.get(modal);
+  const office = activeOfficeTab(store);
+  if (office?.missionId !== missionId) return;
+  const origin = listReturns.get(office);
   const next = withChat(origin, missionId, chat, visit);
   if (!next) return;
-  listReturns.set(modal, next);
-  // Closing the office with Escape skips the explicit trip back through Team monitor.
-  if (modal.fromBoard) {
-    const tab = store.tabs.find(item => item.id === store.activeTabId);
+  listReturns.set(office, next);
+  if (office.fromBoard) {
+    const tab = store.tabs.find(item => item.kind === "mission" && item.missionId === missionId);
     if (tab?.kind === "mission" && tab.missionId === missionId && listReturns.get(tab) === origin) {
-      rememberMissionList(tab.id, next);
+      listReturns.set(tab, next);
     }
   }
 }
@@ -193,13 +209,49 @@ export function rememberBoardChat(missionId: string, chat?: FleetChatPosition) {
   if (next) rememberMissionList(tab.id, next);
 }
 
-function showFleet(filter?: "failed"): void {
+export type FleetTab = Extract<TabState, { kind: "fleet" }>;
+
+export function fleetTabReturn(tab: FleetTab): ListReturn {
+  return listReturns.get(tab) ?? { query: "", filter: "all", source: tab.id, fleetPage: 0 };
+}
+
+export function rememberFleetTab(tab: FleetTab, scope: Omit<ListReturn, "source">): void {
+  listReturns.set(tab, { ...scope, source: tab.id });
+}
+
+export function openFleetFromList(criteria: Pick<ListReturn, "query" | "filter" | "sort">): void {
+  showFleet(undefined, { ...criteria, source: null, fleetPage: 0, agentsOpen: false });
+}
+
+function showFleet(filter?: "failed", target?: ListReturn): void {
   const store = useWorkbenchStore.getState();
-  const modal = { kind: "mission-list" } as const;
-  const saved = filter ? undefined : missionListReturn(store);
-  listReturns.set(modal, saved?.fleetPage !== undefined ? saved
-    : { query: "", filter: filter ?? "all", source: store.activeTabId, fleetPage: 0 });
-  store.openModal(modal);
+  if (!canOpenMonitor(store)) return;
+  const existing = store.tabs.find((tab): tab is FleetTab => tab.kind === "fleet");
+  const saved = store.activeTabId !== existing?.id ? tabListReturn(store) : undefined;
+  const scope = target ?? (filter ? { query: "", filter, fleetPage: 0 }
+    : saved?.fleetPage !== undefined && (!existing || saved.source === existing.id) ? saved : undefined);
+  // 명시적인 복귀 위치가 있을 때만 같은 탭의 화면을 다시 초기화한다.
+  const tab: FleetTab = existing && !scope ? existing : {
+    kind: "fleet", id: existing?.id ?? newTabId(), title: t("missions.fleet.title"),
+    visit: (existing?.visit ?? 0) + 1,
+  };
+  if (scope) rememberFleetTab(tab, scope);
+  else if (!existing) rememberFleetTab(tab, fleetTabReturn(tab));
+  activateMonitorTab(store, tab, existing);
+}
+
+function canOpenMonitor(store: WorkbenchState) {
+  if (store.page === "settings" && store.profileDirty && !window.confirm(t("profile.leaveUnsaved"))) return false;
+  return confirmPageNavigation();
+}
+
+function activateMonitorTab(store: WorkbenchState, tab: FleetTab | OfficeTab, existing?: FleetTab | OfficeTab) {
+  useWorkbenchStore.setState({
+    tabs: tab === existing ? store.tabs : existing
+      ? store.tabs.map(item => item === existing ? tab : item) : [...store.tabs, tab],
+    activeTabId: tab.id, focusedLeafId: null, page: "terminal", settingsGroup: null,
+    modal: null, missionCreate: null, renamingTabId: null,
+  });
 }
 
 export function rememberMissionList(tabId: string, saved: ListReturn): void {
@@ -221,7 +273,8 @@ function tabListReturn(store: WorkbenchState) {
 }
 
 export function missionListReturn(store: WorkbenchState) {
-  return (store.modal && listReturns.get(store.modal)) || tabListReturn(store);
+  const saved = (store.modal && listReturns.get(store.modal)) || tabListReturn(store);
+  return store.modal?.kind === "mission-list" && saved?.fleetPage !== undefined ? undefined : saved;
 }
 
 export function fleetReturnsToSpaces(store: WorkbenchState) {
@@ -235,8 +288,10 @@ export function restoreMissionList(previous: WorkbenchState, position: number): 
   const saved = tab && listVisits.get(tab)?.get(position);
   const store = useWorkbenchStore.getState();
   if (saved && saved.source === store.activeTabId && !store.modal) {
+    const target = { ...saved, focusMissionId: tab?.kind === "mission" ? tab.missionId : undefined };
+    if (saved.fleetPage !== undefined) return showFleet(undefined, target);
     const modal = { kind: "mission-list" } as const;
-    listReturns.set(modal, { ...saved, focusMissionId: tab?.kind === "mission" ? tab.missionId : undefined });
+    listReturns.set(modal, target);
     store.openModal(modal);
   }
 }

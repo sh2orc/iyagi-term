@@ -18,6 +18,7 @@ import { useI18n } from "../i18n";
 import { menuTypeAheadIndex } from "./ActionMenu";
 import { useController } from "./controllerContext";
 import { useWorkbenchStore } from "../store/workbenchStore";
+import { pointerMoved } from "./pointerMoved";
 import { moveTargets, type MoveTargetModal, type MoveTargetReason, type MoveTargetRow } from "./moveTargets";
 
 export function MoveTargetDialog({ modal }: { modal: MoveTargetModal }): JSX.Element {
@@ -183,7 +184,7 @@ const TargetOption = memo(function TargetOption({ row, hostLabels, index, select
       id={`move-target-option-${index}`}
       className={`move-target-row${row.disabled ? " disabled" : ""}`}
       onMouseMove={() => {
-        if (row.disabled) return;
+        if (row.disabled || !pointerMoved()) return;
         hover(row.tabId);
       }}
     >

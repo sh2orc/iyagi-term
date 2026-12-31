@@ -1,0 +1,18 @@
+/* 누른 버튼 바로 뒤에서 열리되, 나머지 버튼 줄을 가르지 않도록 줄 끝 아래에 그린다. */
+div.fleet-end-confirm[role="alertdialog"] {
+  order: 1;
+  flex: 1 1 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-inline-start: 3px solid var(--danger);
+  border-radius: 8px;
+  background: var(--bg-elevated);
+}
+.fleet-end-confirm :is(h4, p) { flex-basis: 100%; margin: 0; font-size: 12px; }
+.fleet-end-confirm button.danger { color: var(--danger); border-color: var(--danger); }

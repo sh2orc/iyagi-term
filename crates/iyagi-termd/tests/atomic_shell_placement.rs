@@ -9,12 +9,12 @@ use std::sync::{Arc, Barrier};
 use std::time::Duration;
 
 /// `limits.managed_concurrency` from the spec defaults (`relaxed_admission` keeps it).
-const DEFAULT_CONCURRENCY: u64 = 2;
+const DEFAULT_CONCURRENCY: u64 = 8;
 
 /// The daemon's CPU slot capacity: half the CPUs it may use. It runs as this
 /// test's child, so it sees the same CPUs (affinity, cgroup quota).
 fn slot_capacity() -> u64 {
-    (std::thread::available_parallelism().map_or(1, |n| n.get()) as u64 / 2).max(1)
+    u64::from(common::fixture_logical_cpus() / 2)
 }
 
 fn assert_relaxed_placement(info: &Value, host: &Value, bytes: u64, slots: u64, active: u64) {
@@ -1536,7 +1536,9 @@ fn required_atomic_shell_cannot_start_when_managed_slot_is_reserved() {
         }))),
     );
     let (mut client, _) = Client::control(&daemon.endpoint, &daemon.token);
-    common::wait_for_cpu_headroom(&mut client, Duration::from_secs(15));
+    // Only the real daemon can start a managed workload, so the CPU reading is
+    // the host's: on a 3-core runner it stays busy until the other tests end.
+    common::wait_for_cpu_headroom(&mut client, Duration::from_secs(120));
     let managed = client
         .request(
             "workload.launch",
@@ -1800,7 +1802,7 @@ fn ordinary_launch_rejects_unrecognised_gpu_fields_without_starting_a_workload()
 
 #[test]
 fn concurrent_unknown_gpu_requirements_cannot_launch_reserved_shells() {
-    let daemon = DaemonProc::spawn(
+    let daemon = DaemonProc::spawn_placement_fixture(
         "unknown-gpu-requests",
         Some(common::relaxed_admission(json!({}))),
     );
@@ -1876,7 +1878,7 @@ fn gpu_requirement_is_not_dropped_from_a_multi_resource_reserved_launch() {
 
 #[test]
 fn gpu_requirements_are_never_ignored_by_shell_launch_methods() {
-    let daemon = DaemonProc::spawn(
+    let daemon = DaemonProc::spawn_placement_fixture(
         "unsupported-gpu",
         Some(common::relaxed_admission(json!({}))),
     );
@@ -2205,6 +2207,10 @@ fn reserved_shell_resident_memory_offsets_only_its_own_reservation() {
                 }
             }
         }
+    }
+    if slot_capacity() < 2 {
+        eprintln!("two reserved shells require at least four logical CPUs");
+        return;
     }
     const GIB: u64 = 1 << 30;
     let data_dir = tempfile::tempdir().expect("temp data dir").keep();

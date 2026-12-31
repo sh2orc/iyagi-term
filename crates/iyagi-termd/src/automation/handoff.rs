@@ -303,6 +303,7 @@ pub(crate) fn input_clear(state: &DaemonState, session: &SessionId) -> bool {
         .as_mut()
         .and_then(|w| w.get_mut(session))
         .is_some_and(|w| {
+            let now = state.now_ms();
             decide::guard(
                 &GuardFacts {
                     user_input_at: w.last_user_input_ms,
@@ -310,10 +311,10 @@ pub(crate) fn input_clear(state: &DaemonState, session: &SessionId) -> bool {
                     approval_requested: w.approval_requested_ms.is_some(),
                     agent_busy: w.agent_status.as_deref().is_some_and(screen::agent_working),
                     screen_block: w.screen_block(),
-                    last_fired: w.last_injected_ms,
+                    last_fired: w.last_fired_ms(now),
                     ..GuardFacts::default()
                 },
-                state.now_ms(),
+                now,
             )
             .is_none()
         })

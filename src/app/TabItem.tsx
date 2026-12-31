@@ -1,4 +1,5 @@
 import { AgentIcon } from "../features/terminal/AgentIcon";
+import { TabLaunchStamp } from "../features/terminal/LaunchStampBadge";
 /**
  * 탭 하나(04-ui.md §1 상단 바): 평소에는 제목 + 닫기 버튼, 이름 편집
  * 중에는 입력만 보여 준다.
@@ -235,7 +236,8 @@ function TerminalTabItem(props: Omit<TabItemProps, "tab"> & { tab: TerminalTab }
   }));
   const finished = useWorkbenchStore(s => leaves.some(leaf => {
     const pane = s.panes[leaf.id];
-    return pane?.phase === "exited" || pane?.phase === "failed";
+    // 데몬이나 원격 호스트와의 연결이 끊겨 실패로 보이는 터미널은 끝난 것이 아니다(연결이 돌아오면 다시 붙는다).
+    return pane?.phase === "exited" || (pane?.phase === "failed" && !pane.recoveringTransport && !pane.reconnecting);
   }));
   // 아직 와 보지 않은 개입 요청이 이 탭의 세션에 붙어 있으면 배지(W1-5). 벨을 열어 목록만 본 것으로는
   // 꺼지지 않는다 — 다른 탭의 요청을 잃지 않게. 이 탭에 오면(알림 항목을 눌러 와도) 꺼진다.
@@ -519,9 +521,9 @@ export function TabItem({
           renaming
             ? undefined
             : (e) => {
-              // 비활성 탭은 tabIndex가 -1이라 닫기에서 역방향으로 이동하면 건너뛴다.
+              // 비활성 탭은 tabIndex가 -1이라 닫기에서 역방향으로 이동하면 건너뛴다. macOS WebKit에서 단추까지 도는 Option+Tab도 같다.
               if (!active && e.target === closeButton.current && e.key === "Tab" && e.shiftKey &&
-                  !e.defaultPrevented && !e.altKey && !e.ctrlKey && !e.metaKey) {
+                  !e.defaultPrevented && !e.ctrlKey && !e.metaKey) {
                 e.preventDefault();
                 e.currentTarget.focus();
                 return;
@@ -615,6 +617,8 @@ export function TabItem({
             {!active && queued ? (
               <span className="tab-badge tab-badge-queued" role="status">{t("app.tabQueued")}</span>
             ) : null}
+            {/* 데몬이 그 CLI를 확인하기 전(launch_stamp)의 "확인 중" — 보고 있는 탭은 창 머리글이 알린다. */}
+            {!active && tab.kind === "terminal" ? <TabLaunchStamp root={tab.root} /> : null}
             {!active && relief ? (
               <span
                 className={`tab-badge tab-badge-relief tab-badge-relief-${relief}`}

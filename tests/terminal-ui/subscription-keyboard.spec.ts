@@ -36,7 +36,7 @@ test("명령 팔레트를 닫은 Escape를 누르고 있어도 구독 사용량 
   const confirm = usage.getByRole("button", { name: "확인" });
   await page.keyboard.press("Tab");
   await expect(confirm).toBeFocused();
-  const mac = await page.evaluate(() => /mac/i.test(navigator.platform));
+  const mac = await page.evaluate(async () => (await import("/src/features/terminal/shortcuts.ts")).currentPlatform() === "darwin");
   await page.keyboard.press(mac ? "Meta+k" : "Control+k");
   const palette = page.getByRole("dialog", { name: "명령 팔레트" });
   await expect(palette).toBeVisible();

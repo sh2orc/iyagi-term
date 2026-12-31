@@ -799,7 +799,8 @@ function snapshotElement(source: HTMLElement): HTMLElement {
   for (let index = 0; index < originals.length; index++) {
     const original = originals[index];
     const clone = copies[index];
-    if (clone.tagName === "STYLE") {
+    // A picture takes no typing; a copied input would answer lookups of the terminal's own.
+    if (clone.tagName === "STYLE" || clone.tagName === "TEXTAREA") {
       clone.remove();
       continue;
     }

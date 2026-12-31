@@ -2586,8 +2586,11 @@ mod tests {
                 handle,
                 |state| {
                     state.ledger = term_core::ReservationLedger::with_model_time(
-                        // Two streams must fit at once: a 3-core runner has one slot.
-                        crate::test_host::admission_config(state),
+                        // Exactly two streams fit at once: a 3-core runner has one slot.
+                        term_core::AdmissionConfig {
+                            managed_concurrency: 2,
+                            ..crate::test_host::admission_config(state)
+                        },
                         move || clock.load(Ordering::SeqCst),
                     );
                     // The roomy sample planted below must outlive the test: the

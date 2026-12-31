@@ -111,8 +111,12 @@ export function fireOutcome(targets: readonly AutomationTargetState[], requestId
   if (receipts.some(r => r.status === "pending")) return "pending";
   if (!receipts.length || receipts.some(r => r.target_count !== receipts.length)) return "unconfirmed";
   // 일부만 취소됐거나 다른 요청의 대상이면 미입력을 단정하지 않는다.
-  if (receipts.every(r => r.status === "cancelled")) return "cancelled";
-  if (receipts.every(r => r.status === "completed")) return "completed";
-  if (receipts.every(r => r.status === "failed")) return "failed";
+  // 쓰기를 시작하기 전에 대상이 끝났다 — 터미널에 닿은 것이 없으니 결과 미확인이 아니다.
+  if (receipts.every(r => r.status === "not_run")) return "not_run";
+  // 그런 터미널이 섞였으면 나머지 터미널의 결과로 읽는다 — 결과를 모르는 터미널이 없는데 미확인이라 하지 않는다.
+  const ran = receipts.filter(r => r.status !== "not_run");
+  if (ran.every(r => r.status === "cancelled")) return "cancelled";
+  if (ran.every(r => r.status === "completed")) return ran.length === receipts.length ? "completed" : "partly_not_run";
+  if (ran.every(r => r.status === "failed")) return "failed";
   return "unconfirmed";
 }

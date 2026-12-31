@@ -6,7 +6,7 @@ AI missions are a preview available in every build. Operational and internal det
 ## Quick start
 
 1. In **Mission overview**, choose **New AI mission** and enter a goal. The current terminal supplies the repository when available. In the desktop app, drop one Git folder onto **Repository**. You can also expand **Repository** to choose a folder from open local terminals or recent missions, or enter a Git path.
-2. Choose **Model for the whole team** or select a saved **Team**. Adjust **Reasoning effort** if the model supports it. Check permissions, then choose **Start task**. Saving a team is optional. Uncommitted changes are included by default. To approve the plan before execution, choose **Review first** and **Request plan**.
+2. Under **AI coding CLIs on this task**, turn on the CLIs that should work and choose their models. They share the building work, and with two or more a CLI other than the planner reviews it. The first time, a CLI is on only if its sign-in or API key is confirmed and the combination is verified or you accepted its experimental use before. A combination marked **Not verified yet** starts off; turn it on and accept experimental use before you start. A CLI whose sign-in or key status is unavailable also starts off, so turn it on yourself to use it. After that the dialog opens with your last choice. To use one model or assign roles yourself, select **Saved teams · assign roles**, then **Model for the whole team** or a saved **Team**. Adjust **Reasoning effort** if the model supports it. Check permissions, then choose **Start task**. Saving a team is optional. Uncommitted changes are included by default. To approve the plan before execution, choose **Review first** and **Request plan**.
 3. Follow progress in **Team monitor**. Review changes in **Result**, select **Accept this result**, then use the commands under **Bring the result in** to apply it to your branch.
 
 In **New AI mission** or **Create team**, you can check the model and reasoning effort before entering a goal or folder. **Check Codex connections** uses saved settings. **Save and check Codex connections** saves the connections needed for your selection first. They remain saved even if the check fails. Neither action sends the goal or creates a team or mission.
@@ -35,7 +35,7 @@ With an empty goal, choose **Fix a bug**, **Add a feature** or **Review code**. 
 
 Check the goal status, working folder, model or team name and permission mode at the top. Select any item to jump to its settings. If the bottom button reads **Enter a goal** or **Choose a working folder**, it takes you to the missing field without starting the mission.
 
-Dropping a folder or choosing one from the list checks it immediately. Choose **Restore previous folder** to undo the selection. When retrying the same goal, review any permissions reset by the path change, even after restoring the folder.
+Dropping a folder or choosing one from the list checks it immediately. If it is not a Git repository or does not exist yet, choose **Set up this folder for Git** (macOS and Linux). This adds only an empty first commit and leaves the files inside unchanged. Your whole home folder cannot be used. If you start from the first terminal, which opens in your home folder, choose the suggested folder (for example `~/my-app`) or enter another path. Choose **Restore previous folder** to undo the selection. When retrying the same goal, review any permissions reset by the path change, even after restoring the folder.
 
 Press `Cmd/Ctrl+Enter` in the goal field to submit. Expand **Tasks, acceptance criteria, groups and help** to break down the work or define what counts as done. Select a message with an arrow beside the start button to jump to the field that needs attention. **Back to mission overview** or Esc restores your search and filters.
 
@@ -102,7 +102,7 @@ If you pressed Esc during team setup, choose **Continue team setup** to restore 
 
 Select a saved team in **New AI mission**. If it uses several models, expand the model summary. Select a role name such as **Builder · implementation** beside a model to change that role’s model and effort. Even with the same model, you can set high effort for implementation and low effort for review. Choose **Back to saved team** to see the original settings again.
 
-For your first mission without a saved team, the app suggests one verified, signed-in model if it can handle the required roles. Agents using the same model can work in parallel on independent tasks. If no single model covers those roles, check the suggested assignments by role.
+If you select **Saved teams · assign roles** without a saved team, the app suggests one verified, signed-in model if it can handle the required roles. Agents using the same model can work in parallel on independent tasks. If no single model covers those roles, check the suggested assignments by role.
 
 With a saved team selected, use **Model for the whole team** to choose a saved connection that supports all assigned roles. Select **Find another model** to see detected options or **Customize by role** to change individual assignments. When the model or effort differs from the saved team, this mission skips the team's backup models. Choose **Back to saved team** to restore the original assignments.
 
@@ -126,7 +126,7 @@ If a connection changes while starting a mission, check the model and effort for
 
 After **Search again**, a role may be empty if the app could no longer confirm sign-in or role support for a suggested model. Check sign-in and search again, or pick a model yourself. Choose **Fill roles with missing connections** to assign verified models to the empty roles.
 
-If your saved team has backup models, review their order for each role under **Use backup models when a rate limit is reached**. Clear the checkbox to wait for the primary model instead. The choice applies only to this mission. Tasks that have already started won’t switch automatically.
+If your saved team has backup models, review their order for each role under **Use backup models when a rate limit is reached**. Clear the checkbox to wait for the primary model instead. The choice applies only to this mission. Tasks that have already started won’t switch automatically. Planning is the exception: if the Lead can’t finish the plan, its backup model tries once more.
 
 You can wait for the rate limit to reset without replying. Check the expected reset time in **Team monitor**. Select **Change model** on the agent, in the **Mission overview** details, or at the agent’s desk in **AI Office**. Opening the picker does not start a run.
 
@@ -152,7 +152,9 @@ If a saved connection needs an installation check or the last check failed, choo
 
 If no default connection is available, you can compare another saved effort for the same model. When several levels are available, use **Choose an effort to compare**. The shortcut can reveal filtered choices. It only lists permitted connections with matching account, CLI version, cost and execution settings. Comparing leaves the team unchanged. Select **Retry with this model** to recheck the chosen connection and request a run.
 
-The model picker shows a search field when it has five or more options. When multiple CLIs or effort levels are available, use the filters to narrow the list. For example, choose **Codex** and **Effort high** to match both settings regardless of the connection name. **Effort Default** means the connection has no explicit effort setting. Results include connections that need approval.
+Choose **AI CLI** at the top of the model picker. If only one CLI is available, its name appears there. You can also filter by Effort when multiple levels are available. With five or more options, you can search by model or connection name. Filtering keeps the current assignment. **Effort Default** means the connection has no explicit effort setting. Results include connections that need approval.
+
+In connection settings, choose the detected executable or a saved path for the same CLI. Choose **Enter manually…** to specify a different location. Save the change and check the installation.
 
 If a settings change hides your selected model, choose **Clear filters and show updated model**. The picker moves focus to the updated option. Review its settings and select it again to proceed.
 
@@ -184,7 +186,9 @@ Kimi is listed after you install the Kimi Code CLI and sign in with `kimi login`
 
 ## Parallel work and orchestration
 
-In **Team monitor → Waiting**, check the shared path and select **View current owner** to jump to the task holding it.
+Select **Team monitor** in **AI Office** or the fleet dashboard to open **Overview**. Select a status count to jump to the next matching seat. Select a seat to see its model and task status. If a prerequisite failed, use **Check task #… first** to jump to that seat and open **Retry options**. Links to stages and conversations open directly in **Detailed view**.
+
+In **Team monitor → Detailed view → Waiting**, check the shared path and select **View current owner** to jump to the task holding it.
 
 Within a mission, a writer waits if its assigned files or folders overlap with another active writer’s scope. The scheduler checks again when the first run releases its slot. Waiting costs no attempts. To keep independent tasks running in parallel, specify distinct paths in the goal, such as `src/api/` for one task and `src/ui/` for another.
 
@@ -194,9 +198,9 @@ In **Team tasks**, use **Waiting** to find tasks assigned to the Lead for repair
 
 In **AI Office**, select a failed task or its Lead to see a green arrow between the desks. Use **View Lead repair plan** or **Failed task history** below the map to switch desks. The same links work in list view.
 
-When the Lead takes over a failed required task, **Team monitor** lists it under **Waiting** as **Assigned to Lead for repair**. Select **View Lead repair plan** to see the plan. Open **Failed task history** on the plan card to return to the original task and its run log. When an application request arrives, select **Review repair plan** to inspect it. Opening the request does not approve it.
+When the Lead takes over a failed required task, **Team monitor → Detailed view** lists it under **Waiting** as **Assigned to Lead for repair**. Select **View Lead repair plan** to see the plan. Open **Failed task history** on the plan card to return to the original task and its run log. When an application request arrives, select **Review repair plan** to inspect it. Opening the request does not approve it.
 
-In **Team monitor → Mission workflow**, you can see why a task is waiting for a retry or a provider limit reset. The earliest known time appears first, alongside the number of other tasks running. Failures and approvals that need your attention take priority.
+In **Team monitor → Detailed view → Mission workflow**, you can see why a task is waiting for a retry or a provider limit reset. The earliest known time appears first, alongside the number of other tasks running. Failures and approvals that need your attention take priority.
 
 Choose **Manage run** to open the task without losing your search. Expand a stage to see the other waiting tasks. The scheduler checks eligibility again at the indicated time, so a task may start later.
 
@@ -216,13 +220,21 @@ When you start from the team list of delivery issues, you can switch tasks in th
 
 After an issue is resolved, the panel suggests a failed or unconfirmed follow-up first, then the oldest remaining issue. Check the task number and recipient before selecting **Review next delivery issue**. Opening a receipt from an individual task keeps the review limited to that task.
 
-In **Team monitor → Team overview**, task numbers distinguish agents working in parallel in the same role. Select an agent marked **Execution record** to open its log. Completed tasks offer **All result changes** and **All verification** when available. These open the team's current results. Returning to the monitor brings the same task back into focus. Use **Chat** to send instructions, or open a pending question or approval request on the card.
+In **Detailed view → Team overview**, task numbers distinguish agents working in parallel in the same role. Select an agent marked **Execution record** to open its log. Completed tasks offer **All result changes** and **All verification** when available. These open the team's current results. Returning to the monitor brings the same task back into focus. Use **Chat** to send instructions, or open a pending question or approval request on the card.
 
 Expand **Task list** for search, filters, CLI processes and tasks by status. If overlapping edits are waiting, expand the notice in **Team overview** and choose **View current owner**. The list opens even when a filter hides the owner. If Codex rejected a session, check the workflow header for a recorded reason from this attempt. Open the execution record for more detail.
 
 Select an agent in **Task flow** and check the task number next to **Show seat in AI Office**. Use that button or **AI Office** in the toolbar to open the selected seat. When you view a past attempt in **Team tasks**, the toolbar opens the same record in AI Office.
 
 In **AI Office**, enter a query such as `#7 Codex high` to preview matching tasks, models and statuses. Typing keeps the current chat recipient. Select a result, press Enter for the next match or Shift+Enter for the previous match. Press Esc in the search field to clear the query.
+
+- In **Saved views and group filters**, combine project, team, state and group filters. Name the view to save it in this workspace. Missions share a team when their primary connections and ordered backups match for every role. Changing filters keeps the current mission open.
+- Open **Seat # actions** to retry, change models or cancel when available. The **Recommended** badge uses observed subscription capacity and successful runs. It appears only when there is evidence. You choose which model to apply.
+- Select a failed seat to see **↻ Retry #**. If a single failed prerequisite is holding up the task, jump to that seat from **Needs attention**. When installation failed before submission, a timeout or temporary failure can trigger up to three installation checks in total. A successful check allows one task retry. Resume a paused mission to run a queued retry.
+- If the previous run may still be active, choose **Check exit** first. Open **Review changes** to check earlier effects before starting a new attempt.
+- Open **Runs to check** to inspect tasks with five minutes of inactivity or results still saving a minute after exit.
+- In **Manage multiple seats**, select tasks and choose a model they all support or cancel the tasks. Review the task numbers and required tasks before confirming. Changes apply one at a time. Stopping or closing the panel skips unsent requests and keeps completed changes.
+- In **3D task flow**, prerequisites appear on the left and dependent tasks on the right. Orange arrows indicate waiting tasks. The bottleneck button jumps to the seat with the most direct dependants waiting. A flat view keeps the same navigation when WebGL is unavailable.
 
 Choose **Chat** for a running agent or **Write for next run** for a waiting task. Look for **Live input available** or **Next run only** in the fleet agent list and the office run details. Sending an instruction leaves a waiting task in the queue.
 
@@ -240,7 +252,7 @@ Open **Attention list**, filter by reason, and select a team to find its room. T
 
 Choose **○ Mark reviewed** at the bottom of a room needing attention to mark it without opening its details or AI Office. Choose **✓ Reviewed** to clear the mark. Narrow rooms and the attention list use **○** and **✓**.
 
-With the list closed, focus a room or its office entry button and press `[` or `]` to move between rooms needing attention. Starting from a review button keeps focus on the destination’s review button so you can press Space to toggle the mark. **Unreviewed only** skips marked rooms in the list and when stepping between rooms. After closing the list, use **Next unreviewed room** to continue.
+With the list closed, focus a room or its office entry button and press `[` or `]` to move between rooms needing attention. While **Next needing attention** is shown, the button and both keys skip rooms that are only waiting for input, so its count can be lower than the attention list’s. Starting from a review button keeps focus on the destination’s review button so you can press Space to toggle the mark. **Unreviewed only** skips marked rooms in the list and when stepping between rooms. After closing the list, use **Next unreviewed room** to continue.
 
 Review marks and the **Unreviewed only** setting are shared across the floor and saved views during the current overview session, including visits to cards and AI Office. A room needs review again when the request or reason changes. Opening a fresh overview clears the marks and resets the filter. Marking a room leaves mission state, decisions and alert counts unchanged.
 
@@ -701,7 +713,7 @@ New batches default to parallel starts. Choose sequential execution before start
    - Changing the model or Effort can keep the same sign-in settings. **Show a different sign-in option** moves focus to a connection with different settings. It does not grant permission or retry the task.
 4. On a running card, select **View logs and progress** to inspect output or **Manage run** to stop the run. On a failed card, select **View retry and recovery options** to see available actions. Use **Open decision** to respond to a pending question. Check the combined result for verification and acceptance.
 5. Open **Mission overview**. When the app detects AI in open terminals, each pane running an agent gets its own robot. Select **Needs input** to find requests or **New output** to see unread activity. Select a robot to jump to its exact pane. For agents that do not report their status, recent output is used to estimate activity.
-   - Select **Team missions** to compare progress across missions. Select **Needs attention** to see pending decisions, results awaiting confirmation and failed missions. Select a mission to see **Mission details**, then open **Team monitor** to manage runs. Use **Terminal agents** to return to your open terminals.
+   - Select **Team missions** to compare progress across missions. Select **Needs attention** to see pending decisions, results awaiting confirmation and failed missions. Select a mission to see **Mission details**. There you can choose **Pause new runs**, **Resume** or **Stop mission**. For a mission that awaits confirmation or is completed, **Review result** opens the result directly. **Archive** hides a finished mission from the list. Open **Team monitor** to manage individual tasks. Use **Terminal agents** to return to your open terminals.
    - Open **Filters and tools** for sorting, detailed status filters and page controls. Expand **Other views** to group missions by group, status or repository.
    - In **Retry settings** for a failed AI task, change the model or effort and select **Check connection and review retry**. Choose **Prepare connection only** to stay in settings. Both options preserve the original connection and save a separate one only if no connection matches. Changes saved under **Edit shared connection** apply to other tasks using that connection.
    - If the installation check is interrupted after saving, select **Check now** to check the same connection again. **Return to task without retrying** keeps the assignment and run state unchanged. Expand **Other AI task settings** for team and verification settings.
@@ -731,9 +743,29 @@ With **FULL ACCESS**, Codex reviews command rules automatically. The app decline
 
 Select a task in the team dashboard to view its activity. Codex review decisions appear separately from command exit codes, durations and file changes. Commands show the executable and common actions. Older entries without command details are grouped by count.
 
-Below a running log, one line shows the process state, its PID and the time since the last output. Use it to tell a quiet run from a dead one. Agents based on Claude Code add one line for each finished file read, search, edit and command; inputs and results are not recorded. When the process has exited but the run is still open, the line adds **saving the result**. If that lasts over a minute a notice appears; if it does not clear, choose **Stop this task's run** and retry.
+Below a running log, one line shows the process state, its PID and the time since the last output. Use it to tell a quiet run from a dead one. Agents based on Claude Code add one line for each finished file read, search, edit and command; inputs and results are not recorded. When the process has exited but the run is still open, the line adds **saving the result**. After a minute, choose **Refresh save status** to check for completion without starting another run.
+
+In the fleet dashboard, **saving the result** means the agent process has exited and its changes are being checked and stored. After one minute the next update shows **result save stalled**. The process stops counting as running and its execution clock stops. Its write scope remains reserved until the result is resolved. Even with exit code 0, dependent integration and review wait for a saved result.
+
+The daemon reads changes from up to two independent Git worktrees at once. If a revision conflict or a temporary storage error delays a save, it retries with the captured changes without calling the AI again. Other tasks can proceed when their write scopes and prerequisites allow. Cancelling a task while its result is pending excludes that patch from integration.
+
+If a retry is still pending a minute after exit, the task header in AI Office and team monitoring shows the latest error type and the number of save failures since the daemon started. **Retry save only** brings the next scheduled save forward without calling the AI. Repeated clicks on the same request cannot queue extra saves. **Refresh save status** only checks for updates.
+
+The daemon changes how it saves a code patch after three failures at the same step.
+
+- If the upload stalls at one offset, it checks the existing bytes against the original and writes the remainder in one pass. The final length and hash must still match.
+- If storing the recovery record in the database fails after the files are registered, it saves the record in the mission directory. On restart it reconstructs the list of changes and hashes from the Git commit for comparison.
+- After three consecutive revision conflicts on a recorded patch, the daemon reserves a turn for that mission before reading its latest state. It checks cancellation and workspace ownership again.
+
+Dependent tasks still wait if the final database write keeps failing. Check free disk space and write permissions. Automatic retries continue as storage recovers.
+
+Once the daemon has stored the manifest, report and result for a writer that exited successfully, it records the run and its Git commit together. If the daemon exits before marking the task complete, it checks that record, workspace ownership, file contents and Git commit on startup. When they match, it can finish saving without another AI request. Earlier builds did not keep this record. For those runs, review the existing changes and external effects before retrying, even if the exit code was 0.
+
+When the daemon starts shutting down, it stops assigning new work. On restart, unsent runs resume or wait for approval according to the mission’s recovery policy. The daemon retries pending results before exit. If submission is uncertain, it will not resend automatically. Open the recovery decision, confirm that the previous run has ended, and review file changes and external effects before choosing **Start a new attempt after reviewing effects**.
 
 Select **Commands** to see command records in the current log window, including file reads, directory listings and searches. Blocked requests appear as declined. Approval alone does not count as a command. Even with **2 lines of context** on, F8 and Shift+F8 move only between command issues. If new output arrives while you are inspecting an issue, press End in the log to see the latest results with the same filter.
+
+**Execution record** opens in **Reader**. Headings, lists, emphasis and code are formatted in agent messages, and command failures stand out. Select **Plain log** to inspect formatting characters and spacing. Switching formats keeps your pinned log, search and filters. Search results show formatting characters so you can see the matching text.
 
 Use **Search visible log** to find a file name, command or exit code in the current log window. Search ignores case and works with the selected filter. Counts and F8 navigation include only matching entries, even when nearby lines are visible. Press Enter to focus the results. Esc clears the search and keeps the filter.
 
@@ -748,6 +780,20 @@ If the log for a run is missing, check the current run in the task details. If a
 **View new issues** counts issues that arrived after the frozen view and are still in the latest log window. If a search is active, only matches count. Select the button to unfreeze the log and highlight the first new issue in the **Issues** filter. F8 and Shift+F8 then move among all matching issues, including earlier ones.
 
 In **Autonomous** mode, agents choose implementation details within the original requirements. If an implementation, test authoring or documentation agent reports a technical dead end with a possible alternative, the Lead uses its report to propose a replacement plan. The team can do this once per blocked run within the existing repair and cost limits. Permissions, product decisions, uncertain outcomes and final acceptance still need your input.
+
+## Pass answers between terminals
+
+**Mission overview → Terminal links → Add a link** types one terminal's answer into the AI CLI of another terminal automatically. Choose the terminal that sends its answer, the receiving AI CLI and what to pass on.
+
+- **Output as is** sends the last answer unchanged. You can add an instruction that goes in front of it.
+- **Summary** sends a summary written by the LLM you choose.
+- **Summary + next instruction** also has the LLM write what the receiving CLI does next. When the LLM finds the goal reached, it sends nothing and the link ends.
+
+Summaries use an API saved under AI connection on the Auto Input page, and the answer is sent to that API. Values that look like passwords or keys are masked in every mode.
+
+A link passes one answer on each time the sending terminal finishes a turn, even after you close the window. Link two terminals in both directions and the two AIs take turns until the **maximum sends** you set. While the receiving CLI is working, waits for an approval or has unsent text, the answer waits. If delivery cannot be confirmed, the link pauses and tells you instead of sending again.
+
+For Claude Code, Codex, Kimi Code and MiniMax Code the answer is read from the saved conversation. For shells and other CLIs the last 3,500 characters on screen are sent, and ten quiet seconds count as the end of a turn. Both terminals must be on the same host, and you can have up to 12 links. Restarting the daemon removes every link.
 
 ## Draft a mission with AI
 
@@ -781,8 +827,8 @@ A pane running an agent has **Hand this repository to an AI team…** in its ⋯
 
 Each mission opens in its own tab. The left side is the **Lead conversation** (your goal, the adopted plan, progress reports) with **Message the whole mission** below. The upper right is the **Tasks** list; the lower right shows either **Run detail** or **Result**. Narrow windows switch between **Conversation / Tasks / Result**.
 
-- **Quick controls** — The ☰ badge counts running and paused missions. Pause or resume a mission in the list or its header. Active runs finish when paused. To end the mission and stop its runs, choose **Stop** in the header and confirm.
-- **Header**: title, state and phase, active execution time. **Mission controls ▾** has **Pause new runs**, **Resume**, **Stop mission**, **Limits for this mission…**, and **Change the team…**. While pausing or stopping, it shows how many runs are waiting for stop confirmation and **Open the first run**.
+- **Quick controls** — The ☰ badge counts running and paused missions. A mission still counts as running after you pause or stop it until its CLIs have exited. Pause or resume a mission in the list or its header. Active runs finish when paused. To end the mission and stop its runs, choose **Stop** in the header and confirm.
+- **Header**: title, state and phase, active execution time. **Mission controls ▾** has **Pause new runs**, **Resume**, **Stop mission**, **Limits for this mission…**, and **Change the team…**. While pausing or stopping, it shows how many runs are waiting for stop confirmation and **Open the first run**. While pausing, you can still choose **Resume** to undo the pause, or stop the mission.
 - **Decision banner** shows how many requests need a decision. Choose **Open** to review the proposed tasks, file changes, conflicts or affected tasks and see what each option does. After you answer, the next open request appears. The banner briefly shows the saved decision and any available delivery status. You stay on the same tab.
 - **Awaiting acceptance**: when the phase changes to awaiting acceptance, the lower right switches to Result once (the Result tab on narrow windows). After that your choice is kept. The dot next to Result means acceptance is pending.
 - **Tasks list**: each row shows a status glyph and label (Waiting on upstream, Ready, Starting, Running, Needs input, Awaiting review, Blocked, Task done, Failed, Cancelled, Superseded by plan), the model, and attempts. A second line adds the waiting reason, attempt history, and an **Experimental connection** badge. After three minutes without activity a run shows “checking”; that is not a failure. Counters `Running N · Done N · Decisions N`, filters All / Running / Needs input / Waiting / Done, and search by title, role, or model are at the top.
@@ -821,7 +867,9 @@ Each connection carries one trust indicator: **Verified at release** / **Verifie
 
 ## Cleaning up workspaces
 
-The copy folders (workspaces) made for tasks are not deleted automatically when a mission ends. They are cleaned only when you click.
+The copy folders (workspaces) made for tasks are cleaned by the daemon once their mission has ended and they have not changed for 7 days. To free the space earlier, use the buttons below. A folder with uncommitted changes is never deleted either way. Stored copies that no record uses are deleted 7 days after they were made.
+
+The messages, reports and results of an ended mission are deleted after 30 days, counted from acceptance, or from the last change of a cancelled or failed mission. The goal, the mission record and the accepted result commit stay, and a deleted text says that its content expired. To keep the texts, open the ended mission and click **Pin content**; an archived mission can be pinned too. **Unpin content** applies the period again, so the texts of a mission accepted more than 30 days ago may be deleted soon. Deleted texts cannot be restored.
 
 - The **mission list** header shows total usage (`AI workspaces 1.2 GB`), and Finished and Archived rows show **Clean up workspace (size)** or why cleanup is unavailable.
 - Right after acceptance, the result screen suggests **Clean up (size) of workspace**. The archive toast mentions that cleanup is available in the list, with **Open list**.
@@ -835,12 +883,13 @@ The copy folders (workspaces) made for tasks are not deleted automatically when 
 | --- | --- | --- |
 | **Start task** disabled, “Verified automatic execution support is missing for …” | Assign a supported model to that role or run **Check installation** in settings | [Manual configuration](USER_GUIDE_DETAILS.md#manual-configuration) |
 | “Pending Git changes exist” / “The repository has uncommitted changes” | Tick the include box, or commit or stash, then start again | [Start a mission](USER_GUIDE_DETAILS.md#start-a-mission) |
-| “The repository has no commits” | Create the first commit and retry | [Start a mission](USER_GUIDE_DETAILS.md#start-a-mission) |
+| “The repository has no commits” | Choose **Set up this folder for Git**, or create the first commit, and retry | [Start a mission](USER_GUIDE_DETAILS.md#start-a-mission) |
 | “The repository HEAD changed after the mission was created” | **Recreate from the current HEAD** | [Start a mission](USER_GUIDE_DETAILS.md#start-a-mission) |
 | “Check model authentication” | Check your ChatGPT subscription with `codex login status`. The app does not load interactive shell profiles. Make sure the app and terminal share `CODEX_HOME` (default `~/.codex`). For Claude, run `claude` then `/login`. Choose **Retry after fixing the cause** | [Codex](USER_GUIDE_DETAILS.md#codex-authentication) · [Claude](USER_GUIDE_DETAILS.md#claude-authentication) authentication |
 | “Waiting: required capability not verified” | Check installation (**Check now**) in settings or **Change model** | [Manual configuration](USER_GUIDE_DETAILS.md#manual-configuration) |
 | “Provider rate limit · resets …” | Wait for the reset or **Change model** | [Provider limits](USER_GUIDE_DETAILS.md#when-the-provider-limits-requests) |
 | “Automatic retry · after …” | Wait (at most two retries) | [Automatic retry](USER_GUIDE_DETAILS.md#waiting-for-an-automatic-retry) |
+| “Waiting to restart after CLI exit” | Check the scheduled time. The first attempt can restart once after five seconds. | [Automatic retry](USER_GUIDE_DETAILS.md#waiting-for-an-automatic-retry) |
 | “Waiting for plan format correction” / “Plan auto-correction stopped · decision needed” | Wait, or choose the next step in Decision needed | [Plan format correction](USER_GUIDE_DETAILS.md#waiting-for-a-plan-format-correction) |
 | Waiting on the cost limit | **Adjust this mission's limits** in Decision needed, or **Change model** | [Cost admission](USER_GUIDE_DETAILS.md#when-a-task-waits-for-cost-admission) |
 | Provider usage limit | Queued work resumes after the reported reset. Check the connection in task details. | [Provider limits](USER_GUIDE_DETAILS.md) |

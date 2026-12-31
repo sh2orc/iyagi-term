@@ -29,6 +29,8 @@ pub mod methods {
     pub const MISSION_DECISION_ANSWER: &str = "mission.decision.answer";
     pub const MISSION_REQUEST_GET: &str = "mission.request.get";
     pub const MISSION_ACTIVITY: &str = "mission.activity";
+    pub const MISSION_RUN_SAVE_STATUS: &str = "mission.run.save_status";
+    pub const MISSION_RUN_RETRY_SAVE: &str = "mission.run.retry_save";
     pub const MISSION_RUN_ATTEST_EXITED: &str = "mission.run.attest_exited";
     pub const BINDING_LIST: &str = "binding.list";
     pub const BINDING_SAVE: &str = "binding.save";
@@ -131,6 +133,9 @@ pub struct MissionProgress {
     pub total: u32,
     pub done: u32,
     pub running: u32,
+    /// Process exited, but result validation/persistence has not completed.
+    pub finalizing: u32,
+    pub finalizing_since: Option<String>,
     /// Tasks waiting for user input, including approvals on live runs.
     pub awaiting_input: u32,
     pub current_task: Option<String>,
@@ -178,6 +183,8 @@ pub enum MissionControlAction {
     Cancel,
     Archive,
     Unarchive,
+    Pin,
+    Unpin,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -394,6 +401,23 @@ pub struct MissionActivityResult {
 #[ts(export)]
 pub struct BindingListResult {
     pub bindings: Vec<Binding>,
+    /// Omitted by older daemons, and when the daemon could not read it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub usage: Option<Vec<BindingUsage>>,
+}
+
+/// Use of one connection over every mission. Kept beside `Binding`, which a
+/// client sends back whole in `binding.save`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct BindingUsage {
+    /// Null for runs the daemon executes itself (verification, integration).
+    pub binding_id: Option<Id>,
+    /// Runs that take a seat under the scheduler's caps.
+    pub held_runs: u32,
+    /// Latest provider reset still ahead of the connection as it is set up now.
+    pub rate_limited_until_unix_ms: Option<U64String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]

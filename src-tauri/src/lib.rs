@@ -205,6 +205,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             #[cfg(target_os = "macos")]
             bridge::login_agent::macos_login_agent,
+            bridge::connection_key::connection_key_add,
             bridge_connect,
             bridge_rpc,
             bridge_open_data,

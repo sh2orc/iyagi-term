@@ -8,7 +8,7 @@
 //!   (뒤의 작업은 막지 않는다), 친 뒤 비밀번호 칸이 뜨거나 셸이 앞을 다른 프로그램에 넘겼으면 Enter를
 //!   치지 않는다(`failed("left-unsent")`) — 판정과 쓰기 사이의 틈은 줄일 뿐 없애지 못한다,
 //! * 취소는 pending일 때만,
-//! * 과거 시각·없는 세션·빈 명령은 생성 단계에서 거절,
+//! * 과거 시각·없는 세션·이미 끝난 세션·빈 명령은 생성 단계에서 거절,
 //! * 클레임된 `firing` 행은 두 번 발사되지 않는다(스토리지 클레임 원자성).
 
 mod common;
@@ -264,7 +264,8 @@ fn a_password_prompt_after_the_command_withholds_the_enter() {
 
 /// 판정 뒤 셸이 앞을 프로그램에 넘기면(잡 제어) 그 프로그램에 Enter를 치지 않는다 — 글자는 그 프로그램 입력 칸에
 /// 남았을 수 있어 `failed("left-unsent")`로 알린다. 셸이 내장 `read -n`으로 명령 네 바이트를 읽은 뒤 줄 단위로
-/// 읽는 프로그램을 앞에 띄운다(셸만 읽던 때 판정했다).
+/// 읽는 프로그램을 앞에 띄운다(셸만 읽던 때 판정했다). 끝의 `:`가 없으면 bash 5는 마지막 명령을 자식 없이 셸
+/// 자리에서 실행해 앞에 있는 프로그램이 바뀌지 않는다.
 #[cfg(unix)]
 #[test]
 fn a_program_taking_the_terminal_after_the_check_gets_no_enter() {
@@ -274,7 +275,7 @@ fn a_program_taking_the_terminal_after_the_check_gets_no_enter() {
     );
     let (mut control, _) = Client::control(&daemon.endpoint, &daemon.token);
     let script = "set -m; stty -icanon min 1 time 0; printf 'READY\\n'; read -r -n 4 _; \
-                  stty icanon; /bin/sh -c 'IFS= read -r l; printf \"CHILD-GOT\\n\"'";
+                  stty icanon; /bin/sh -c 'IFS= read -r l; printf \"CHILD-GOT\\n\"'; :";
     let mut launch = launch_request("shell", &["-c", script], "1048576");
     launch["program"] = json!("/bin/bash");
     let session = launch_shell(&mut control, launch);
@@ -415,6 +416,39 @@ fn create_validates_command_time_and_session() {
         )
         .expect_err("unknown session rejected");
     assert_eq!(err["code"], "INVALID_ARGUMENT", "{err}");
+}
+
+/// 종료 훅은 이미 지나갔다 — 끝난 세션에 받은 예약은 만료 시각까지 pending으로 남는다.
+#[test]
+fn create_rejects_a_session_that_already_ended() {
+    let daemon = DaemonProc::spawn(
+        "schedule-create-ended",
+        Some(common::relaxed_admission(json!({}))),
+    );
+    let (mut control, _) = Client::control(&daemon.endpoint, &daemon.token);
+
+    let (workload, session) = live_shell(&mut control);
+    control
+        .request(
+            "workload.cancel",
+            json!({ "workload_id": workload, "force": true }),
+        )
+        .expect("cancel workload");
+    control
+        .wait_event("session.exited", SETTLE)
+        .expect("session exited");
+
+    let err = control
+        .request(
+            "schedule.create",
+            json!({ "session_id": session, "command": "echo late", "fire_at_ms": now_ms() + 60_000 }),
+        )
+        .expect_err("ended session rejected");
+    assert_eq!(err["code"], "INVALID_ARGUMENT", "{err}");
+    let list = control
+        .request("schedule.list", json!({ "session_id": session }))
+        .expect("list");
+    assert_eq!(list["items"], json!([]), "pending 예약이 남지 않는다");
 }
 
 #[test]

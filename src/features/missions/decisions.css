@@ -333,6 +333,14 @@
   align-items: center;
 }
 
+.mission-model-cli {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  white-space: nowrap;
+}
+
 .mission-model-search input { flex: 1 1 16em; }
 .mission-model-search select { max-width: 100%; }
 .mission-model-search :is(input, select) {

@@ -73,6 +73,7 @@ describe("blockedReasonLabel", () => {
     ["cost_something_new", "비용 정책 대기"],
     ["capability_scoped_write", "필요 기능 미검증"],
     ["provider_blocked:implementation_dead_end", "다른 구현 방법 필요"],
+    ["provider_blocked:task_split", "할 일 나누기 필요"],
     ["provider_blocked:needs_credentials", "AI가 진행 불가를 보고함"],
     ["AuthRequired", "모델 인증 확인"],
     ["Some(ProviderUnavailable)", "제공자 연결 불가"],

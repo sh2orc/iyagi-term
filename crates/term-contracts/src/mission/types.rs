@@ -321,6 +321,18 @@ pub struct RoleBinding {
     pub primary_binding_id: Id,
     /// Ordered; user-configured; never inferred.
     pub fallback_binding_ids: Vec<Id>,
+    /// Connections that take this role's new tasks together with the primary.
+    /// Omitted when None so older request fingerprints still replay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub pool_binding_ids: Option<Vec<Id>>,
+}
+
+impl RoleBinding {
+    /// The primary, then every connection that shares the role's tasks.
+    pub fn members(&self) -> impl Iterator<Item = &Id> {
+        std::iter::once(&self.primary_binding_id).chain(self.pool_binding_ids.iter().flatten())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -455,6 +467,9 @@ pub struct Mission {
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
     pub archived_at: Option<Timestamp>,
+    // The user keeps the stored bodies past the retention period (04 §8).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_pinned_at: Option<Timestamp>,
     pub accepted_at: Option<Timestamp>,
     pub failure_code: Option<super::error::MissionErrorCode>,
     // Accepted mission whose candidate commit is this mission's base.
@@ -1478,6 +1493,7 @@ mod tests {
             created_at: "2026-09-13T00:00:00Z".into(),
             updated_at: "2026-09-13T00:00:00Z".into(),
             archived_at: None,
+            content_pinned_at: None,
             accepted_at: None,
             failure_code: None,
             follow_up_of: None,

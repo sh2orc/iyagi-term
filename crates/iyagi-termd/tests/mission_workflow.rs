@@ -1297,6 +1297,7 @@ fn gate_mission() -> Mission {
         created_at: "2026-09-13T00:00:00.000Z".into(),
         updated_at: "2026-09-13T00:00:00.000Z".into(),
         archived_at: None,
+        content_pinned_at: None,
         accepted_at: None,
         failure_code: None,
     }

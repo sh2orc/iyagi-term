@@ -1,0 +1,13 @@
+/* 내장 한글 코딩 글꼴(OFL — OFL.txt). "한글 폭 = 라틴×2"라 터미널 2셀 격자와 맞고, main.tsx가 터미널 생성 전에 로드를 보장한다. */
+@font-face {
+  font-family: "Nanum Gothic Coding";
+  src: url("/fonts/NanumGothicCoding-Regular.woff") format("woff");
+  font-weight: 400;
+  font-display: block;
+}
+@font-face {
+  font-family: "Nanum Gothic Coding";
+  src: url("/fonts/NanumGothicCoding-Bold.woff") format("woff");
+  font-weight: 700;
+  font-display: block;
+}

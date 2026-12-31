@@ -124,7 +124,8 @@ export function DiagnosticsPanel({ client, trace }: Trace & { client: Client }) 
         <button type="button" onClick={() => void refresh("manual")} aria-disabled={busy}>
           {t("automation.ops.refresh")}
         </button>
-        {!active || (busy && !active.report) ? <p role="status">{t("automation.ops.loading")}</p>
+        {/* 실패한 뒤의 주기 재조회는 오류 안내를 그대로 둔다. 조회 중 문구로 바꾸면 10초마다 깜박이고 다시 낭독된다. */}
+        {!active ? <p role="status">{t("automation.ops.loading")}</p>
           : active.report ? <Report report={active.report} trace={trace ? openTrace : undefined} />
           : <p role="alert">{t("automation.ops.error")}</p>}
       </>}

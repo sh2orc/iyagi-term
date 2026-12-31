@@ -154,10 +154,25 @@ pub fn capture(
         )?
     };
 
-    // 4. The manifest documents the candidate itself: every path the commit
-    //    changes relative to the base, with real sizes and hashes read from
-    //    the worktree (deleted files carry zero).
-    let committed = diff_names(worktree, base_oid, &commit_oid)?;
+    let manifest = manifest_for_commit(worktree, base_oid, &commit_oid)?;
+    Ok(CapturedCandidate {
+        candidate_id,
+        mission_id: mission_id.clone(),
+        base_oid: base_oid.to_string(),
+        commit_oid,
+        tree_oid,
+        manifest,
+        source_run_ids,
+    })
+}
+
+/// Read the immutable commit, never the possibly modified worktree.
+pub(crate) fn manifest_for_commit(
+    worktree: &Path,
+    base_oid: &str,
+    commit_oid: &str,
+) -> Result<Manifest, CaptureError> {
+    let committed = diff_names(worktree, base_oid, commit_oid)?;
     if committed.is_empty() {
         return Err(CaptureError::Empty);
     }
@@ -167,12 +182,8 @@ pub fn capture(
         let (bytes, sha256) = if entry.kind == ChangeKind::Deleted {
             (0, String::new())
         } else {
-            let bytes = super::git::read_blob_bounded(
-                worktree,
-                &commit_oid,
-                &entry.path,
-                64 * 1024 * 1024,
-            )?;
+            let bytes =
+                super::git::read_blob_bounded(worktree, commit_oid, &entry.path, 64 * 1024 * 1024)?;
             let digest = format!("{:x}", Sha256::digest(&bytes));
             (bytes.len() as u64, digest)
         };
@@ -189,17 +200,9 @@ pub fn capture(
         });
     }
 
-    Ok(CapturedCandidate {
-        candidate_id,
-        mission_id: mission_id.clone(),
+    Ok(Manifest {
         base_oid: base_oid.to_string(),
-        commit_oid,
-        tree_oid,
-        manifest: Manifest {
-            base_oid: base_oid.to_string(),
-            entries: manifest_entries,
-        },
-        source_run_ids,
+        entries: manifest_entries,
     })
 }
 

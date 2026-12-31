@@ -57,10 +57,10 @@ function TeamEditor({ request, clientVersion }: {
     return () => { active = false; };
   }, [client, terminal, refresh]);
 
-  const rememberTeam = () => {
+  const rememberTeam = (always = false) => {
     const name = nameInput.current;
     // Keep manual picks and the retry receipt. Suggestions and consent are rechecked on entry.
-    useMissionCreateDraftStore.setState({ team: name.trim() || selection || !review
+    useMissionCreateDraftStore.setState({ team: always || name.trim() || selection || !review
       ? { clientVersion, name, review, selection, saveTeam } : undefined });
   };
   const leave = () => {
@@ -137,7 +137,9 @@ function TeamEditor({ request, clientVersion }: {
                 return () => { pending.current = false; setTesting(false); };
               },
             },
-            disabled: busy || !templates, prepare, onSave: save, onSessionSettings: settings, saving }} />
+            disabled: busy || !templates, prepare, onSave: save, onSessionSettings: settings, saving,
+            // Even an untouched form is offered as “continue” in the fleet once the sign-in ends.
+            onSignIn: () => rememberTeam(true) }} />
       </div>
     </>}
     <button type="button" className="mission-team-back" ref={back} disabled={busy} onClick={leave}>

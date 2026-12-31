@@ -11,7 +11,10 @@ const CLASS: ResourceClass = ResourceClass::Writer;
 fn ledger(clock: &FakeClock) -> ReservationLedger {
     let time = clock.clone();
     ReservationLedger::with_model_time(
-        AdmissionConfig::from_defaults(&load_spec_defaults().unwrap(), 16),
+        AdmissionConfig {
+            managed_concurrency: 2,
+            ..AdmissionConfig::from_defaults(&load_spec_defaults().unwrap(), 16)
+        },
         move || time.now_ms(),
     )
 }

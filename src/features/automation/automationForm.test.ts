@@ -10,12 +10,15 @@ import { makeLeaf, type SplitNode } from "../terminal/splitTree";
 import { toLocalInputValue } from "../schedule/scheduleText";
 import {
   defaultForm,
+  endedRuleHasTargets,
   formFromRule,
   formHasDraft,
   groupByTab,
   liveTerminals,
   nextLocalHour,
   oncePlan,
+  restartableRules,
+  restartedSpec,
   resumedSessions,
   ruleFormError,
   specFromForm,
@@ -131,6 +134,82 @@ describe("resumedSessions — 데몬 재시작으로 끝난 대상을 이어서 
     const loop: WorkloadMemory = { "wl-a": { title: null, agent: null, recoveredBy: "wl-x" }, "wl-x": { title: null, agent: null, recoveredBy: "wl-a" } };
     expect(resumedSessions(["sess-a"], live, { workloadBySession: bySession(workloads), workloadMemory: loop, panes: resumed }).size).toBe(0);
   });
+
+  describe("restartedSpec — 재개 한 번으로 다시 돌릴 정의", () => {
+    const state = { workloadBySession: bySession(workloads), workloadMemory: memory, panes: resumed };
+    const ended = (overrides: Partial<AutomationRule> = {}, spec: Partial<AutomationRule["spec"]> = {}): AutomationRule => ({
+      rule_id: "r-1", status: "ended", ended_reason: "daemon-restart", created_at_ms: 1, updated_at_ms: 2, targets: [],
+      spec: { name: "loop", target: { kind: "sessions", session_ids: ["sess-gone", "sess-a", "sess-d", "sess-a"] }, agents: [],
+        trigger: { kind: "idle", quiet_ms: 10_000 }, text: "continue", submit: true, stop_phrase: null, max_fires: null,
+        pause_on_user_input: true, ...spec },
+      ...overrides,
+    });
+
+    it("대상만 바꾼다 — 이어서 열린 터미널은 그 자리에, 살아 있는 터미널은 그대로, 열리지 않은 터미널은 뺀다", () => {
+      const rule = ended();
+      expect(restartedSpec(rule, live, state)).toEqual({
+        ...rule.spec, target: { kind: "sessions", session_ids: ["sess-a2", "sess-d"] },
+      });
+    });
+
+    it("이어서 열린 터미널이 없으면 없다 — 살아 있는 대상만 있는 규칙은 기존 재개가 맡는다", () => {
+      expect(restartedSpec(ended(), liveTerminals(tabs, panes), { ...state, panes })).toBeNull();
+      expect(restartedSpec(ended({}, { target: { kind: "sessions", session_ids: ["sess-d"] } }), live, state)).toBeNull();
+    });
+
+    it("다른 이유로 끝났거나 도는 규칙, 모든 터미널 규칙, 폼을 거쳐야 하는 규칙은 없다", () => {
+      expect(restartedSpec(ended({ ended_reason: "sessions-exited" }), live, state)).toBeNull();
+      expect(restartedSpec(ended({ status: "paused", ended_reason: null }), live, state)).toBeNull();
+      expect(restartedSpec(ended({}, { target: { kind: "all" } }), live, state)).toBeNull();
+      expect(restartedSpec(ended({}, { writer: { goal: "[redacted]" } }), live, state)).toBeNull();
+      expect(restartedSpec(ended({}, { writer: { goal: "계속", policy: {} as never } }), live, state)).toBeNull();
+      expect(restartedSpec(ended({}, { writer: { goal: "계속" } }), live, state)?.target)
+        .toEqual({ kind: "sessions", session_ids: ["sess-a2", "sess-d"] });
+    });
+
+    it("AI CLI가 돌던 터미널은 AI CLI가 도는 터미널만 잇는다 — 그 자리에 연 새 셸로는 규칙을 옮기지 않는다", () => {
+      // pane a에서 Claude Code가 돌았다(wl-a). 재시작 뒤 그 자리에서 "새 셸"을 열어도 같은 연결(recoveredBy)이 남는다.
+      const ranClaude = { ...state, workloadMemory: { "wl-a": { title: null, agent: "claude", recoveredBy: "wl-a2" } } };
+      // AI CLI 조건이 없는 규칙 — 맨 셸로 옮기면 보낼 글이 셸 명령으로 실행된다.
+      const rule = ended({}, { target: { kind: "sessions", session_ids: ["sess-a"] }, agents: null });
+      expect(resumedSessions(["sess-a"], live, ranClaude).size).toBe(0);
+      expect(restartedSpec(rule, live, ranClaude)).toBeNull();
+      expect(restartableRules([rule], live, ranClaude, NOW)).toEqual([]);
+
+      // 대화를 이어서 열었거나 그 셸에서 AI CLI가 돌기 시작했으면 잇는다.
+      const withAgent = { ...panes, a: pane("a", { sessionId: "sess-a2", workloadId: "wl-a2", agent: agentStatus }) };
+      expect(restartedSpec(rule, liveTerminals(tabs, withAgent), { ...ranClaude, panes: withAgent })?.target)
+        .toEqual({ kind: "sessions", session_ids: ["sess-a2"] });
+    });
+
+    it("끝난 규칙의 재개 조건 — 모든 터미널이거나, 고른 터미널이 살아 있거나 이어서 열렸다", () => {
+      const only = (ids: string[], overrides: Partial<AutomationRule> = {}) =>
+        ended(overrides, { target: { kind: "sessions", session_ids: ids } });
+      expect(endedRuleHasTargets(only(["sess-a"]), live, state)).toBe(true);
+      expect(endedRuleHasTargets(only(["sess-d"], { ended_reason: "max-fires" }), live, state)).toBe(true);
+      expect(endedRuleHasTargets(ended({ ended_reason: "max-fires" }, { target: { kind: "all" } }), live, state)).toBe(true);
+      expect(endedRuleHasTargets(only(["sess-gone"]), live, state)).toBe(false);
+      // 이어서 열린 터미널은 데몬 재시작으로 끝난 규칙만 대신 고른다.
+      expect(endedRuleHasTargets(only(["sess-a"], { ended_reason: "max-fires" }), live, state)).toBe(false);
+      expect(endedRuleHasTargets(only(["sess-d"], { status: "paused", ended_reason: null }), live, state)).toBe(false);
+    });
+
+    it("모두 다시 시작의 대상 — 데몬 재시작으로 끝났고 재개할 수 있으며 종료 시각 전인 규칙만, 목록 순서대로", () => {
+      const named = (id: string, ids: string[], overrides: Partial<AutomationRule> = {}, spec: Partial<AutomationRule["spec"]> = {}) =>
+        ended({ rule_id: id, ...overrides }, { target: { kind: "sessions", session_ids: ids }, ...spec });
+      const rules = [
+        named("reopened", ["sess-a"]),
+        named("other-reason", ["sess-d"], { ended_reason: "max-fires" }),
+        named("survived", ["sess-d"]),
+        named("closed", ["sess-gone"]),
+        named("expired", ["sess-a"], {}, { end_at_ms: NOW - 1 }),
+        named("not-yet", ["sess-a"], {}, { end_at_ms: NOW + 1 }),
+        named("managed", ["sess-a"], {}, { writer: { goal: "계속", policy: {} as never } }),
+        named("active", ["sess-d"], { status: "active", ended_reason: null }),
+      ];
+      expect(restartableRules(rules, live, state, NOW).map((rule) => rule.rule_id)).toEqual(["reopened", "survived", "not-yet"]);
+    });
+  });
 });
 
 describe("defaultForm", () => {
@@ -205,6 +284,25 @@ describe("specFromForm", () => {
     expect(ai({ agentMode: "anyAi" }).protected).toBe(false);
     expect(ai({ agentMode: "only", agents: ["codex"] }).protected).toBe(false);
     expect(specFromForm(base({ agentMode: "any" })).protected).toBe(false);
+  });
+
+  it("CLI를 가리지 않는 비보호 AI 규칙을 편집 폼에 올리면 저장될 대로 보호 모드가 켜져 보인다", () => {
+    const aiSpec = specFromForm(base({ textMode: "ai", text: "", goal: "Finish the importer", agentMode: "anyAi" }));
+    const loaded = (patch: Partial<typeof aiSpec>) => formFromRule({
+      rule_id: "r-1", spec: { ...aiSpec, ...patch }, status: "active",
+      created_at_ms: 0, updated_at_ms: 0, ended_reason: null, targets: [],
+    } as AutomationRule, [], NOW);
+    // 폼은 이 규칙을 보호 모드로 저장한다 — 체크 상자가 꺼져 보이면 저장할 때 말없이 승인 대기로 바뀐다.
+    for (const stored of [false, undefined]) {
+      const form = loaded({ agents: null, protected: stored });
+      expect(form.agentMode).toBe("any");
+      expect(form.protected).toBe(true);
+      expect(specFromForm(form).protected).toBe(true);
+    }
+    // AI CLI만 겨누는 규칙과 고정된 글을 보내는 규칙은 저장된 값 그대로다.
+    expect(loaded({ agents: [], protected: false }).protected).toBe(false);
+    expect(loaded({ agents: ["codex"], protected: false }).protected).toBe(false);
+    expect(loaded({ agents: null, writer: null, text: "continue", protected: false }).protected).toBe(false);
   });
 
   it("값·단위를 ms로, 문구·이름의 앞뒤 공백을 걷어 계약 모양으로 바꾼다", () => {

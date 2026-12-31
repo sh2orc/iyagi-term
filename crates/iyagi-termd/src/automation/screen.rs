@@ -416,7 +416,11 @@ pub(crate) struct SessionWatch {
     pub last_user_submit_ms: Option<u64>,
     /// 데몬이 대신 입력하기 시작한 마지막 시각(자동 입력 규칙·예약 명령·자동
     /// continue 공용) — 다른 규칙과 예약이 같은 터미널에 잇달아 치지 않게 한다.
+    /// Enter까지 닿으면 그 시각으로 옮긴다(`on_submitted`).
     pub last_injected_ms: Option<u64>,
+    /// 지금 그 줄에 쓰고 있는 시도(`inject::Writing`) — 글과 Enter가 늦게 닿아 쿨다운보다 오래 걸려도
+    /// 끝날 때까지 다른 쓰기에 차례를 내주지 않는다.
+    pub(super) writing: Option<u64>,
     /// 대신 입력한 것이 실제로 터미널에 닿은 마지막 시도의 시각 — 끝난 차례에
     /// 답했는가는 이것으로 본다(쓰지 못한 시도는 답이 아니다).
     pub last_delivered_ms: Option<u64>,
@@ -522,6 +526,8 @@ pub(crate) struct WatchFacts {
     pub last_user_input_ms: Option<u64>,
     pub last_user_submit_ms: Option<u64>,
     pub last_injected_ms: Option<u64>,
+    /// 누군가 지금 그 줄에 쓰고 있다.
+    pub writing: bool,
     pub last_delivered_ms: Option<u64>,
     pub last_user_cancel_ms: Option<u64>,
     pub input_cancel: Option<Arc<AtomicU64>>,
@@ -570,6 +576,7 @@ impl SessionWatch {
             last_user_input_ms: None,
             last_user_submit_ms: None,
             last_injected_ms: None,
+            writing: None,
             last_delivered_ms: None,
             last_user_cancel_ms: None,
             input_cancel: Arc::default(),
@@ -750,6 +757,11 @@ impl SessionWatch {
         }
     }
 
+    /// 쿨다운을 세기 시작하는 시각 — 아직 쓰는 중이면 지금이다.
+    pub(super) fn last_fired_ms(&self, now_ms: u64) -> Option<u64> {
+        self.writing.map(|_| now_ms).or(self.last_injected_ms)
+    }
+
     /// 위임 규칙(화면 상태를 보지 않는 규칙)의 차례를 잡는다. 규칙이 남긴 글자가 줄에 아직 있으면
     /// 잡지 않는다 — 그 아래에 또 쓰지 않게, 틱이 "치다 만 입력"으로 보류한다.
     pub(crate) fn claim_delegated(
@@ -759,6 +771,9 @@ impl SessionWatch {
     ) -> Result<(), &'static str> {
         if self.typed_unsent {
             return Err("unsent-input");
+        }
+        if self.writing.is_some() {
+            return Err("cooldown");
         }
         self.on_injected(now_ms, submitted);
         Ok(())
@@ -782,6 +797,16 @@ impl SessionWatch {
             // Enter 없이 글자만 남겼다(규칙이 "입력 후 Enter 누르기"를 끈 경우) — 다음 보냄은 사람이
             // 그 줄을 처리할 때까지 기다린다.
             self.typed_unsent = true;
+        }
+    }
+
+    /// `attempt_ms`에 시작한 입력을 `done_ms`에 Enter까지 다 썼다. 글은 몇 초 늦게 닿을 수 있어, 다음
+    /// 대신 입력까지의 쿨다운과 차례가 열리기를 기다리는 시간은 시도가 아니라 여기서부터 센다.
+    pub(crate) fn on_submitted(&mut self, attempt_ms: u64, done_ms: u64) {
+        self.injected_submit_ms = Some(done_ms);
+        // 그새 다른 쓰기가 차례를 잡았으면 그 표시를 지우지 않는다.
+        if self.last_injected_ms == Some(attempt_ms) {
+            self.last_injected_ms = Some(done_ms);
         }
     }
 
@@ -982,6 +1007,7 @@ impl SessionWatch {
             last_user_input_ms: self.last_user_input_ms,
             last_user_submit_ms: self.last_user_submit_ms,
             last_injected_ms: self.last_injected_ms,
+            writing: self.writing.is_some(),
             last_delivered_ms: self.last_delivered_ms,
             last_user_cancel_ms: self.last_user_cancel_ms,
             input_cancel: Some(Arc::clone(&self.input_cancel)),
@@ -1183,6 +1209,23 @@ mod tests {
         assert!(!w.typed_unsent);
         assert_eq!(w.last_injected_ms, Some(3_000));
         assert_eq!(w.claim_delegated(4_000, true), Ok(()));
+    }
+
+    /// 글이 늦게 닿으면 시도와 Enter 사이가 몇 초씩 벌어진다.
+    #[test]
+    fn a_slow_delivery_counts_its_waits_from_the_enter() {
+        let mut w = watch();
+        w.on_agent_status(500, Some("idle"));
+        w.on_injected(1_000, true);
+        w.on_delivered(1_000, true, Typed::Text);
+        w.on_submitted(1_000, 9_000);
+        assert_eq!(w.last_injected_ms, Some(9_000), "쿨다운");
+        w.on_agent_status(9_000 + MISSED_TURN_MS - 1, Some("idle"));
+        assert!(!w.line_dirty && w.turn_ended_ms.is_none(), "놓친 차례");
+        // 그새 다른 쓰기가 잡은 차례는 그대로 둔다.
+        w.on_injected(20_000, true);
+        w.on_submitted(9_000, 21_000);
+        assert_eq!(w.last_injected_ms, Some(20_000));
     }
 
     #[test]

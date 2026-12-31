@@ -66,3 +66,37 @@ it("새 AI 작업 명령으로 열린 작성 패널에 돌아오면 초안을 �
     useWorkbenchStore.setState(previous);
   }
 });
+
+it.each([
+  ["terminal", "", true], ["terminal", "/work/chosen", true], ["fleet", "/work/chosen", false],
+] as const)("터미널의 폴더를 알기 전에 쓴 초안만 그 터미널에서 이어 쓴다 (%s에서 연 초안, 고른 폴더 '%s')", async (from, chosen, moves) => {
+  const previous = useWorkbenchStore.getState();
+  resetAllMissionState();
+  installMockClient();
+  const show = (activeTabId: string, cwd: string | null) =>
+    useWorkbenchStore.setState({ activeTabId, focusedLeafId: "a", panes: { a: { leafId: "a", hostId: "local", cwd } } as never });
+  useWorkbenchStore.setState({ page: "terminal", missionProtocol: 1, missionCreate: null, tabs: [
+    { id: "terminal", title: "t", kind: "terminal", root: { kind: "leaf", id: "a", hostId: "local" } }, { id: "fleet", title: "f", kind: "fleet" },
+  ] as never });
+  const view = renderUi(<MissionCreateSidebar />);
+  const values = () => ["create-goal", "create-repo"].map(id => view.container.querySelector<HTMLInputElement>(`[data-testid="${id}"]`)!.value);
+  const open = async () => { act(() => { requestNewMission(); }); await flushAsync(8); return values(); };
+  const close = () => act(() => useWorkbenchStore.getState().closeMissionCreate());
+  try {
+    show(from, null);
+    await open();
+    setValue(view.container.querySelector<HTMLTextAreaElement>('[data-testid="create-goal"]')!, "로그인 개선");
+    if (chosen) setValue(view.container.querySelector<HTMLInputElement>('[data-testid="create-repo"]')!, chosen);
+    close();
+    show("terminal", "/work/app");
+    expect(await open()).toEqual(moves ? ["로그인 개선", chosen || "/work/app"] : ["", "/work/app"]);
+    close();
+    show("fleet", null);
+    // 옮긴 초안은 두 벌로 남지 않는다.
+    expect(await open()).toEqual(moves ? ["", ""] : ["로그인 개선", chosen]);
+  } finally {
+    view.unmount();
+    resetAllMissionState();
+    useWorkbenchStore.setState(previous, true);
+  }
+});

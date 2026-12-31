@@ -218,6 +218,7 @@ fn snapshot_round_trips() {
             connection: TerminalConnection::Attached,
             usage: None,
             agent: None,
+            launch_stamp: None,
             heavy_task: Some("cargo".into()),
             relief: ReliefState::Yielded {
                 since_ms: U64String::new(1_000).unwrap(),

@@ -1,5 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
-import { keepCreateExtrasOpen, prepare } from "./helpers";
+import { keepCreateExtrasOpen, prepare, tabTo } from "./helpers";
 
 test.beforeEach(({ page }) => keepCreateExtrasOpen(page));
 
@@ -93,13 +93,14 @@ for (const action of ["적용", "버리기"]) {
     const prompt = form.getByTestId("outline-instruction");
     const button = preview.getByRole("button", { name: action, exact: true });
     const moveTo = async (target: typeof goal, key: "Tab" | "Shift+Tab") => {
-      for (let i = 0; i < 15 && !await target.evaluate(el => el === document.activeElement); i++) {
+      for (let i = 0; i < 30 && !await target.evaluate(el => el === document.activeElement); i++) {
         await page.keyboard.press(key);
       }
       await expect(target).toBeFocused();
       await expect(target).toBeInViewport({ ratio: 1 });
       const box = (await target.boundingBox())!;
-      expect.soft(box.y + box.height).toBeLessThanOrEqual((await form.locator(".mission-create-actions").boundingBox())!.y);
+      // 1px보다 작은 반올림 차이는 가려진 것이 아니다.
+      expect.soft(box.y + box.height).toBeLessThan((await form.locator(".mission-create-actions").boundingBox())!.y + 1);
     };
     await moveTo(button, "Tab");
     await page.keyboard.press("Enter");
@@ -117,9 +118,7 @@ test("320px에서 AI 제안 검토 중 양방향으로 돌아온 목표 입력�
   const form = page.getByTestId("mission-create");
   const goal = form.getByTestId("create-goal");
   const close = form.getByRole("button", { name: "닫기", exact: true });
-  for (let i = 0; i < 12 && !await goal.evaluate(el => el === document.activeElement); i++) {
-    await page.keyboard.press("Shift+Tab");
-  }
+  await tabTo(page, goal, "Shift+Tab");
   const checkGoal = async () => {
     await expect(goal).toBeFocused();
     await expect(goal).toBeInViewport({ ratio: 1 });
@@ -127,9 +126,8 @@ test("320px에서 AI 제안 검토 중 양방향으로 돌아온 목표 입력�
     expect.soft(box.y + box.height).toBeLessThanOrEqual((await form.locator(".mission-create-actions").boundingBox())!.y);
   };
   await checkGoal();
-  await page.keyboard.press("Shift+Tab");
-  await expect(close).toBeFocused();
-  await page.keyboard.press("Tab");
+  await tabTo(page, close, "Shift+Tab");
+  await tabTo(page, goal);
   await checkGoal();
   await expect(goal).toHaveValue("기존 목표");
 });
@@ -336,13 +334,9 @@ async function checkEmptyGoalFocus(page: Page, outcome: "취소" | "실패") {
   const instruction = page.getByTestId("outline-instruction");
   await page.keyboard.press("Shift+Tab");
   await expect(instruction).toBeFocused();
-  await page.keyboard.press("Shift+Tab");
-  await page.keyboard.press("Shift+Tab");
-  await expect(goal).toBeFocused();
+  await tabTo(page, goal, "Shift+Tab");
   await goal.fill("");
-  await page.keyboard.press("Tab");
-  await page.keyboard.press("Tab");
-  await expect(instruction).toBeFocused();
+  await tabTo(page, instruction);
   await page.keyboard.press("Tab");
   await expect(cancel).toBeFocused();
   await expect(cancel).toHaveCSS("outline-style", "solid");
@@ -351,10 +345,8 @@ async function checkEmptyGoalFocus(page: Page, outcome: "취소" | "실패") {
   await expect(generate).toBeDisabled();
   await expect(goal).toBeFocused({ timeout: 1500 });
   await expect(goal).toBeInViewport();
-  await page.keyboard.press("Tab");
-  await expect(open).toBeFocused();
-  await page.keyboard.press("Shift+Tab");
-  await expect(goal).toBeFocused();
+  await tabTo(page, open);
+  await tabTo(page, goal, "Shift+Tab");
 }
 
 test("생성 중 목표를 지우고 키보드로 취소하면 비활성 작성 버튼 대신 목표로 돌아간다", async ({ page }) => {

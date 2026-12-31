@@ -2892,7 +2892,7 @@ describe("AutomationPage", () => {
     expect(send.disabled).toBe(false);
     expect(send.hasAttribute("aria-describedby")).toBe(false);
     await click(send);
-    expect(client.automationUpdate).toHaveBeenLastCalledWith({ rule_id: ai.rule_id, action: "fire_now" });
+    expect(client.automationUpdate).toHaveBeenLastCalledWith({ rule_id: ai.rule_id, action: "fire_now", expected_session_ids: [sent.session_id, failed.session_id] });
   });
 
   it("다른 규칙이 작성 중인 터미널을 포함한 전체 전송만 막고 별도 대상 재시도는 허용한다", async () => {
@@ -3683,7 +3683,7 @@ describe("AutomationPage", () => {
   });
 
   it.each(["automation_rule_changed", "automation_targets_changed", "automation_session_busy", "automation_request_superseded"] as const)(
-    "비보호 모드는 충돌 뒤 최신 활성 규칙으로 한 번 재시도한다 (%s)", async reason => {
+    "비보호 모드는 충돌 뒤 대상이 그대로면 최신 활성 규칙으로 같은 터미널에 한 번 재시도한다 (%s)", async reason => {
       const active = {
         ...rule({ targets: [{ session_id: "sess-a", phase: "watching", fires: 0 }] }),
         spec: { ...rule().spec, writer: { goal: "최신 목표" }, text: "", protected: false },
@@ -3697,6 +3697,8 @@ describe("AutomationPage", () => {
       await click(buttonByText(el, t("automation.list.fireNow")));
 
       expect(client.automationUpdate).toHaveBeenCalledTimes(2);
+      // 다시 보내는 곳은 누를 때 본 터미널 그대로다(대상이 달라진 경우는 AutomationPage.fireTargetsRetry.dom.test.tsx).
+      expect(client.automationUpdate.mock.calls[0][0]).toMatchObject({ action: "fire_now", expected_session_ids: ["sess-a"] });
       expect(client.automationUpdate.mock.calls[1][0]).toMatchObject({
         rule_id: active.rule_id, action: "fire_now", expected_rule_revision: "latest",
         expected_session_ids: ["sess-a"], expected_fire_generation: active.fire_generation,
@@ -3828,7 +3830,10 @@ describe("AutomationPage", () => {
       .toContain(t("automation.error.rejected.automation_rule_changed"));
   });
 
-  it("비보호 모드는 제출 전 조회에서 바뀐 최신 목표·대상·세대로 진행한다", async () => {
+  it.each([
+    { title: "바뀐 최신 목표·세대로, 누를 때 본 대상에 진행한다", latest: "sess-a" },
+    { title: "대상까지 바뀌었으면 최신 대상으로 보내지 않고 목록을 확인하라고 알린다", latest: "sess-b" },
+  ])("비보호 모드는 제출 전 조회에서 $title", async ({ latest }) => {
     vi.stubGlobal("navigator", { locks: {
       request: (name: string, _options: LockOptions, callback: LockGrantedCallback<Promise<void>>) =>
         callback({ name, mode: "exclusive" }),
@@ -3843,7 +3848,7 @@ describe("AutomationPage", () => {
     const saved = {
       ...ai,
       spec: { ...ai.spec, writer: { goal: "새 목표" } },
-      targets: [{ session_id: "sess-b", phase: "watching" as const, fires: 0 }],
+      targets: [{ session_id: latest, phase: "watching" as const, fires: 0 }],
       rule_revision: "new", fire_generation: "2",
     };
     const client = fakeClient({ rules: [ai], history: [] });
@@ -3851,12 +3856,19 @@ describe("AutomationPage", () => {
     client.automationList.mockResolvedValue({ rules: [saved], history: [] });
     await click(buttonByText(el, t("automation.list.fireNow")));
 
-    expect(client.automationUpdate).toHaveBeenCalledTimes(1);
-    expect(client.automationUpdate.mock.calls[0][0]).toMatchObject({
-      action: "fire_now", expected_rule_revision: "new", expected_session_ids: ["sess-b"], expected_fire_generation: "2",
-    });
+    // 어느 쪽이든 카드는 최신 규칙을 보인다.
     expect(el.querySelector(".automation-rule")?.textContent).toContain("새 목표");
-    expect(useWorkbenchStore.getState().toast).not.toBe(t("automation.toast.checkRule"));
+    if (latest === "sess-a") {
+      expect(client.automationUpdate).toHaveBeenCalledTimes(1);
+      expect(client.automationUpdate.mock.calls[0][0]).toMatchObject({
+        action: "fire_now", expected_rule_revision: "new", expected_session_ids: ["sess-a"], expected_fire_generation: "2",
+      });
+      expect(useWorkbenchStore.getState().toast).not.toBe(t("automation.toast.checkRule"));
+    } else {
+      // 누를 때 화면에 없던 터미널(sess-b)로는 보내지 않는다 — 새 목록을 보고 다시 눌러야 한다.
+      expect(client.automationUpdate).not.toHaveBeenCalled();
+      expect(useWorkbenchStore.getState().toast).toBe(t("automation.toast.checkRule"));
+    }
   });
 
   it("탭 간 잠금을 얻기 전에 규칙이 멈추면 이전 요청을 실행하지 않는다", async () => {
@@ -3966,7 +3978,7 @@ describe("AutomationPage", () => {
     expect(send().disabled).toBe(false);
     await click(send());
     expect(client.automationUpdate).toHaveBeenCalledTimes(2);
-    expect(client.automationUpdate).toHaveBeenLastCalledWith({ rule_id: ai.rule_id, action: "fire_now" });
+    expect(client.automationUpdate).toHaveBeenLastCalledWith({ rule_id: ai.rule_id, action: "fire_now", expected_session_ids: ["sess-a"] });
   });
 
   it("생성된 활성 규칙을 멈추고 재개할 때 초점이 이동한 상태 영역이 요청과 확정을 구분한다", async () => {
@@ -4029,7 +4041,7 @@ describe("AutomationPage", () => {
     expect(fire.title).toContain("Enter를 누르지 않습니다");
     expect(fire.textContent).toBe("지금 입력만 하기");
     await click(fire);
-    expect(client.automationUpdate).toHaveBeenCalledWith({ rule_id: "r-1", action: "fire_now" });
+    expect(client.automationUpdate).toHaveBeenCalledWith({ rule_id: "r-1", action: "fire_now", expected_session_ids: ["sess-a"] });
     expect(useWorkbenchStore.getState().toast).toContain("Enter 없이");
     await click(el.querySelector(".automation-history-link"));
     expect(el.querySelector(".automation-history-disclosure")?.textContent).toContain("cargo test");
@@ -4053,7 +4065,7 @@ describe("AutomationPage", () => {
     expect(sendNow(cards[2]), "멈춘 규칙은 먼저 재개한다").toBeUndefined();
 
     await click(sendNow(cards[0]));
-    expect(client.automationUpdate).toHaveBeenCalledWith({ rule_id: "r-1", action: "fire_now" });
+    expect(client.automationUpdate).toHaveBeenCalledWith({ rule_id: "r-1", action: "fire_now", expected_session_ids: ["sess-a"] });
     expect(useWorkbenchStore.getState().toast).toBe(t("automation.toast.fireNow"));
   });
 
@@ -4078,7 +4090,7 @@ describe("AutomationPage", () => {
     await act(async () => { await useAutomationStore.getState().refresh(client); });
     expect(sendNow.disabled).toBe(false);
     await click(sendNow);
-    expect(client.automationUpdate.mock.calls).toEqual([[{ rule_id: active.rule_id, action: "fire_now" }]]);
+    expect(client.automationUpdate.mock.calls).toEqual([[{ rule_id: active.rule_id, action: "fire_now", expected_session_ids: [ready.session_id] }]]);
   });
 
   it("초안으로 멈춘 터미널은 이 화면에서 보낼 글만 복사하고 그 터미널로 간다 — 이 화면에는 벨이 없다", async () => {
@@ -4496,8 +4508,9 @@ describe("AutomationPage", () => {
     for (const row of rows) {
       const terminal = row.querySelector(".automation-target-name")?.textContent ?? "";
       for (const button of row.querySelectorAll<HTMLButtonElement>("button:not(.automation-target-name)")) {
+        // 같은 터미널을 보는 다른 규칙의 단추와 가려지게 규칙 이름도 읽는다.
         expect(button.getAttribute("aria-label")).toBe(t("automation.draft.actionFor", {
-          action: button.textContent, target: terminal,
+          action: button.textContent, target: `${stale.spec.name} · ${terminal}`,
         }));
       }
     }
@@ -4524,7 +4537,9 @@ describe("AutomationPage", () => {
     // 행에는 링크가 두 개다 — 앞이 규칙 이름(편집), 뒤가 터미널 이름(이동).
     const jump = rows[0].querySelector<HTMLButtonElement>("button.automation-target-name:not(.automation-history-rule)");
     expect(jump?.textContent).toBeTruthy();
-    expect(jump?.title).toBe(t("search.journal.goto"));
+    // 툴팁은 글 위에 있다 — 단추에 두면 이름에 든 동작을 설명으로 한 번 더 읽는다.
+    expect(jump?.title).toBe("");
+    expect(jump?.querySelector("[title]")?.getAttribute("title")).toBe(t("search.journal.goto"));
     // 닫힌 터미널 행에는 터미널로 가는 버튼이 없다(규칙 이름 편집 버튼은 그대로 있다).
     expect(rows[1].querySelector("button.automation-target-name:not(.automation-history-rule)")).toBeNull();
     expect(rows[1].querySelector(".automation-history-target")?.textContent).toBeTruthy();
@@ -5306,7 +5321,9 @@ describe("AutomationPage", () => {
     // 잘못 보낸 입력을 만든 규칙을 기록에서 바로 고친다 — 목록에서 카드를 찾지 않아도 된다.
     const edit = rows[0].querySelector<HTMLButtonElement>("button.automation-history-rule");
     expect(edit?.textContent).toBe("nudge");
-    expect(edit?.title).toBe(t("automation.form.edit"));
+    // 툴팁은 글 위에 있다 — 단추에 두면 이름에 든 동작을 설명으로 한 번 더 읽는다.
+    expect(edit?.title).toBe("");
+    expect(edit?.querySelector("[title]")?.getAttribute("title")).toBe(t("automation.form.edit"));
     expect(rows[1].querySelector("button.automation-history-rule")).toBeNull();
     expect(rows[1].querySelector(".automation-history-rule")?.textContent).toBe("old rule");
 
@@ -5756,7 +5773,7 @@ describe("AutomationPage", () => {
     await click(byText(t("automation.list.fireNow")));
     await click(byText(t("automation.list.delete")));
     expect(client.automationUpdate).toHaveBeenCalledTimes(1);
-    expect(client.automationUpdate).toHaveBeenCalledWith({ rule_id: "r-1", action: "fire_now" });
+    expect(client.automationUpdate).toHaveBeenCalledWith({ rule_id: "r-1", action: "fire_now", expected_session_ids: ["sess-a"] });
     expect(client.automationDelete).not.toHaveBeenCalled();
 
     // 요청이 끝나면 다시 눌린다.
@@ -7243,7 +7260,8 @@ describe("AutomationPage", () => {
     expect(rows[0].textContent).toContain(detail);
     expect(rows[0].textContent).toContain(t("automation.list.fires", { n: 3 }));
     expect(rows[1].textContent).toContain(t("automation.reason.session-exited"));
-    expect(rows[1].textContent).toContain(t("automation.list.closedPane"));
+    // 탭에서 빠진 대상은 빠지기 직전의 이름으로 남는다(예전에는 "닫힌 터미널"로만 읽혔다).
+    expect(rows[1].textContent).toContain(t("terminal.closedName", { name: "zsh-b" }));
     expect(rows[1].querySelector("button:not(.automation-collapse-toggle)")).toBeNull();
     expect(client.automationUpdate).not.toHaveBeenCalled();
   });

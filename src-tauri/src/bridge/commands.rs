@@ -72,6 +72,7 @@ pub fn is_allowed_method(method: &str) -> bool {
             | methods::AUTOMATION_HEALTH
             | methods::TERMINAL_PROJECT
             | methods::TERMINAL_PALETTE
+            | methods::TERMINAL_LINK
             | methods::AUTOMATION_FIELDS
             | methods::AUTOMATION_CONTEXT
             | methods::AUTOMATION_COMMIT
@@ -106,6 +107,7 @@ pub fn is_allowed_method(method: &str) -> bool {
             | methods::REMOTE_PAIR_CANCEL
             | methods::REMOTE_DEVICES
             | methods::REMOTE_REVOKE
+            | methods::REMOTE_INPUT_SOURCES
             | methods::HOST_INFO
             | methods::HOST_LIST_CLIS
             | methods::HOST_LOCATE_PROGRAM
@@ -132,6 +134,8 @@ pub fn is_allowed_method(method: &str) -> bool {
             | mission_methods::MISSION_DECISION_ANSWER
             | mission_methods::MISSION_REQUEST_GET
             | mission_methods::MISSION_ACTIVITY
+            | mission_methods::MISSION_RUN_SAVE_STATUS
+            | mission_methods::MISSION_RUN_RETRY_SAVE
             | mission_methods::BINDING_LIST
             | mission_methods::BINDING_SAVE
             | mission_methods::BINDING_PROBE
@@ -1083,6 +1087,8 @@ mod tests {
         assert!(is_allowed_method("schedule.create"));
         assert!(is_allowed_method("schedule.list"));
         assert!(is_allowed_method("schedule.cancel"));
+        // Settings › hosts shows who typed into the terminals.
+        assert!(is_allowed_method("remote.input_sources"));
         // Automation rules: the page creates, lists, edits, and deletes them.
         assert!(is_allowed_method("automation.create"));
         assert!(is_allowed_method("automation.create_protected"));
@@ -1093,6 +1099,7 @@ mod tests {
         assert!(is_allowed_method("automation.health"));
         assert!(is_allowed_method("terminal.project"));
         assert!(is_allowed_method("terminal.palette"));
+        assert!(is_allowed_method("terminal.link"));
         assert!(is_allowed_method("automation.fields"));
         assert!(is_allowed_method("automation.context"));
         assert!(is_allowed_method("automation.commit"));
@@ -1132,6 +1139,8 @@ mod tests {
             mission_methods::MISSION_DECISION_ANSWER,
             mission_methods::MISSION_REQUEST_GET,
             mission_methods::MISSION_ACTIVITY,
+            mission_methods::MISSION_RUN_SAVE_STATUS,
+            mission_methods::MISSION_RUN_RETRY_SAVE,
             mission_methods::BINDING_LIST,
             mission_methods::BINDING_SAVE,
             mission_methods::BINDING_PROBE,

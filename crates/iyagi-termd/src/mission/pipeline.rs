@@ -221,6 +221,9 @@ impl MissionService {
             token: run.fencing_token.get(),
             requirement_ids: task.contract.requirement_ids.clone(),
         };
+        if self.shutting_down() {
+            return Ok(None);
+        }
         self.commit_actor(
             snapshot.mission,
             "engine.claim_verify",

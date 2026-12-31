@@ -110,6 +110,9 @@ test("keyboard navigation keeps the selected merge destination in view", async (
   for (let i = 1; i < count; i++) await page.keyboard.press("ArrowDown");
   await expect(selected).toContainText("Destination " + count);
   await expect(selected).toBeInViewport({ ratio: 0.99 });
+  // WebKit은 목록이 스크롤되면 멈춰 있는 포인터에도 잠시 뒤 mousemove를 보낸다. 키보드로 고른 대상은 그대로다.
+  await page.waitForTimeout(300);
+  await expect(selected).toContainText("Destination " + count);
   await page.mouse.move(0, 0);
   await list.evaluate(el => { el.scrollTop = 0; });
   await expect(selected).not.toBeInViewport();

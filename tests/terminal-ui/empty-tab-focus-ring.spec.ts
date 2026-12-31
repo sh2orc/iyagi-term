@@ -130,7 +130,7 @@ test("빈 탭의 AI 작업 목록 버튼은 통합 관제와 구분해 검색을
   const guide = page.getByTestId("empty-mission-card");
   const fleet = guide.getByRole("button", { name: "통합 관제" });
   const list = guide.getByRole("button", { name: "AI 작업 목록" });
-  await expect(fleet).toHaveAccessibleDescription(/통합 관제.*에서는/);
+  await expect(fleet).toHaveAccessibleDescription(/통합 관제에서 작업을 선택하면/);
   await fleet.press("Tab");
   await expect(list).toBeFocused();
   await expect(list).toHaveAccessibleDescription("제목·저장소 검색");

@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useOfficeTool } from "./OfficeTools";
 import type { Decision } from "../../generated/Decision";
 import type { Mission } from "../../generated/Mission";
 import type { Task } from "../../generated/Task";
@@ -51,6 +52,7 @@ export function useOfficeNavigation(mission: Mission | undefined, pinned?: Offic
     const position = chat && fleetChatPosition(chat.taskId, chat);
     const source = decisionId ? "decision" : stage ? "stage" : undefined;
     showMissionBoard(live, {
+      overview: true,
       expandCurrentStage: true, stage, focusTaskId: stage ? undefined : focusTaskId,
       chat: decisionId || stage ? undefined : position,
       officeReturn: seat ? { ...seat, chat: position, source } : source ? { source } : undefined,
@@ -62,7 +64,7 @@ export function useOfficeNavigation(mission: Mission | undefined, pinned?: Offic
 }
 
 export type StageActivity = Map<FlowStage, {
-  running: number; waiting: number; done: number; total: number; failed: number; repair: number;
+  running: number; waiting: number; scheduled: number; done: number; total: number; failed: number; repair: number;
 }>;
 
 function SeatRequestPreview({ request, task, models }: {
@@ -87,17 +89,22 @@ function SeatRequestPreview({ request, task, models }: {
   </>;
 }
 
-export function MissionBrief({ mission, decisions, labels, navigation, byId, activity, seatRequests, openAtSeat, openRecord, models, reviewingId }: {
+export function MissionBrief({ children, health, mission, decisions, labels, navigation, byId, activity, seatRequests, openAtSeat, openRecord, models, reviewingId, recoverAtSeat }: {
+  children?: ReactNode;
+  health?: ReactNode;
   mission: Mission; decisions: readonly Decision[]; labels: Map<string, string>;
   byId: ReadonlyMap<string, Task>; activity: StageActivity;
   seatRequests: ReadonlyMap<string, readonly Decision[]>;
   models?: ReadonlyMap<string, OfficeBinding>;
   reviewingId?: string;
   openAtSeat?: (request: Decision) => void;
+  recoverAtSeat?: (request: Decision) => (() => void) | undefined;
   openRecord: (taskId: string, runId: string) => void;
   navigation: ReturnType<typeof useOfficeNavigation>;
 }) {
   const { t } = useI18n();
+  const stages = useOfficeTool();
+  const costs = useOfficeTool();
   const runs = useMissionStore(s => selectMissionRuns(s, mission.id));
   const { limit, openMission, pinnedTaskId, chat } = navigation;
   const usage = useMemo(() => summarizeUsage(runs), [runs]);
@@ -110,7 +117,7 @@ export function MissionBrief({ mission, decisions, labels, navigation, byId, act
   const candidate = useMissionStore(s => mission.candidate_id ? s.candidates[mission.candidate_id] : undefined);
   const tasks = useMemo(() => [...byId.values()], [byId]);
   const reviewers = activity.get("reviewing");
-  const reviewActive = !!(reviewers?.running || reviewers?.waiting);
+  const reviewActive = !!(reviewers?.running || reviewers?.waiting || reviewers?.scheduled);
   const checkReview = !review.open && !reviewActive && (current === "reviewing" || current === "awaiting_acceptance");
   // A completed reviewer may have examined a previous candidate. Use the same
   // result reference as the team monitor, without opening the report body.
@@ -161,38 +168,48 @@ export function MissionBrief({ mission, decisions, labels, navigation, byId, act
     const targets = d.affected_task_ids.map(id => labels.get(id) ?? id).join(", ") || t("missions.office.whole");
     // Keep a different agent's conversation available on the return trip.
     const openHere = local.has(d.id) && (!chat || chat.taskId === d.affected_task_ids[0]) ? openAtSeat : undefined;
+    const recover = !chat ? recoverAtSeat?.(d) : undefined;
     const hasReply = d.kind === "product" && drafts.has(d.id);
     // Only read visible, current seat requests. Shared decisions stay on the board.
     const preview = local.has(d.id) && d.id !== reviewingId && (d === first || moreOpen)
       ? byId.get(d.affected_task_ids[0]) : undefined;
-    return <button key={d.id} type="button" data-blocking={d.blocking || undefined}
-      onClick={() => openHere ? openHere(d) : openMission(d.id)}>
+    const retry = recover && d.options.some(option => option.id === "retry_failed_task");
+    return <button key={d.id} type="button" data-blocking={d.blocking || undefined} data-retry={retry || undefined}
+      onClick={() => recover ? recover() : openHere ? openHere(d) : openMission(d.id)}>
       <b>{t(d.blocking ? "missions.decision.blocking" : "missions.office.nonBlocking")}</b>
       <strong>{t(hasReply && !openHere ? "missions.decision.replyDraft" : `missions.banner.kind.${d.kind}`)}</strong>
       <span title={targets}>{targets}</span>
       {preview && <SeatRequestPreview request={d} task={preview} models={models} />}
-      <span className="office-request-action">{t(openHere ? (hasReply ? "missions.decision.resumeDraft"
+      <span className="office-request-action">{retry && "↻ "}{t(retry ? "missions.office.retryOptions" : recover ? "missions.office.recover" : openHere ? (hasReply ? "missions.decision.resumeDraft"
         : d.kind === "approval" ? "missions.office.review" : "missions.office.answerHere")
         : "missions.workspace.board")} →</span>
     </button>;
   }
 
   return <section className="office-brief" aria-label={t("missions.office.overview")}>
-    <strong>{t(activePhaseLabelKey(mission) ?? missionStateLabelKey(mission.state))}</strong>
-    <span>{t("missions.detail.elapsed")} · {formatElapsedTime(mission.active_time_ms)}</span>
-    <details>
-      <summary>{t("missions.office.usage")} · {reported}
-        {usage.unknownCost > 0 && <b> · {t("missions.office.unpriced", { count: usage.unknownCost })}</b>}
-      </summary>
-      <UsageSummary runs={runs} />
-    </details>
-    <FleetOutputToggle />
+    <button {...stages.trigger} data-tool="stages" title={t("missions.flow.title")}>
+      <strong>{t(activePhaseLabelKey(mission) ?? missionStateLabelKey(mission.state))}</strong>
+      {captions[current] && <span> · {captions[current]}</span>}
+    </button>
+    <span className="office-elapsed" title={t("missions.detail.elapsed")}>
+      {formatElapsedTime(mission.active_time_ms)}
+    </span>
+    {health}
     <ReplyIssues missionId={mission.id} tasks={byId} open={openRecord} />
+    <button {...costs.trigger} data-tool="usage" title={reported}>
+      {t("missions.office.usage")}
+      {usage.unknownCost > 0 && <b> · {t("missions.office.unpriced", { count: usage.unknownCost })}</b>}
+    </button>
+    <div {...costs.panel}>
+      {costs.open && <><strong>{reported}</strong><UsageSummary runs={runs} /></>}
+    </div>
+    <FleetOutputToggle />
+    {children}
     <button type="button" className="office-open-board" title={pinnedTaskId ? labels.get(pinnedTaskId) : t("missions.fleet.boardHint")} onClick={() => openMission()}>
       {t(chat ? "missions.office.continueOnBoard" : pinnedTaskId ? "missions.office.locateOnBoard" : "missions.workspace.board")} →
     </button>
     {limit && <p role="alert">{t("missions.tabLimit", { count: MAX_MISSION_TABS })}</p>}
-    <nav className="office-stages" aria-label={t("missions.flow.title")}>
+    <nav {...stages.panel} className="office-tools-panel office-stages" aria-label={t("missions.flow.title")}>
       {flowStages.map((stage, index) => {
         const live = activity.get(stage);
         const name = t(`missions.flow.${stage}`);
@@ -202,6 +219,7 @@ export function MissionBrief({ mission, decisions, labels, navigation, byId, act
         const blockers = stage === "reviewing" && review.blocking ? t("missions.flow.blockers", { count: review.blocking }) : null;
         const status = [live?.running && t("missions.flow.runningTasks", { count: live.running }),
           live?.waiting && t("missions.flow.waitingTasks", { count: live.waiting }),
+          live?.scheduled && t("missions.flow.scheduledTasks", { count: live.scheduled }),
           failed && t("missions.board.failedCount", { count: failed }), captions[stage]].filter(Boolean).join(" · ");
         const action = t("missions.office.openStage", { stage: name });
         const hint = stage === "reviewing" ? blockers ?? reviewHint : null;

@@ -658,10 +658,11 @@ impl PrintRunDriver {
                     format!("no final result envelope; structured api_retry error '{slug}'"),
                 );
             } else if exit == Some(0) {
-                self.emit_failed(
-                    MissionErrorCode::ResultInvalid,
-                    "exit 0 without a final result envelope (E19)".into(),
-                );
+                self.emit(AdapterEvent::ExitedWithoutResult {
+                    run_id: self.run_id.clone(),
+                    fencing_token: self.fencing_token,
+                    message: "exit 0 without a final result envelope (E19)".into(),
+                });
             } else if exit.is_some() {
                 self.emit_failed(
                     MissionErrorCode::OutcomeUnknown,

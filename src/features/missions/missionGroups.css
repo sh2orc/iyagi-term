@@ -251,3 +251,6 @@
   .mission-group-search button, .mission-group-buttons button, .mission-group-changes button, .mission-group-hidden button { min-height: 38px; }
   .mission-group-choices label { min-height: 44px; box-sizing: border-box; }
 }
+/* 520px 미만에서는 보기 단추만으로 지도 머리줄 한 줄이 찬다. 한 줄이 늘면 첫 작업의 상태가 화면 밖으로 밀리므로
+   그룹 화면은 '다른 보기'의 그룹별과 구역의 '편집'으로 연다. */
+@media (max-width: 519px) { .mission-map > header [data-manage-groups] { display: none; } }

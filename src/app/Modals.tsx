@@ -6,8 +6,11 @@
 
 import { CommandEditor, CommandLibrary, LibraryNav, safeCommand, usePaletteSearch, type LibraryView } from "./CommandLibrary";
 import { runOnTerminalPage } from "./layoutPage";
+import { confirmInputHold, heldPanes, useBroadcastHolds } from "../features/terminal/broadcastDrop";
 import { confirmPageNavigation } from "./pageRoutes";
+import { pointerMoved } from "./pointerMoved";
 import { MODAL_TAB_STOPS, keepTabInModal, modalControls } from "./dialogFocus";
+import { ignoreHeldEnter, ignoreSecondClick, isRepeatedPress } from "./confirmGestures";
 import { useCompositionKeys } from "./useCompositionKeys";
 import { AboutDialog } from "./AboutDialog";
 import { navigableMenuIndexes } from "./ActionMenu";
@@ -37,8 +40,9 @@ import { effectiveBinding, shortcutCharacter, shortcutHint, type KeyBinding, typ
 import { PLAIN_SEARCH, type SearchFlags } from "../features/terminal/terminalSearch";
 import { focusedRepositoryHint, openMissionCreate } from "../features/missions/entry";
 import { missionEntryState } from "../features/missions/capability";
-import { openMissionFleet, openMissionList } from "../features/missions/entryPoints";
+import { openMissionFleet, openMissionList, openWorkspaceOffice } from "../features/missions/entryPoints";
 import { useAutomationStore } from "../features/automation/automationStore";
+import { QuitDraftWarning } from "./QuitDraftWarning";
 
 // 첫 실행의 셸 선택 창에는 프로젝트 편집기, 관리 실행 폼과 작업 목록이 필요하지 않다.
 const ProjectDialog = lazy(() => import("./ProjectDialog").then(m => ({ default: m.ProjectDialog })));
@@ -117,7 +121,6 @@ const modalTitles: Partial<Record<ModalState["kind"], string>> = {
   "managed-run": "managed-run-title", "shell-select": "shell-select-title",
   "agent-sessions": "agent-sessions-title", "shortcut-help": "shortcut-help-title",
   "terminal-overview": "terminal-overview-title",
-  "ai-office": "ai-office-title",
   "memory-diagnostics": "memory-diagnostics-title", "mission-list": "mission-list-title",
   projects: "projects-title", handoff: "handoff-title", quit: "quit-title",
   about: "about-title", regroup: "regroup-title", search: "search-title",
@@ -221,7 +224,8 @@ export function ModalHost(props: { platform: Platform; restoring?: boolean; onRe
   return (
     <div className={`modal-backdrop${modal.kind === "quit" || modal.kind === "about" ? " quit-backdrop" : ""}`} role="presentation" onMouseDown={event => {
       event.preventDefault();
-      dismiss();
+      // 안의 내용이 빠져 창이 짧아지면 방금 누른 자리에 배경이 드러난다. 그 자리를 이어 누른 것은 닫으려는 것이 아니다.
+      if (!isRepeatedPress(event)) dismiss();
     }}>
       <div
         ref={dialogRef}
@@ -244,7 +248,7 @@ export function ModalHost(props: { platform: Platform; restoring?: boolean; onRe
             modal.kind === "close-panes" || modal.kind === "quit" || modal.kind === "projects" || modal.kind === "handoff" ||
             modal.kind === "shell-select" || modal.kind === "move-pane" || modal.kind === "merge-tab" ||
             modal.kind === "regroup" || modal.kind === "resume-agents" || modal.kind === "palette" || modal.kind === "mission-list" ||
-            modal.kind === "terminal-overview" || modal.kind === "ai-office" || modal.kind === "notice";
+            modal.kind === "terminal-overview" || modal.kind === "notice";
           keepTabInModal(event, event.currentTarget, pointedRef.current, cycleAll);
           // 내부에서 발생한 Esc만 QuitDialog가 직접 처리한다.
           if (modal.kind === "quit" && event.target !== event.currentTarget) return;
@@ -256,7 +260,7 @@ export function ModalHost(props: { platform: Platform; restoring?: boolean; onRe
         {modal.kind === "close-panes" ? <ClosePanesDialog {...modal} /> : null}
         {modal.kind === "about" ? <AboutDialog key={modal.version} version={modal.version} onClose={closeModal} /> : null}
         {modal.kind === "memory-diagnostics" ? <MemoryDiagnosticsDialog report={modal.report} onClose={closeModal} /> : null}
-        {modal.kind === "quit" ? <QuitDialog sessions={modal.sessions} /> : null}
+        {modal.kind === "quit" ? modal.draftLoss ? <QuitDraftWarning /> : <QuitDialog sessions={modal.sessions} /> : null}
         {modal.kind === "projects" ? <ProjectDialog /> : null}
         {modal.kind === "palette" ? <Palette platform={props.platform} /> : null}
         {modal.kind === "shortcut-help" && <>
@@ -275,12 +279,11 @@ export function ModalHost(props: { platform: Platform; restoring?: boolean; onRe
         {modal.kind === "shell-select" ? <ShellSelectModal platform={props.platform} /> : null}
         {modal.kind === "agent-sessions" ? <AgentSessionsDialog /> : null}
         {modal.kind === "terminal-overview" ? <TerminalOverview restoring={props.restoring} onRetryRestore={props.onRetryRestore} /> : null}
-        {modal.kind === "ai-office" ? <TerminalOverview office={modal} /> : null}
         {modal.kind === "resume-agents" ? <ResumeAgentsDialog workloadIds={modal.workloadIds} /> : null}
         {/* 재배치(04-ui §2-5): pane 이동과 탭 합치기는 같은 "대상 탭 고르기" 화면이다. */}
         {modal.kind === "move-pane" || modal.kind === "merge-tab" ? <MoveTargetDialog modal={modal} /> : null}
         {modal.kind === "regroup" ? <RegroupDialog plan={modal.plan} /> : null}
-        {modal.kind === "mission-list" ? <MissionList key={listTabId} onClose={closeModal} /> : null}
+        {modal.kind === "mission-list" ? <MissionList inDialog key={listTabId} onClose={closeModal} /> : null}
         {modal.kind === "notice" ? (
           <NoticeDialog message={modal.message} detail={modal.detail} />
         ) : null}
@@ -330,6 +333,7 @@ function Palette({ platform }: { platform: Platform }): JSX.Element {
     (state) => state.rules.filter((rule) => rule.status === "active").length,
   );
   const missionProtocol = useWorkbenchStore((s) => s.missionProtocol);
+  const heldInput = useBroadcastHolds((s) => s.held);
   const [query, setQuery] = useState("");
   const [selected, setSelected] = useState<string | null>(null);
   const queryRef = useRef<HTMLInputElement>(null);
@@ -341,12 +345,6 @@ function Palette({ platform }: { platform: Platform }): JSX.Element {
     focusedOption.current = null;
     if (document.activeElement === document.body || document.activeElement === option) queryRef.current?.focus();
   });
-  const pointer = useRef<{ x: number; y: number } | null>(null);
-  useEffect(() => {
-    const remember = (event: MouseEvent) => { pointer.current = { x: event.clientX, y: event.clientY }; };
-    window.addEventListener("mousemove", remember);
-    return () => window.removeEventListener("mousemove", remember);
-  }, []);
 
   // 데몬이 mission_protocol을 선언하지 않으면 AI 작업 명령은 비활성 + 사유(개발 빌드),
   // 프로덕션 빌드에서는 숨긴다. 데몬이 앱보다 새로우면 앱 업데이트를 안내한다.
@@ -377,7 +375,7 @@ function Palette({ platform }: { platform: Platform }): JSX.Element {
       { label: t("palette.managedRun"), run: () => openModal({ kind: "managed-run" }) },
       { label: t("palette.agentSessions"), run: () => openModal({ kind: "agent-sessions" }) },
       { label: t("terminalOverview.title"), run: () => openModal({ kind: "terminal-overview" }) },
-      { label: t("missions.office.title"), keywords: ["3D", "office", "오케스트레이션"], run: () => openModal({ kind: "ai-office" }) },
+      { label: t("missions.office.title"), keywords: ["3D", "office", "오케스트레이션"], run: () => openWorkspaceOffice() },
       {
         label: t("palette.automation"),
         // 대상은 화면에서 고른다 — 패널 메뉴와 달리 여기는 초점 pane 기본값만 준다.
@@ -486,12 +484,20 @@ function Palette({ platform }: { platform: Platform }): JSX.Element {
         shortcut: "layout-editor",
       },
       { label: t("palette.broadcast"), run: runOnTerminalPage(() => controller.toggleBroadcast()), shortcut: "broadcast-toggle" },
+      // 동시 입력에서 입력이 거절돼 멈춘 창(broadcastDrop.ts)마다 하나 — 창 머리의 단추는 터미널에서 키보드로 닿기 어렵다.
+      // 고른 창만 풀고 그 창으로 간다: 어긋난 입력 줄을 보고 이어 치게.
+      ...heldPanes(heldInput).map(({ viewId, sessionId, name }) => ({
+        resultId: "held-input:" + viewId,
+        label: t("palette.resumeHeldInput", { title: safeCommand(name) }),
+        keywords: ["broadcast", "hold", "held", "resume", "동시", "멈춤", "재개", "확인"],
+        run: runOnTerminalPage(() => confirmInputHold(viewId, () => controller.focusSessionPane(sessionId))),
+      })),
       { label: t("palette.memoryDiagnostics"), run: () => controller.copyMemoryDiagnostics() },
       { label: t("palette.quit"), run: () => controller.requestQuit() },
     ],
     // t는 언어가 바뀌면 새로 바인딩돼 라벨도 다시 계산된다.
     // eslint-disable-next-line react-hooks/exhaustive-deps -- missionEntry는 protocol에서 파생된다.
-    [controller, openModal, toggleQueueDrawer, setGraphDrawer, startTabRename, activeTabId, focusedLeafId, inLayout, t, missionProtocol, runningAutomation],
+    [controller, openModal, toggleQueueDrawer, setGraphDrawer, startTabRename, activeTabId, focusedLeafId, inLayout, t, missionProtocol, runningAutomation, heldInput],
   );
 
   const tabs = useWorkbenchStore(s => s.tabs);
@@ -697,12 +703,10 @@ function Palette({ platform }: { platform: Platform }): JSX.Element {
                   focusedOption.current = event.currentTarget;
                   setSelected(paletteResultKey(cmd));
                 }}
-                onMouseMove={event => {
+                onMouseMove={() => {
                   // 결과 버튼에 초점이 있으면 Enter는 그 버튼을 실행한다.
                   if (listRef.current?.contains(document.activeElement)) return;
-                  // WebKit은 결과가 스크롤될 때 움직이지 않은 포인터에도 mousemove를 보낸다.
-                  if (pointer.current?.x === event.clientX && pointer.current.y === event.clientY) return;
-                  if (!cmd.disabled) setSelected(paletteResultKey(cmd));
+                  if (!cmd.disabled && pointerMoved()) setSelected(paletteResultKey(cmd));
                 }}
                 onClick={() => runCommand(index)}
               >
@@ -1138,7 +1142,9 @@ function QuitDialog({ sessions }: { sessions: number }): JSX.Element {
   return (
     <div
       className="quit-dialog"
+      onClickCapture={ignoreSecondClick}
       onKeyDown={(e) => {
+        ignoreHeldEnter(e);
         if (escapeCloses(e.key, e.defaultPrevented, e.nativeEvent)) {
           e.preventDefault();
           if (!busy) controller.cancelQuit();
@@ -1271,7 +1277,7 @@ function ClosePanesDialog({
     useWorkbenchStore.getState().closeModal();
     void controller.confirmClosePanes(leafIds, terminate, tabId, closeAllTabs);
   };
-  return <div className="close-panes-dialog">
+  return <div className="close-panes-dialog" onKeyDown={ignoreHeldEnter} onClickCapture={ignoreSecondClick}>
     <h2 id="close-panes-title">{t(closeAllTabs ? "terminal.closeAll.title" : "terminal.close.title")}</h2>
     <p id="close-panes-description">
       {tabTitle && <strong style={{ display: "block", overflowWrap: "anywhere" }}>

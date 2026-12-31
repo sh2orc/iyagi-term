@@ -55,12 +55,13 @@ function projectRoom(count: number, side: number) {
   };
   const corners = [project(-6, -4.8), project(6, -4.8), project(6, 4.8), project(-6, 4.8)];
   const point = (p: typeof corners[number], lift = 0) => p.x + "," + (p.y - lift);
+  const wallHeight = 48;
   const wall = (a: number, b: number) =>
-    [point(corners[a]), point(corners[b]), point(corners[b], 32), point(corners[a], 32)].join(" ");
+    [point(corners[a]), point(corners[b]), point(corners[b], wallHeight), point(corners[a], wallHeight)].join(" ");
   const panes = Array.from({ length: 6 }, (_, i) => {
     const left = project(i * 2 - 5.8, -4.8);
     const right = project(i * 2 - 4.2, -4.8);
-    return `M${point(left, 7)} L${point(right, 7)} L${point(right, 25)} L${point(left, 25)} Z`;
+    return `M${point(left, 7)} L${point(right, 7)} L${point(right, wallHeight - 7)} L${point(left, wallHeight - 7)} Z`;
   }).join(" ");
   const tiles = [
     ...[-4, -2, 0, 2, 4].map(x => `M${point(project(x, -4.8))} L${point(project(x, 4.8))}`),

@@ -106,6 +106,7 @@ test("포커스한 터미널의 제목이 바뀌면 네이티브 창 제목도 �
 
 test("키보드로 배치 편집에서 돌아오면 이름을 지정한 빈 탭의 제목과 초점이 복원된다", async ({ page }) => {
   await prepare(page);
+  await expect(page.locator('.pane-body[data-phase="live"]')).toBeVisible();
   await page.addLocatorHandler(page.getByRole("dialog").filter({ hasText: "시작 터미널 선택" }),
     async shell => { await shell.getByRole("button", { name: "취소" }).click(); }, { times: 1 });
   const add = page.getByTestId("new-tab-button");

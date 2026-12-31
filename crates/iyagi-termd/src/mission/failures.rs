@@ -264,6 +264,7 @@ impl MissionService {
     ) -> Result<(), MissionRpcError> {
         if self.release_legacy_holds(snapshot)?
             || self.delegate_conflict(snapshot)?
+            || self.reconcile_lead_backup(snapshot)?
             || self.reconcile_transient_retry_snapshot(snapshot)?
         {
             return Ok(());
@@ -614,7 +615,11 @@ impl MissionService {
         if task.state != TaskState::Blocked
             || !matches!(
                 task.blocked_code.as_deref(),
-                Some(super::transient_retry::RETRY_WAIT | super::plan_repair::REPAIR_WAIT)
+                Some(
+                    super::transient_retry::RETRY_WAIT
+                        | super::transient_retry::EXIT_WAIT
+                        | super::plan_repair::REPAIR_WAIT
+                )
             )
         {
             next.pending_binding_fingerprint = None;

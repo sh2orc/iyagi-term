@@ -1,5 +1,6 @@
 import { expect, it, vi } from "vitest";
 import type { AutomationChangedPayload } from "../../generated/AutomationChangedPayload";
+import { maskEntry } from "./auditMask";
 import { collectAudit, serializeAudit } from "./auditPages";
 
 const event = (text: string, id = "1"): AutomationChangedPayload => ({
@@ -68,4 +69,23 @@ it("exports only known feedback codes and boolean repeat markers", () => {
   expect(JSON.parse(body)[0]).toMatchObject({ feedback: "unsafe", duplicate: true });
   expect(body).not.toContain("private value");
   expect(serializeAudit([unknown], "csv")).not.toContain("private value");
+});
+
+it("내보낸 파일의 상세도 기록 줄이 보여 주는 AI 키 저장소 실패 원인을 남기고, 값이 섞인 상세는 가린다", () => {
+  const READ = "the saved API key could not be read from the OS credential store (credential_denied -25293)";
+  const UNAVAILABLE = "the OS credential store is unavailable, so the API key cannot be saved or read (credential_unavailable)";
+  const HELD = "the AI asked to wait for the user ([redacted]) — asking again later";
+  const failed = (detail: string, id: string): AutomationChangedPayload =>
+    ({ ...event("", id), change: "failed", reason_code: "ai-error", detail });
+  const rows = [
+    failed(READ, "1"), failed(UNAVAILABLE, "2"), failed(`${READ} sk-live-0123456789abcdef`, "3"),
+    failed("the AI asked to wait for the user (the password is swordfish) — asking again later", "4"),
+  ];
+  const details = JSON.parse(serializeAudit(rows, "json")).map((row: { detail: string }) => row.detail);
+  expect(details).toEqual([READ, UNAVAILABLE, "[redacted]", HELD]);
+  // The file says what the history row says.
+  expect(details).toEqual(rows.map(row => maskEntry(row).detail));
+  const csv = serializeAudit(rows, "csv");
+  for (const shown of [READ, UNAVAILABLE, HELD]) expect(csv).toContain(`"${shown}"`);
+  expect(csv).not.toMatch(/sk-live|swordfish/);
 });

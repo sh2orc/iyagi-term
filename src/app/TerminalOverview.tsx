@@ -1,7 +1,8 @@
-import { lazy, memo, Suspense, useCallback, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { panePhaseText, type PanePhase } from "../features/monitor/statusStrings";
+import { lazy, memo, Suspense, useCallback, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { paneConnectionText, panePhaseText, type PanePhase } from "../features/monitor/statusStrings";
 import { sessionLastOutputAt } from "../features/terminal/activity";
 import { agentDisplayName } from "../features/terminal/agentNames";
+import { OverviewLaunchStamp, useOverviewLaunchStamp } from "../features/terminal/LaunchStampBadge";
 import { layoutRoster, type RosterPlaced, type RosterUnplaced } from "../features/terminal/layoutRoster";
 import { numberDuplicateLabels } from "../features/terminal/numberDuplicateLabels";
 import { persistedTitle } from "../features/terminal/osc";
@@ -10,6 +11,7 @@ import { useI18n } from "../i18n";
 import { paneWorkload, useWorkbenchStore, type WorkbenchState } from "../store/workbenchStore";
 import { workloadHostId } from "../store/workloadMemory";
 import { useController } from "./controllerContext";
+import { openWorkspaceOffice } from "../features/missions/entryPoints";
 import { confirmPageNavigation } from "./pageRoutes";
 import "./terminalOverview.css";
 
@@ -44,7 +46,8 @@ function sameOverviewPanes(before: OverviewSource["panes"], after: OverviewSourc
       old.hostId === pane.hostId && sameOverviewTitle(old.title, pane.title) && old.cwd === pane.cwd &&
       old.phase === pane.phase && old.agent === pane.agent && old.viewId === pane.viewId &&
       old.readOnly === pane.readOnly && old.ownerViewId === pane.ownerViewId && old.reconnecting === pane.reconnecting &&
-      old.mcodeStatus === pane.mcodeStatus && old.mcodeActivity === pane.mcodeActivity);
+      old.mcodeStatus === pane.mcodeStatus && old.mcodeActivity === pane.mcodeActivity &&
+      paneConnectionText(old) === paneConnectionText(pane));
   });
 }
 
@@ -132,7 +135,9 @@ export function TerminalOverview({ restoring, onRetryRestore, office }: {
       const groupLabel = hostId === "local" ? group : `${hostId} · ${group}`;
       const action = t("leafId" in item ? "terminalOverview.jump" : "layoutEditor.roster.openInNewTab");
       labels.set(id, [action, groupLabel, item.title, cli, item.cwd].filter(Boolean).join(" · "));
-      return { id, item, group, groupLabel, phase, cli, program, sessionId, hostId };
+      // shortcut: 필터와 상태별 건수는 단계 기준 그대로다(다시 연결 중인 창은 화면 복원 중·실행 중에 든다), 연결 상태로 걸러야 하면 필터 값을 넓힌다.
+      const connection = pane ? paneConnectionText(pane) : null;
+      return { id, item, group, groupLabel, phase, connection, cli, program, sessionId, hostId };
     });
     // 검색·필터로 다른 카드가 숨겨져도 같은 창의 번호를 유지한다.
     return { rows, phaseCounts, actionLabels: numberDuplicateLabels(labels) };
@@ -174,7 +179,7 @@ export function TerminalOverview({ restoring, onRetryRestore, office }: {
     <div className="terminal-overview">
       <header>
         <h2 id="terminal-overview-title">{t("terminalOverview.title")}</h2>
-        <button type="button" onClick={() => useWorkbenchStore.getState().openModal({ kind: "ai-office" })}>{t("missions.office.title")}</button>
+        <button type="button" onClick={() => openWorkspaceOffice()}>{t("missions.office.title")}</button>
         <output aria-live="polite" aria-atomic="true">
           {showCounts && <>
             {(needle || filter) && <span className="terminal-overview-phase-summary">
@@ -236,11 +241,12 @@ export function TerminalOverview({ restoring, onRetryRestore, office }: {
         event.preventDefault();
         button.focus();
       }}>
-        {visible.map(({ id, item, groupLabel, phase, cli, program, sessionId, hostId }) => (
+        {visible.map(({ id, item, groupLabel, phase, connection, cli, program, sessionId, hostId }) => (
           <OverviewCard key={id} actionLabel={actionLabels.get(id)!}
             {...("leafId" in item ? { leafId: item.leafId, tabId: item.tabId }
               : { sessionId: item.sessionId, workloadId: item.workloadId })}
-            title={item.title} cwd={item.cwd} groupLabel={groupLabel} phase={phase} cli={cli} program={program} hostId={hostId}
+            title={item.title} cwd={item.cwd} groupLabel={groupLabel} phase={phase} connection={connection}
+            cli={cli} program={program} hostId={hostId}
             outputSession={sessionId} failureAttempt={"sessionId" in item && failed?.sessionId === item.sessionId ? failed.attempt : undefined}
             focusedCard={focusedCard} open={open} t={t} />
         ))}
@@ -256,6 +262,8 @@ const OverviewCard = memo(function OverviewCard(props: CardTarget & {
   groupLabel: string;
   actionLabel: string;
   phase: PanePhase;
+  /** 단계보다 정확한 연결 상태 문구(다시 연결 중, 연결 상태 확인 실패). 없으면 단계 문구를 쓴다. */
+  connection: string | null;
   cli: string;
   program?: string;
   hostId: string;
@@ -267,20 +275,26 @@ const OverviewCard = memo(function OverviewCard(props: CardTarget & {
 }) {
   const { groupLabel, phase, cli, program, hostId, title, cwd, t } = props;
   const action = "leafId" in props ? t("terminalOverview.jump") : t("layoutEditor.roster.openInNewTab");
+  const stateId = useId();
+  // 확인 전("확인 중")은 이동 단추의 설명으로도 읽힌다 — 단추 이름의 CLI 칸은 확정된 CLI만 말한다.
+  const stampId = useId();
+  const stamped = useOverviewLaunchStamp(props);
   return (
     <article>
       <header>
         <span>{groupLabel}</span>
-        <strong data-phase={phase}>{panePhaseText(phase)}</strong>
+        {/* 이동 버튼의 설명으로도 읽힌다 — 점(::before)은 빼고 글자만 가리키게 안쪽에 id를 둔다. */}
+        <strong data-phase={phase}><span id={stateId}>{props.connection ?? panePhaseText(phase)}</span></strong>
       </header>
       <h3>{title}</h3>
       {cwd && <code>{cwd}</code>}
       <b>{cli}</b>
+      <OverviewLaunchStamp id={stampId} agent={stamped} />
       {program && <span>{t("terminalOverview.program")} · {program}</span>}
       <LastOutput sessionId={props.outputSession} hostId={hostId} />
       {props.failureAttempt && <span key={props.failureAttempt} id="terminal-overview-open-error" role="alert">{t("terminalOverview.failed")}</span>}
       <button type="button" aria-label={props.actionLabel}
-        aria-describedby={props.failureAttempt ? "terminal-overview-open-error" : undefined}
+        aria-describedby={props.failureAttempt ? "terminal-overview-open-error" : stamped ? `${stateId} ${stampId}` : stateId}
         onFocus={event => { props.focusedCard.current = event.currentTarget; }}
         onClick={() => props.open(props)}>{action}</button>
     </article>

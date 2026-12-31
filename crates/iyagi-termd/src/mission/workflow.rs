@@ -257,17 +257,38 @@ pub fn store_artifact(
     media_type: &str,
     body: &[u8],
 ) -> Result<ArtifactRef, MissionRpcError> {
-    store_artifact_with_retry(artifacts, mission_id, media_type, body, false)
+    store_artifact_with_retry(artifacts, mission_id, media_type, body, None)
+}
+
+/// Completed commands keep their result while storage is unavailable.
+/// Back off on persistent errors, but never pin a daemon shutdown in join().
+#[derive(Default)]
+pub(super) struct StorageRetry(u32);
+
+impl StorageRetry {
+    pub(super) fn wait(&mut self, service: &MissionService) -> bool {
+        for _ in 0..(1 << self.0) {
+            if service.shutting_down() {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        self.0 = (self.0 + 1).min(4);
+        true
+    }
 }
 
 fn retry_artifact_storage<T>(
-    retry: bool,
+    retry: Option<&MissionService>,
     mut action: impl FnMut() -> Result<T, (MissionErrorCode, String)>,
 ) -> Result<T, MissionRpcError> {
+    let mut delay = StorageRetry::default();
     loop {
         match action() {
-            Err((MissionErrorCode::StorageUnavailable, _)) if retry => {
-                std::thread::sleep(Duration::from_millis(100));
+            Err((MissionErrorCode::StorageUnavailable, _))
+                if retry.is_some_and(|service| delay.wait(service)) =>
+            {
+                continue
             }
             result => return result.map_err(|(code, message)| MissionRpcError::new(code, message)),
         }
@@ -279,7 +300,34 @@ pub(super) fn store_artifact_with_retry(
     mission_id: &Id,
     media_type: &str,
     body: &[u8],
-    retry: bool,
+    retry: Option<&MissionService>,
+) -> Result<ArtifactRef, MissionRpcError> {
+    resume_artifact(artifacts, mission_id, media_type, body, retry, &mut None)
+}
+
+pub(super) struct ArtifactUpload {
+    id: Id,
+    chunk: usize,
+    offset: usize,
+    digest: String,
+    stalled_writes: u32,
+}
+
+impl ArtifactUpload {
+    pub(super) fn using_local_write(&self) -> bool {
+        self.stalled_writes >= super::save_queue::FALLBACK_AFTER
+    }
+}
+
+// An actor must yield between storage failures. Keep the upload cursor
+// through a failed append, fsync or final registration of a renamed body.
+pub(super) fn resume_artifact(
+    artifacts: &ArtifactStore,
+    mission_id: &Id,
+    media_type: &str,
+    body: &[u8],
+    retry: Option<&MissionService>,
+    pending: &mut Option<ArtifactUpload>,
 ) -> Result<ArtifactRef, MissionRpcError> {
     use base64::Engine;
     use term_contracts::mission::rpc::{
@@ -289,34 +337,70 @@ pub(super) fn store_artifact_with_retry(
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
-    let conn = ConnectionId::generate();
-    let (upload_id, chunk_bytes) = retry_artifact_storage(retry, || {
-        artifacts.begin_checked(
-            &conn,
-            &ArtifactBeginParams {
-                request_id: Id::generate(),
-                mission_id: Some(mission_id.clone()),
-                media_type: media_type.to_string(),
-                bytes: U64String::new(body.len() as u64).expect("fits SQLite bound"),
-                sha256: digest.clone(),
-            },
-        )
-    })?;
-    for (index, slice) in body.chunks(chunk_bytes.max(1) as usize).enumerate() {
-        retry_artifact_storage(retry, || {
-            artifacts.write(&ArtifactWriteParams {
-                upload_id: upload_id.clone(),
-                offset: U64String::new((index * chunk_bytes.max(1) as usize) as u64)
-                    .expect("fits SQLite bound"),
-                data_b64: base64::engine::general_purpose::STANDARD.encode(slice),
-            })
+    if pending.is_none() {
+        let conn = ConnectionId::generate();
+        let (id, chunk) = retry_artifact_storage(retry, || {
+            artifacts.begin_checked(
+                &conn,
+                &ArtifactBeginParams {
+                    request_id: Id::generate(),
+                    mission_id: Some(mission_id.clone()),
+                    media_type: media_type.to_string(),
+                    bytes: U64String::new(body.len() as u64).expect("fits SQLite bound"),
+                    sha256: digest.clone(),
+                },
+            )
         })?;
+        *pending = Some(ArtifactUpload {
+            id,
+            chunk: chunk.max(1) as usize,
+            offset: 0,
+            digest,
+            stalled_writes: 0,
+        });
+    } else if pending
+        .as_ref()
+        .is_some_and(|upload| upload.digest != digest)
+    {
+        return Err(MissionRpcError::new(
+            MissionErrorCode::IntegrityFailed,
+            "result changed during artifact upload",
+        ));
     }
-    retry_artifact_storage(retry, || {
+    let upload = pending.as_mut().expect("upload started");
+    while upload.offset < body.len() {
+        if upload.using_local_write() {
+            artifacts
+                .finish_local_upload(mission_id, &upload.id, media_type, &upload.digest, body)
+                .map_err(|(code, message)| MissionRpcError::new(code, message))?;
+            upload.offset = body.len();
+            break;
+        }
+        let end = (upload.offset + upload.chunk).min(body.len());
+        let written = retry_artifact_storage(retry, || {
+            artifacts.write(&ArtifactWriteParams {
+                upload_id: upload.id.clone(),
+                offset: U64String::new(upload.offset as u64).expect("fits SQLite bound"),
+                data_b64: base64::engine::general_purpose::STANDARD
+                    .encode(&body[upload.offset..end]),
+            })
+        });
+        if let Err(error) = written {
+            if error.code == MissionErrorCode::StorageUnavailable {
+                upload.stalled_writes += 1;
+            }
+            return Err(error);
+        }
+        upload.stalled_writes = 0;
+        upload.offset = end;
+    }
+    let reference = retry_artifact_storage(retry, || {
         artifacts.commit(&ArtifactCommitParams {
-            upload_id: upload_id.clone(),
+            upload_id: upload.id.clone(),
         })
-    })
+    })?;
+    *pending = None;
+    Ok(reference)
 }
 
 // ---- 1. integration (04 §4) -------------------------------------------------
@@ -518,7 +602,7 @@ pub(super) fn publish_integration(
             mission_id,
             "application/json",
             document.to_string().as_bytes(),
-            completion.is_some(),
+            completion.map(|_| service),
         )?;
         let mut run_ids: HashSet<Id> = frozen_sources
             .iter()
@@ -609,7 +693,7 @@ pub(super) fn publish_integration(
         mission_id,
         "application/json",
         manifest.to_string().as_bytes(),
-        completion.is_some(),
+        completion.map(|_| service),
     )?;
     let mut source_run_ids = integrated
         .sources
@@ -1024,7 +1108,7 @@ pub(super) fn run_verification_cancellable(
         request.mission_id,
         "application/json",
         &serde_json::to_vec(&environment).expect("verification environment"),
-        true,
+        Some(service),
     )?;
     // passed requires exit 0, no timeout, and known input integrity (04 §5).
     let status = if raw.cancelled {
@@ -1060,7 +1144,7 @@ pub(super) fn run_verification_cancellable(
         request.mission_id,
         "text/plain",
         log_body.as_bytes(),
-        true,
+        Some(service),
     )?;
 
     let verification = Verification {
@@ -1082,6 +1166,7 @@ pub(super) fn run_verification_cancellable(
 
     // The command may outlive many user/actor mutations. Retry only the
     // evidence transaction against fresh projections; never execute it again.
+    let mut delay = StorageRetry::default();
     loop {
         let result = (|| loop {
             let current = load_entities(&service.storage, request.mission_id)?;
@@ -1208,7 +1293,11 @@ pub(super) fn run_verification_cancellable(
                 }
             }
             match service.commit_actor(next_mission, "engine.verify", upserts, updates) {
-                Err(e) if e.code == MissionErrorCode::RevisionConflict => continue,
+                Err(e)
+                    if e.code == MissionErrorCode::RevisionConflict && !service.shutting_down() =>
+                {
+                    continue
+                }
                 Err(e) => return Err(e),
                 Ok(()) => {
                     return Ok(VerificationRunResult {
@@ -1219,8 +1308,10 @@ pub(super) fn run_verification_cancellable(
             }
         })();
         match result {
-            Err(error) if error.code == MissionErrorCode::StorageUnavailable => {
-                std::thread::sleep(Duration::from_millis(100));
+            Err(error)
+                if error.code == MissionErrorCode::StorageUnavailable && delay.wait(service) =>
+            {
+                continue
             }
             other => return other,
         }

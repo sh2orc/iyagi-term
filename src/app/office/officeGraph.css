@@ -1,0 +1,14 @@
+/* 좌석 이름표는 높이가 31–35px라 손가락으로 누르기 어렵다. 보이는 상자는 그대로 두고, 누를 수 있는 높이만 자기 책상
+   그림 쪽(위)으로 44px까지 넓힌다. 아래는 다음 좌석의 책상이고, 맨 아랫줄은 그래프 밖으로 넘쳐 세로 스크롤이 생긴다. */
+@media (any-pointer: coarse) {
+  .office-graph button::after { content: ""; position: absolute; inset: min(0px, 100% - 44px) 0 0; }
+}
+
+/* 그래프가 가로로 스크롤될 만큼 좁으면(680px 미만) 맨 아랫줄 이름표가 스크롤 영역의 아랫변에 닿는다. 자리를 차지하지 않는
+   가로 스크롤 막대(macOS 기본)는 그 위에 겹쳐, 보이는 동안(그래프를 열거나 스크롤한 직후) 아래 16px쯤의 클릭을 가져갔다.
+   그때만 그래프 아래에 막대가 놓일 띠를 둔다. 그래프 안의 좌석 배치는 그대로다.
+   막대가 제 자리를 차지하는 화면(`data-bar-room`, OfficeGraph.tsx가 그래프를 열 때 잰다)에서는 이름표를 덮지 않으므로 띠를 두지 않는다. */
+.office-graph-scroll { container-type: inline-size; }
+@container (width < 680px) {
+  .office-graph-scroll:not([data-bar-room]) > .office-graph { margin-bottom: 20px; }
+}

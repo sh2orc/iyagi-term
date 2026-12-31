@@ -3,9 +3,12 @@ import { shallow } from "zustand/shallow";
 import { useShallow } from "zustand/react/shallow";
 import type { TerminalProject } from "../generated/TerminalProject";
 import type { DeletedProject } from "../generated/DeletedProject";
+import { appReloading, setAppReloading } from "../features/app/appReload";
+import { useAutomationStore } from "../features/automation/automationStore";
+import { isUnsavedAiDraft } from "../features/automation/reviewReload";
 import { isTauri } from "../features/bridge/ipc";
 import { RpcClientError } from "../features/daemon/client";
-import { useI18n } from "../i18n";
+import { resolveLanguage, useI18n, useI18nStore } from "../i18n";
 import { registerCatalog } from "../i18n/core";
 import { projectDialogCatalog } from "../i18n/projectDialogCatalog";
 import { metadataText, safeEnvironment } from "../store/metadata";
@@ -51,7 +54,7 @@ function projectDetails(row: TerminalProject, tabsLabel: string, dates: Map<numb
 
 export function ProjectDialog() {
   const projects = useController().projects!;
-  const { t } = useI18n();
+  const { t, language } = useI18n();
   const conflict = useSyncExternalStore(projects.subscribe, projects.failed);
   const pane = useWorkbenchStore(useShallow(s => {
     const current = s.panes[s.focusedLeafId ?? ""];
@@ -67,6 +70,11 @@ export function ProjectDialog() {
   const draft = pane && locales.get(pane.viewId);
   const lang = draft && draft.id === projects.id && draft.original === savedLang ? draft.value : savedLang;
   const [{ rows, dates }, setList] = useState(() => ({ rows: [] as ProjectRow[], dates: new Map<number, string>() }));
+  // 날짜는 다른 화면처럼 앱 언어로 적는다 — 시스템 로캘을 따라 영어 화면에 "오전 7:38"이 섞였다. 언어를 바꾸면 다시 적는다.
+  useEffect(() => {
+    setList(previous => ({ rows: previous.rows,
+      dates: new Map([...previous.dates.keys()].map(at => [at, new Date(at).toLocaleString(language)])) }));
+  }, [language]);
   const [query, setQuery] = useState("");
   const search = useRef<HTMLInputElement>(null);
   const searchStatus = useRef<HTMLDivElement>(null);
@@ -86,7 +94,7 @@ export function ProjectDialog() {
   const [expiredNames, setExpiredNames] = useState("");
   const recoveryConflicts = useMemo(() => new Set(deleted.filter(item =>
     item.id === projects.id || namesById.has(item.id)).map(item => item.id)), [deleted, namesById, projects.id]);
-  const recoveryTimes = useMemo(() => deleted.map(row => new Date(row.expires_ms).toLocaleTimeString()), [deleted]);
+  const recoveryTimes = useMemo(() => deleted.map(row => new Date(row.expires_ms).toLocaleTimeString(language)), [deleted, language]);
   const recoveryFull = deleted.length >= MAX_DELETED;
   useEffect(() => {
     if (busy || !deleted.length) return;
@@ -108,6 +116,7 @@ export function ProjectDialog() {
     setCompletion(undefined);
   };
   const [confirm, setConfirm] = useState<{ row: TerminalProject; remove: boolean }>();
+  const [overwriteArmed, setOverwriteArmed] = useState(false);
   const pending = useRef<"switch" | "rename" | "other" | null>(null);
   useLayoutEffect(() => () => {
     if (pending.current === "switch") projects.cancelPendingSwitch();
@@ -148,6 +157,8 @@ export function ProjectDialog() {
         }
         if (!input.current) return;
       }
+      // 여기서부터는 앱이 스스로 다시 로드한다: 이 창이 이미 알렸으므로 브라우저의 이탈 확인을 겹치지 않는다.
+      if (switching) setAppReloading(true);
       await action?.();
       if (!input.current) return;
       actionCompleted = true;
@@ -163,8 +174,10 @@ export function ProjectDialog() {
         if (previous.rows.length === next.length && next.every((row, i) => shallow(row, previous.rows[i]))) return previous;
         // 목록 순서가 바뀌어도 같은 시각의 표시는 재사용하고 현재 목록의 값만 보관한다.
         const dates = new Map<number, string>();
+        // 조회 중에 언어를 바꿨을 수 있어 요청 때의 언어가 아니라 지금의 언어로 적는다.
+        const shown = resolveLanguage(useI18nStore.getState().language);
         for (const { updated_ms } of next) {
-          if (!dates.has(updated_ms)) dates.set(updated_ms, previous.dates.get(updated_ms) ?? new Date(updated_ms).toLocaleString());
+          if (!dates.has(updated_ms)) dates.set(updated_ms, previous.dates.get(updated_ms) ?? new Date(updated_ms).toLocaleString(shown));
         }
         return { rows: next, dates };
       });
@@ -177,6 +190,7 @@ export function ProjectDialog() {
       setConfirm(undefined);
     } catch (error) {
       if (!actionCompleted) {
+        setAppReloading(false);
         if (operation === "create" || operation === "copy") unconfirmedName.current = normalizeProjectSearch(name);
         // 데몬은 프로젝트 DB 접근 실패도 연결 장애와 같은 코드로 보낸다.
         const storageUnavailable = error instanceof RpcClientError && error.code === "DAEMON_UNAVAILABLE"
@@ -295,6 +309,8 @@ export function ProjectDialog() {
     // 생성·복사·복원으로 프로젝트를 전환할 때는 앱이 직접 다시 로드한다.
     if (settingsLocked || !(unsavedSettings || otherLocaleChanged) || isTauri()) return;
     const warn = (event: BeforeUnloadEvent) => {
+      // WebKit은 다시 로드를 요청한 뒤에 이 이벤트를 보낸다. 그 사이 잠금이 풀려 이 확인이 되살아나면 전환한 뒤의 다시 로드를 막는다.
+      if (appReloading()) return;
       event.preventDefault();
       event.returnValue = true;
     };
@@ -304,9 +320,11 @@ export function ProjectDialog() {
   const unchangedHint = valid && sameName && name !== currentName;
   const canCreate = valid && !busy && !full && !starting && !sameName;
   const warnLocale = !confirm && valid && !sameName && (localeChanged || otherLocaleChanged);
+  // 새로 열기·복원은 문서를 다시 로드한다. 앱의 웹뷰에는 브라우저의 이탈 확인이 없어, 저장하지 않는 자동 입력 초안은 여기서 알린다.
+  const draftLost = useAutomationStore(s => isUnsavedAiDraft(s.draft)) && (confirm ? !confirm.remove : valid && !sameName);
   const createDescription = (error: "project.createUnconfirmed" | "project.copyUnconfirmed") => [
     unchangedHint && "project-name-help", full && "project-full", starting && "project-save-status",
-    warnLocale && "project-create-locale", failed === error && "project-error"]
+    warnLocale && "project-create-locale", draftLost && "project-create-draft", failed === error && "project-error"]
     .filter(Boolean).join(" ") || undefined;
   const create = (event: React.MouseEvent<HTMLButtonElement>, action: () => Promise<void>, operation: "create" | "copy" = "create") => {
     // 첫 요청이 즉시 실패해도 같은 더블클릭으로 재시도하지 않는다.
@@ -416,6 +434,7 @@ export function ProjectDialog() {
       </select>
     </label>}
     {warnLocale && <small id="project-create-locale" role="status">{t("project.createLocaleWarning")}</small>}
+    {draftLost && !confirm && <small id="project-create-draft" role="status">{t("automation.leave.notStored")}</small>}
     <div className="project-actions">
       {conflict && <button type="button" disabled={!canCreate} aria-describedby={createDescription("project.copyUnconfirmed")}
         onClick={event => create(event, () => projects.open(useWorkbenchStore.getState(), name.trim(), true), "copy")}>{t("project.copy")}</button>}
@@ -438,6 +457,26 @@ export function ProjectDialog() {
       {refreshAlsoFailed && <div>{t(rows.length ? "project.refreshFailed" : "project.listFailed")}</div>}
     </div>}
     {!(confirm && failed) && refresh}
+    {/* 무시는 안내만 거둔다: 배치는 이 기기에 계속 저장되고, 직접 저장하거나 실패가 풀리면 다시 알린다. */}
+    {conflict && !confirm && <>{" "}<button type="button" aria-describedby="project-error" onClick={() => {
+      projects.ignoreIssue();
+      useWorkbenchStore.getState().closeModal();
+      // 창을 연 안내 단추도 함께 사라져 초점이 돌아갈 곳이 없다: 배치 편집은 제목으로, 그 밖에는 선택된 탭으로 보낸다(터미널이 받을 수 있으면 곧 가져간다).
+      (document.getElementById("layout-editor-title")
+        ?? document.querySelector<HTMLElement>('.tab-bar [role="tab"][aria-selected="true"]'))?.focus();
+    }}>{t("project.ignore")}</button></>}
+    {/* 덮어쓰기는 다른 창이 저장한 배치를 버린다: 한 번 더 눌러야 실행하고, 같은 누름의 연속(더블클릭·Enter 반복)은 받지 않는다. */}
+    {conflict && !confirm && <>{" "}<button type="button" disabled={busy || starting}
+      aria-describedby={starting ? "project-save-status" : "project-error"}
+      onKeyDown={preventRepeatedEnter} onBlur={() => setOverwriteArmed(false)}
+      onClick={event => {
+        if (event.detail > 1) return;
+        if (!overwriteArmed) return setOverwriteArmed(true);
+        setOverwriteArmed(false);
+        // 단추가 비활성화되기 전에 초점을 편집 가능한 이름 칸으로 옮긴다.
+        if (document.activeElement === event.currentTarget) input.current?.focus();
+        void run(() => projects.overwrite(useWorkbenchStore.getState()));
+      }}>{t(overwriteArmed ? "project.overwriteConfirm" : "project.overwrite")}</button></>}
     {!confirm && deleted.map((row, index) => (
       <div key={row.revision} className="project-actions">
         <span id={`undo-${row.revision}`}>{t("project.undoUntil", {
@@ -463,6 +502,7 @@ export function ProjectDialog() {
         {confirm.remove && recoveryFull && <small role="alert">{t("project.recoveryFull")}</small>}
         {!confirm.remove && unsavedSettings && <small>{t("project.unsavedSettings")}</small>}
         {!confirm.remove && otherLocaleChanged && <small>{t("project.unsavedOtherLocale")}</small>}
+        {draftLost && <small>{t("automation.leave.notStored")}</small>}
       </p>
       <div className="project-actions">
         <button ref={cancel} type="button" aria-keyshortcuts="Escape" aria-describedby="project-confirm"

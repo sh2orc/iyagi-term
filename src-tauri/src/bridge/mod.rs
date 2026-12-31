@@ -17,6 +17,8 @@ pub mod codec;
 pub mod codex_hooks;
 pub mod commands;
 pub mod connection;
+#[cfg(desktop)]
+pub mod connection_key;
 pub mod daemon_manager;
 mod hooks_json;
 pub mod hosts;

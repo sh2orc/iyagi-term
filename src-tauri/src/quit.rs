@@ -17,12 +17,16 @@
 //! macOS Cmd+Q는 여기로 오지 않는다: tao는 `applicationShouldTerminate`를
 //! 구현하지 않고 muda의 기본 Quit 항목은 `terminate:`를 직접 호출한다.
 //! 그래서 프론트(nativeMenu.ts)가 앱 메뉴의 Quit 항목을 자체 항목으로 바꿔
-//! 같은 확인 흐름을 태운다.
+//! 같은 확인 흐름을 태운다. Dock의 종료와 로그아웃도 `terminate:`라서 여기로 오지
+//! 않는다 — 묻지 않고, 끝나기 전의 저장만 `terminate` 모듈이 맡는다.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use tauri::{AppHandle, Emitter, Manager, Runtime};
+
+mod storage_sync;
+mod terminate;
 
 /// 웹뷰에 보내는 종료 요청 이벤트 이름(프론트 `features/app/quit.ts`와 동일).
 pub const QUIT_REQUESTED_EVENT: &str = "iyagi://quit-requested";
@@ -141,9 +145,21 @@ pub fn on_exit_requested<R: Runtime>(
 }
 
 /// 프론트가 종료 요청을 받았다(대화상자를 띄우거나 바로 결정한다).
+/// 답은 이 셸이 종료 직전에 웹뷰 저장소를 디스크에 맞추는지다 — 거짓이면 프론트가
+/// 방금 쓴 값이 커밋될 시간을 직접 기다린 뒤 `app_quit`을 부른다.
+/// `terminate_saves`는 프론트가 시작할 때 한 번 보낸다: macOS가 앱을 끝내기 전의 저장
+/// 요청을 듣고 있다는 뜻이다(`terminate`).
 #[tauri::command]
-pub fn app_quit_ack(state: tauri::State<'_, QuitState>) {
+pub fn app_quit_ack(
+    app: AppHandle,
+    state: tauri::State<'_, QuitState>,
+    terminate_saves: Option<bool>,
+) -> bool {
     state.ack();
+    if terminate_saves == Some(true) {
+        terminate::arm(&app);
+    }
+    storage_sync::supported()
 }
 
 /// 사용자가 취소했다 — 다음 종료 요청은 다시 묻는다.
@@ -153,10 +169,16 @@ pub fn app_quit_cancel(state: tauri::State<'_, QuitState>) {
 }
 
 /// 최종 종료. 터미널 종료 여부는 프론트가 이미 데몬에 반영했다(workload.cancel).
+/// 프론트가 방금 쓴 저장소 값을 디스크에 맞춘 뒤에 끝낸다(`storage_sync`).
 #[tauri::command]
-pub fn app_quit(app: AppHandle, state: tauri::State<'_, QuitState>) {
+pub fn app_quit(app: AppHandle, webview: tauri::Webview, state: tauri::State<'_, QuitState>) {
     state.approve();
-    app.exit(0);
+    storage_sync::then(&webview, move || {
+        // macOS가 답을 기다리는 종료(Dock의 종료, 로그아웃)면 그 종료를 이어 가고, 아니면 직접 끝낸다.
+        if !terminate::resume(&app) {
+            app.exit(0);
+        }
+    });
 }
 
 #[cfg(test)]

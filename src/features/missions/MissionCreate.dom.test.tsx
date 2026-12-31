@@ -664,17 +664,15 @@ describe("MissionCreate 제출 흐름", () => {
     const ui = renderUi(<MissionCreateSidebar />);
     try {
       await fillRequired(ui);
-      const goal = query<HTMLTextAreaElement>(ui, "create-goal");
-      const select = query<HTMLSelectElement>(ui, "create-group");
-      setValue(goal, "결제 확인 화면");
-      setValue(select, "other");
+      setValue(query(ui, "create-goal"), "결제 확인 화면");
+      setValue(query(ui, "create-group"), "other");
       act(() => openMissionFleet());
-      expect(select.value).toBe("other");
+      expect(query(ui, "create-goal")).toBeNull();
       act(open);
-      expect(query(ui, "create-goal")).toBe(goal);
-      expect(goal.value).toBe("결제 확인 화면");
+      await flushAsync();
+      expect(query<HTMLTextAreaElement>(ui, "create-goal").value).toBe("결제 확인 화면");
       expect(query<HTMLInputElement>(ui, "create-req-0").value).toBe("Required outcome");
-      expect(select.value).toBe(expected);
+      expect(query<HTMLSelectElement>(ui, "create-group").value).toBe(expected);
       click(query(ui, "create-submit"));
       await flushAsync(60);
       expect(client.missions).toHaveLength(1);
@@ -4634,7 +4632,7 @@ describe("MissionCreate 작성 초안 복원", () => {
         await flushAsync();
         click(query(ui, "fleet-continue-mission"));
         await flushAsync(8);
-        expect(useWorkbenchStore.getState().tabs).toHaveLength(0);
+        expect(useWorkbenchStore.getState().tabs.some(tab => tab.kind === "mission")).toBe(false);
         ui.rerender(<MissionCreateSidebar />);
       } else {
         click(ui.container.querySelector(`.mission-fleet-grid [data-mission-id="${failed.id}"]`)!);

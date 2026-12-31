@@ -279,10 +279,14 @@ async fn cancellation_during_auth_initialization_reaps_without_sending_a_task() 
         .workspace
         .join(".iyagi-claude-prompt-received")
         .exists());
-    assert!(matches!(
-        fixture.adapter.close(&fixture.start.run_id),
-        CancelReceipt::Confirmed { .. }
-    ));
+    // The interrupt's stop may still be running: `Accepted` says to ask again.
+    eventually(|| {
+        matches!(
+            fixture.adapter.close(&fixture.start.run_id),
+            CancelReceipt::Confirmed { .. }
+        )
+    })
+    .await;
     assert!(fixture
         .adapter
         .subscribe()

@@ -40,6 +40,9 @@ pub enum GitError {
     UnmergedPaths,
     #[error("uncommitted changes are too large to use as a base: {0}")]
     SnapshotTooLarge(String),
+    /// Changes that a new task needs together do not fit on top of each other.
+    #[error("the results this task depends on conflict and cannot be combined: {0}")]
+    InputConflict(String),
     #[error("git failed ({args:?}): {stderr}")]
     Git { args: Vec<String>, stderr: String },
     #[error("io: {0}")]
@@ -57,7 +60,7 @@ impl GitError {
             GitError::BaseMoved => Some("base_changed"),
             GitError::UnmergedPaths => Some("unmerged_paths"),
             GitError::SnapshotTooLarge(_) => Some("snapshot_too_large"),
-            GitError::Git { .. } | GitError::Io(_) => None,
+            GitError::InputConflict(_) | GitError::Git { .. } | GitError::Io(_) => None,
         }
     }
 }
@@ -645,6 +648,48 @@ pub fn delete_private_refs(repo: &Path, prefix: &str) -> GitResult<u32> {
     Ok(u32::try_from(names.len()).unwrap_or(u32::MAX))
 }
 
+/// A daemon-owned ref: its name, the commit it pins and that commit's time.
+pub(crate) struct PrivateRef {
+    pub name: String,
+    pub commit: String,
+    pub committed_at: i64,
+}
+
+/// Every ref of the daemon namespace that pins a commit, sorted by name.
+/// `None` when Git did not answer in time.
+pub(crate) fn private_refs(repo: &Path, timeout: Duration) -> Option<GitResult<Vec<PrivateRef>>> {
+    let format = "--format=%(refname) %(objectname) %(committerdate:unix)";
+    let listed = run_git_bytes_within(
+        repo,
+        &["for-each-ref", format, "refs/iyagi/missions"],
+        timeout,
+    )?;
+    Some(listed.map(|out| {
+        String::from_utf8_lossy(&out)
+            .lines()
+            .filter_map(|line| {
+                let mut fields = line.split(' ');
+                Some(PrivateRef {
+                    name: fields.next()?.into(),
+                    commit: fields.next()?.into(),
+                    committed_at: fields.next()?.parse().ok()?,
+                })
+            })
+            .collect()
+    }))
+}
+
+/// Delete `refs` in one transaction. Git refuses all of them if one no longer
+/// points at the commit it was listed with. `no-deref`: a symbolic ref goes
+/// itself, never the branch it points to.
+pub(crate) fn delete_listed_refs(repo: &Path, refs: &[PrivateRef]) -> GitResult<()> {
+    let commands: String = refs
+        .iter()
+        .map(|r| format!("option no-deref\ndelete {} {}\n", r.name, r.commit))
+        .collect();
+    run_git_with_stdin(repo, &["update-ref", "--stdin"], commands.as_bytes())
+}
+
 fn run_git_with_stdin(cwd: &Path, args: &[&str], input: &[u8]) -> GitResult<()> {
     use std::io::Write;
     let mut child = git_command()
@@ -860,6 +905,49 @@ pub fn candidate_ref(mission_id: &str, candidate_id: &str) -> String {
     format!("refs/iyagi/missions/{mission_id}/candidates/{candidate_id}")
 }
 
+/// Restart may publish only the exact commit and tree retained by capture.
+/// Resolve both from the private ref without reading a mutable worktree HEAD.
+pub(crate) fn retained_candidate_matches(
+    worktree: &Path,
+    mission_id: &str,
+    candidate_id: &str,
+    commit: &str,
+    tree: &str,
+) -> bool {
+    let name = candidate_ref(mission_id, candidate_id);
+    let Some(Ok(out)) = run_git_bytes_within(
+        worktree,
+        &[
+            "rev-parse",
+            &format!("{name}^{{commit}}"),
+            &format!("{name}^{{tree}}"),
+        ],
+        Duration::from_secs(3),
+    ) else {
+        return false;
+    };
+    validate_oid(commit).is_ok()
+        && validate_oid(tree).is_ok()
+        && String::from_utf8_lossy(&out).lines().eq([commit, tree])
+}
+
+/// Roll back only this capture's private ref after a rejected storage CAS.
+/// Never follow a symbolic ref or remove a ref that has since moved.
+pub(crate) fn discard_unpublished_candidate(
+    worktree: &Path,
+    mission_id: &str,
+    candidate_id: &str,
+    commit_oid: &str,
+) -> GitResult<()> {
+    validate_oid(commit_oid)?;
+    let name = candidate_ref(mission_id, candidate_id);
+    run_git(
+        worktree,
+        &["update-ref", "--no-deref", "-d", &name, commit_oid],
+    )?;
+    Ok(())
+}
+
 /// Resolve a ref to an oid.
 pub fn rev_parse(cwd: &Path, reference: &str) -> GitResult<String> {
     let oid = run_git(cwd, &["rev-parse", reference])?;
@@ -1032,6 +1120,24 @@ mod tests {
     fn init_repo(dir: &Path) {
         run_git(dir, &["init", "-q"]).unwrap();
         run_git(dir, &["commit", "--allow-empty", "-m", "base", "-q"]).unwrap();
+    }
+
+    #[test]
+    fn rejected_capture_removes_only_its_own_unchanged_ref() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        init_repo(repo);
+        let first = rev_parse(repo, "HEAD").unwrap();
+        let name = candidate_ref("mission", "candidate");
+        run_git(repo, &["update-ref", &name, &first]).unwrap();
+        run_git(repo, &["commit", "--allow-empty", "-m", "new", "-q"]).unwrap();
+        let second = rev_parse(repo, "HEAD").unwrap();
+        run_git(repo, &["update-ref", &name, &second]).unwrap();
+        assert!(discard_unpublished_candidate(repo, "mission", "candidate", &first).is_err());
+        assert_eq!(rev_parse(repo, &name).unwrap(), second);
+        discard_unpublished_candidate(repo, "mission", "candidate", &second).unwrap();
+        assert!(rev_parse(repo, &name).is_err());
+        assert_eq!(rev_parse(repo, "HEAD").unwrap(), second);
     }
 
     #[test]
@@ -1336,13 +1442,23 @@ pub fn compose_task_input(
         Ok(String::from_utf8_lossy(&output.stdout).trim().into())
     };
     run(&["read-tree", base])?;
+    let git_dir = rev_parse_path(run_git_bytes(
+        repository,
+        &["rev-parse", "--absolute-git-dir"],
+    )?)?;
     for (source_base, commit) in sources {
         let patch = diff_commit(repository, source_base, commit)?;
         if patch.is_empty() {
             continue;
         }
+        // `--cached --3way` still reads and writes the checkout when two patches add the same
+        // file, so every patch gets an empty one instead of the user's.
+        let checkout = tempfile::tempdir_in(scratch.path())?;
         use std::io::Write;
         let mut child = command()
+            .current_dir(checkout.path())
+            .env("GIT_DIR", &git_dir)
+            .env("GIT_WORK_TREE", checkout.path())
             .args(["apply", "--cached", "--3way", "--whitespace=nowarn", "-"])
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
@@ -1352,12 +1468,15 @@ pub fn compose_task_input(
         let output = child.wait_with_output()?;
         write?;
         if !output.status.success() {
-            return Err(GitError::Git {
-                args: vec!["apply".into()],
-                stderr: format!(
-                    "dependency input conflict: {}",
-                    String::from_utf8_lossy(&output.stderr)
-                ),
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            // `git apply` exits with 1 when a patch does not fit, 128 when it could not try.
+            return Err(if output.status.code() == Some(1) {
+                GitError::InputConflict(stderr)
+            } else {
+                GitError::Git {
+                    args: vec!["apply".into()],
+                    stderr,
+                }
             });
         }
     }

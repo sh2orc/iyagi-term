@@ -12,6 +12,8 @@ const views = [
 ];
 for (const view of views) for (const size of [{ width: 844, height: 390 }, { width: 740, height: 360 }]) {
   test(`${size.width}×${size.height} ${view.name}에서 상세를 열어도 선택한 항목과 상세가 함께 보인다`, async ({ page }) => {
+    // 상세가 미끄러져 들어오는 동안 단추를 누르면 Playwright가 페이지를 강제로 가운데로 옮겨 선택한 항목이 밀려난다.
+    await page.emulateMedia({ reducedMotion: "reduce" });
     await prepare(page);
     await page.evaluate(async () => {
       const daemon = window.__mockDaemon!;

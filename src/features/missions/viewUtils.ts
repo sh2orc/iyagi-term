@@ -4,6 +4,7 @@
 
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { ArtifactRef } from "../../generated/ArtifactRef";
+import { RpcClientError } from "../daemon/client";
 import { getMissionClient, subscribeMissionClient } from "./clientAccess";
 import { cachedArtifactText, readArtifactText } from "./bodyCache";
 import { useMissionConnectionStore } from "./missionConnection";
@@ -28,6 +29,8 @@ export interface ArtifactTextState {
   /** null = 아직 로드 중이거나 실패. 빈 문자열 = 실제 빈 본문. */
   text: string | null;
   error: boolean;
+  /** 보관 기간이 지나 지워진 본문. error와 함께 켜지며 다시 읽어도 돌아오지 않는다. */
+  expired?: boolean;
 }
 
 /**
@@ -72,8 +75,9 @@ export function useArtifactText(ref: ArtifactRef | null, retryKey = 0, active = 
       .then((text) => {
         if (request.current === token) setResult({ id: artifactId, client, retryKey, reconnects, value: { text, error: false } });
       })
-      .catch(() => {
-        if (request.current === token) setResult({ id: artifactId, client, retryKey, reconnects, value: { text: null, error: true } });
+      .catch((cause: unknown) => {
+        const expired = cause instanceof RpcClientError && cause.code === "CONTENT_EXPIRED";
+        if (request.current === token) setResult({ id: artifactId, client, retryKey, reconnects, value: { text: null, error: true, expired } });
       });
     // bytes는 같은 artifact에서 변하지 않는다. 다른 client의 같은 ID는 별도 본문이다.
     // eslint-disable-next-line react-hooks/exhaustive-deps

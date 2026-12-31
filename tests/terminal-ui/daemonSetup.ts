@@ -1,5 +1,7 @@
 import { execFile } from "node:child_process";
+import type { FullConfig } from "@playwright/test";
 import { pinDaemon } from "./daemonRpc";
+import warmUp from "../mission-ui/globalSetup";
 import { mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -27,7 +29,9 @@ async function buildDaemon(target: string) {
   return executable;
 }
 
-export default async function setup() {
+export default async function setup(config: FullConfig) {
+  // 이 스위트의 개발 서버는 실행마다 새로 떠서, 첫 화면의 모듈을 처음 변환하는 시간이 첫 시험에 얹힌다 — 미션 스위트처럼 시험 한도 밖에서 한 번 데운다.
+  await warmUp(config);
   // 기존 환경변수는 실제 데몬 시험을 켜는 용도로만 쓴다. 전달된 경로로 대체 실행하지 않는다.
   if (!process.env.IYAGI_TEST_DAEMON) return;
   const dir = await realpath(await mkdtemp(join(tmpdir(), "iyagi-e2e-bin-")));

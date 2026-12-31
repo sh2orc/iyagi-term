@@ -61,6 +61,112 @@ fn control(rig: &Rig, action: &str) {
     );
 }
 
+fn exit_without_result(rig: &Rig, exit_code: Option<i32>) {
+    use iyagi_termd_lib::agent_runtime::AdapterEvent;
+    let (mut exec, body) = prepared_exec(rig);
+    let store = rig.service.exec_persistence();
+    exec.launch_manifest_ref = store.prepare(exec.clone(), &body).unwrap();
+    exec = observed_spawn(exec);
+    store.update(exec.clone()).unwrap();
+    let snapshot = rig.snapshot();
+    let run = snapshot.runs.iter().find(|r| r.id == exec.run_id).unwrap();
+    let workspace = snapshot
+        .workspaces
+        .iter()
+        .find(|w| Some(&w.id) == run.workspace_id.as_ref());
+    let started = AdapterEvent::Started {
+        run_id: run.id.clone(),
+        fencing_token: run.fencing_token.get(),
+        provider_session_id: None,
+        provider_turn_id: None,
+    };
+    rig.service
+        .apply_adapter_event(&rig.id, &started, workspace)
+        .unwrap();
+    exec.state = ExecState::Exited;
+    exec.ended_at = Some(term_storage::time::now_iso8601());
+    exec.exit_code = exit_code;
+    store.update(exec).unwrap();
+    let event = AdapterEvent::ExitedWithoutResult {
+        run_id: run.id.clone(),
+        fencing_token: run.fencing_token.get(),
+        message: "fixture stream ended without its final envelope".into(),
+    };
+    assert!(rig
+        .service
+        .apply_adapter_event(&rig.id, &event, workspace)
+        .unwrap());
+    assert!(!rig
+        .service
+        .apply_adapter_event(&rig.id, &event, workspace)
+        .unwrap());
+}
+
+#[test]
+fn confirmed_empty_exit_waits_through_pause_and_restart_and_only_retries_once() {
+    let (mut rig, time, _, factory) = setup();
+    exit_without_result(&rig, Some(0));
+    let first = rig.snapshot();
+    let task = &first.tasks[0];
+    assert_eq!(task.blocked_code.as_deref(), Some("cli_exit_retry"));
+    assert_eq!(task.dispatch_after_unix_ms.as_ref().unwrap().get(), 6_000);
+    assert_eq!(
+        first.runs[0].failure_code,
+        Some(MissionErrorCode::ResultInvalid)
+    );
+    assert!(first.runs[0].retry_evidence.is_none());
+    assert!(task.active_run_id.is_none());
+    let replacement = reassign_waiting_task(&rig, &first.runs[0], 6_000);
+    rig.service = service(&rig, time.clone());
+    rig.service.recover_on_startup().unwrap();
+    let mut actor = rig.actor(factory);
+    actor.set_dispatch_permitted(false);
+    time.store(5_999, Ordering::SeqCst);
+    actor.tick().unwrap();
+    assert_eq!(rig.snapshot().tasks[0].state, TaskState::Blocked);
+    control(&rig, "pause");
+    time.store(6_000, Ordering::SeqCst);
+    actor.tick().unwrap();
+    assert_eq!(rig.snapshot().tasks[0].state, TaskState::Blocked);
+    control(&rig, "resume");
+    actor.tick().unwrap();
+    assert_eq!(rig.snapshot().tasks[0].state, TaskState::Ready);
+    exit_without_result(&rig, Some(0));
+    actor.tick().unwrap();
+    let second = rig.snapshot();
+    assert_eq!(second.runs.len(), 2);
+    assert_eq!(second.tasks[0].state, TaskState::Failed);
+    assert!(second.tasks[0].dispatch_after_unix_ms.is_none());
+    assert!(second.runs.contains(&first.runs[0]));
+    let retry = second.runs.iter().find(|r| r.attempt == 2).unwrap();
+    assert_eq!(retry.binding_snapshot.as_ref().unwrap().id, replacement.id);
+    actor.shutdown();
+}
+
+#[test]
+fn cancelling_a_pending_cli_restart_prevents_another_dispatch() {
+    let (rig, time, calls, factory) = setup();
+    exit_without_result(&rig, Some(0));
+    control(&rig, "cancel");
+    time.store(10_000, Ordering::SeqCst);
+    let mut actor = rig.actor(factory);
+    rig.tick_until(&mut actor, |s| s.mission.state == MissionState::Cancelled);
+    assert_eq!(rig.snapshot().runs.len(), 1);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    actor.shutdown();
+}
+
+#[test]
+fn stream_end_without_a_clean_exit_does_not_schedule_a_restart() {
+    for code in [None, Some(1)] {
+        let (rig, _, _, _) = setup();
+        exit_without_result(&rig, code);
+        let task = &rig.snapshot().tasks[0];
+        assert_eq!(task.state, TaskState::Failed);
+        assert!(task.dispatch_after_unix_ms.is_none());
+    }
+}
+
 #[test]
 fn automatic_retries_keep_deadlines_across_restart_and_stop_after_two_new_attempts() {
     let (mut rig, time, calls, factory) = setup();
@@ -464,11 +570,7 @@ fn editing_the_shared_model_during_retry_wait_requires_reassignment() {
     actor.shutdown();
 }
 
-#[test]
-fn model_reassignment_preserves_the_delay_and_old_binding_snapshot() {
-    let (rig, time, calls, factory) = setup();
-    let mut actor = rig.actor(factory);
-    let (old, deadline) = waiting(&rig, &mut actor, 1);
+fn reassign_waiting_task(rig: &Rig, old: &Run, deadline: u64) -> Binding {
     let mut binding = old.binding_snapshot.clone().unwrap();
     binding.id = Id::generate();
     binding.revision = term_contracts::ids::U64String::new(0).unwrap();
@@ -509,6 +611,15 @@ fn model_reassignment_preserves_the_delay_and_old_binding_snapshot() {
             .get(),
         deadline
     );
+    binding
+}
+
+#[test]
+fn model_reassignment_preserves_the_delay_and_old_binding_snapshot() {
+    let (rig, time, calls, factory) = setup();
+    let mut actor = rig.actor(factory);
+    let (old, deadline) = waiting(&rig, &mut actor, 1);
+    let binding = reassign_waiting_task(&rig, &old, deadline);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     time.store(deadline, Ordering::SeqCst);
     let (next, _) = waiting(&rig, &mut actor, 2);

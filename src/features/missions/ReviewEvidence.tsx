@@ -10,12 +10,13 @@ import { useArtifactExcerpt } from "./artifactExcerpt";
 import { cachedArtifactText, discardArtifactText, readArtifactText } from "./bodyCache";
 import { getMissionClient, getMissionClientVersion, subscribeMissionClient } from "./clientAccess";
 import { useMissionConnectionStore } from "./missionConnection";
+import { RpcClientError } from "../daemon/client";
 import { useI18n } from "./resultI18n";
 import "./reviewEvidence.css";
 
 const REVIEW_RESULT_MAX_BYTES = 256 * 1024;
 type Match = ReviewEvidence & { report: ArtifactRef };
-type ReviewRead = { key: string; match: Match | null; failed: boolean };
+type ReviewRead = { key: string; match: Match | null; failed: boolean; expired?: boolean };
 
 function reviewSize(ref: ArtifactRef) {
   const bytes = Number(ref.bytes);
@@ -70,6 +71,7 @@ export function useReviewEvidence(mission: Mission, candidate: Candidate | null 
     let active = true;
     const load = async () => {
       let failed = false;
+      let expired = false;
       for (const { runId, ref } of targets) {
         const bytes = reviewSize(ref);
         if (bytes === null) {
@@ -87,12 +89,13 @@ export function useReviewEvidence(mission: Mission, candidate: Candidate | null 
             setRead({ key, match: { ...parsed, runId, resultId: ref.id }, failed: false });
             return;
           }
-        } catch {
+        } catch (cause) {
           if (!active) return;
-          failed = true;
+          if (cause instanceof RpcClientError && cause.code === "CONTENT_EXPIRED") expired = true;
+          else failed = true;
         }
       }
-      if (active) setRead({ key, match: null, failed });
+      if (active) setRead({ key, match: null, failed: failed || expired, expired: expired && !failed });
     };
     void load();
     return () => { active = false; };
@@ -103,7 +106,9 @@ export function useReviewEvidence(mission: Mission, candidate: Candidate | null 
   const match = cached ?? resolved?.match ?? null;
   const status = !targets.length ? "none" : match ? "matched" : offline || !client || resolved?.failed
     ? "failed" : resolved ? "other" : "loading";
-  return { match, status, revision: candidate?.revision, retry: () => setAttempt(n => n + 1) } as const;
+  // 만료된 기록은 다시 읽어도 나오지 않는다. 다른 기록이 일시 오류로 실패했으면 재시도가 쓸모 있다.
+  const expired = status === "failed" && !offline && !!client && !!resolved?.expired;
+  return { match, status, expired, revision: candidate?.revision, retry: () => setAttempt(n => n + 1) } as const;
 }
 
 export function ReviewReport({ review }: { review: ReturnType<typeof useReviewEvidence> }) {
@@ -114,8 +119,8 @@ export function ReviewReport({ review }: { review: ReturnType<typeof useReviewEv
   const title = useRef<HTMLParagraphElement>(null);
   if (review.status === "none") return null;
   if (!review.match) return <p className="mission-review-notice" role="status" ref={title} tabIndex={-1}>
-    {t(`missions.flow.reviewEvidence.${review.status}`)}{" "}
-    {review.status === "failed" && <button type="button" className="link" onClick={() => {
+    {t(review.expired ? "missions.error.code.contentExpired" : `missions.flow.reviewEvidence.${review.status}`)}{" "}
+    {review.status === "failed" && !review.expired && <button type="button" className="link" onClick={() => {
       title.current?.focus({ preventScroll: true });
       review.retry();
     }}>{t("missions.common.retry")}</button>}
@@ -136,7 +141,8 @@ export function ReviewReport({ review }: { review: ReturnType<typeof useReviewEv
 
 function ReportBody({ report, retry }: { report: ArtifactRef; retry: () => void }) {
   const { t } = useI18n();
-  const { excerpt, error } = useArtifactExcerpt(report);
+  const { excerpt, error, expired } = useArtifactExcerpt(report);
+  if (expired) return <p role="status">{t("missions.error.code.contentExpired")}</p>;
   if (error) return <p role="alert">{t("missions.flow.reportFailed")}{" "}
     <button type="button" onClick={retry}>{t("missions.common.retry")}</button>
   </p>;

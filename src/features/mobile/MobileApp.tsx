@@ -158,6 +158,8 @@ export function MobileApp({ manager, onNeedFonts, focusOnMount }: { manager: Hos
 
   return (
     <main className="mobile-app" ref={appRef} aria-label={pageName}
+      // 호스트 관리로 옮긴 초점은 호스트 관리가 되돌린다 — 거기서 지운 호스트의 항목을 초점이 있던 항목으로 보지 않는다.
+      onFocus={event => { if (event.target.closest(".hosts-panel")) focusedTab.current = null; }}
       onTouchStart={(event) => {
         // 두 번째 손가락이 닿으면 진행 중인 스와이프도 취소한다.
         touchStartRef.current = null;
@@ -725,7 +727,7 @@ function MobileSessionSummary({ manager, target, draftLoading, beginInsert, onOp
     <div className="mobile-summary">
       <small>{t(`summary.status.${summary.status}`)}{summary.needs_attention ? ` · ${t("summary.attentionTitle")}` : ""}</small>
       {summary.summary ? <p>{summary.summary}</p> : null}
-      {summary.error ? <small role="status">{summaryErrorText(summary.error)}</small> : null}
+      {summary.error ? <small role="status">{summaryErrorText(summary.error, false)}</small> : null}
       {summary.stale ? <small role="status">{t("summary.stale")}</small> : null}
       {summary.suggested_input ? (
         <>

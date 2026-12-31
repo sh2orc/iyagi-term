@@ -51,7 +51,8 @@ test("Option을 Meta로 켜면 열린 터미널과 새 터미널 모두 Option+�
   await page.setViewportSize({ width: 1100, height: 700 });
   await prepare(page);
   const darwin: boolean = await page.evaluate(async () => (await import("/src/features/terminal/shortcuts.ts")).currentPlatform() === "darwin");
-  test.skip(!darwin, "다른 OS의 Alt는 원래 Meta다 — 설정도 macOS에만 있다");
+  // xterm은 앱과 달리 navigator.platform만 보므로 실제 macOS여야 한다.
+  test.skip(!darwin || process.platform !== "darwin", "다른 OS의 Alt는 원래 Meta다 — 설정도 macOS에만 있다");
   await expect.poll(() => focusedSession(page)).not.toBeNull();
   await recordInput(page);
 

@@ -277,8 +277,11 @@ level, where the work actually runs:
   history and counters confirm a budget pause. Manually paused rules stay paused.
 
   A daemon restart ends rules that target chosen terminals. After **Resume** reopens them,
-  **Edit** on the rule has the terminals that resumed its targets selected in their place, so
-  checking them and saving restarts the rule. Targets not resumed yet must be picked by hand.
+  **Resume** on the rule restarts it in the terminals that resumed its targets (targets not
+  reopened are left out). With several such rules, **Restart all (n)** at the top restarts them
+  in one go; a rule the daemon rejects stays ended and shows why on its card.
+  To change the targets use **Edit**: it has those terminals selected
+  in their place, and targets not resumed yet must be picked by hand.
 
   Expand **AI work progress** to see the goal, completed work, remaining requirements, blockers,
   the reason for the selected step and the last five inputs. Only inputs submitted with Enter
@@ -607,7 +610,7 @@ level, where the work actually runs:
 
 **Resource governance & monitoring**
 
-- Admission checks in a fixed order — telemetry freshness, host pressure, 2 concurrent managed
+- Admission checks in a fixed order — telemetry freshness, host pressure, 8 concurrent managed
   jobs, CPU slots, reservation budget, memory headroom — with a 64-job queue whose priorities age
 - Memory pressure from the kernel's own verdict (macOS memory-status level, Linux PSI) plus a
   1 GiB available floor; CPU pressure at 85 % / 95 % used. Thresholds ship inside the daemon

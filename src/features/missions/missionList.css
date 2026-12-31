@@ -1,5 +1,53 @@
 /* AI 작업 목록(modal kind "mission-list") */
 
+.mission-fleet-page {
+  box-sizing: border-box;
+  height: 100%;
+  min-width: 0;
+  overflow: auto;
+  padding: 8px clamp(8px, 1vw, 16px);
+  scroll-padding-block: 12px;
+  scrollbar-gutter: stable;
+  color: var(--fg);
+  background: var(--bg);
+}
+
+.mission-fleet-page .mission-list-header h2 {
+  margin: 0;
+  font-size: 16px;
+}
+
+.mission-fleet-page .mission-list-header {
+  justify-content: flex-start;
+  gap: 6px 8px;
+}
+
+.mission-fleet-page .mission-list-dialog[data-fleet] .mission-list-heading {
+  flex: none;
+  margin-inline-end: auto;
+}
+
+.mission-fleet-page .mission-list-header .mission-list-search {
+  flex: 1 1 16rem;
+  width: auto;
+  min-width: min(12rem, 100%);
+  min-height: 32px;
+  font-size: 13px;
+}
+
+.mission-fleet-page .mission-list-header > button {
+  min-height: 32px;
+  font-size: 13px;
+}
+
+.mission-fleet-page .mission-list-body {
+  gap: 6px;
+}
+
+.mission-fleet-page .fleet-drafts {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 34rem), 1fr));
+}
+
 .mission-list-dialog {
   display: flex;
   flex-direction: column;
@@ -185,6 +233,8 @@ ul.mission-list-rows:not(.partial):has(> li:nth-child(25):last-child) > .mission
   text-overflow: ellipsis;
   white-space: nowrap;
   font-weight: 600;
+  /* 글꼴마다 줄 높이가 달라 위의 45px 예상과 어긋나면 End로 간 마지막 행이 화면 밖으로 밀린다. */
+  line-height: 16px;
 }
 
 .mission-list-meta {
@@ -195,6 +245,7 @@ ul.mission-list-rows:not(.partial):has(> li:nth-child(25):last-child) > .mission
   gap: 4px 10px;
   color: var(--fg-muted);
   font-size: 12px;
+  line-height: 15px;
 }
 
 .mission-list-repo {
@@ -226,6 +277,9 @@ ul.mission-list-rows:not(.partial):has(> li:nth-child(25):last-child) > .mission
   flex: 0 0 auto;
   font-size: 12px;
 }
+
+/* 세로 flex가 이 단추를 가로 전체로 늘리면 방금 빠진 마지막 행의 보관 해제 자리까지 덮어, 이어진 둘째 누름을 받는다. */
+.mission-list-dialog:not([data-fleet]) .mission-list-reset { align-self: flex-start; }
 
 .mission-list-row .mission-error-notice {
   margin: 0 8px 8px;
@@ -304,6 +358,10 @@ ul.mission-list-rows:not(.partial):has(> li:nth-child(25):last-child) > .mission
   overflow-wrap: anywhere;
 }
 .mission-batch-picker-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.mission-fleet-page .mission-batch:has(> .mission-batch-picker-actions > [aria-expanded="false"]) {
+  padding: 0;
+  border: 0;
+}
 .mission-batch-picker-actions button { max-width: 100%; white-space: normal; }
 .mission-batch ol { max-height: 24vh; overflow: auto; margin: 8px 0; padding-left: 26px; }
 .mission-batch ol:has(input) { list-style: none; padding-left: 0; }
@@ -610,17 +668,6 @@ ul.mission-list-rows:not(.partial):has(> li:nth-child(25):last-child) > .mission
 }
 
 /* The fleet has a cross-page map above the six live detail cards. */
-.modal[data-kind="mission-list"]:has(.mission-list-dialog[data-fleet]) {
-  width: min(1180px, calc(100vw - 24px));
-  max-width: calc(100vw - 24px);
-  /* 백드롭 padding-top 12vh + 90vh = 102vh라서 아래쪽이 뷰포트 밖으로 밀린다. */
-  /* 모달 스크롤포트 끝에 맞춘 요소가 화면 밖으로 나가므로 하단 여백까지 뺀다. */
-  max-height: calc(100vh - 12vh - 24px);
-  /* 최소 스크롤로 맞춘 요소가 스크롤포트 끝에 딱 붙으면 정수 스냅과 클립 사각형이 어긋나 */
-  /* 마지막 1px 미만이 잘린다. 스크롤해서 보이게 된 요소에는 하단 여백을 남긴다. */
-  scroll-padding-bottom: 12px;
-  box-sizing: border-box;
-}
 .mission-list-dialog[data-fleet] { width: 100%; }
 .mission-list-dialog[data-fleet] .mission-fleet-grid {
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 305px), 1fr));
@@ -881,4 +928,19 @@ ul.mission-list-rows:not(.partial):has(> li:nth-child(25):last-child) > .mission
 }
 @media (max-width: 620px), (any-pointer: coarse) {
   .mission-list-dialog[data-fleet] .mission-list-create-actions button { min-height: 44px; }
+}
+/* 지킨 자리와 실시간 순서가 다르면 갱신 버튼에 점으로 알린다. 버튼 너비가 바뀌면 WebKit이 초점 있는
+   검색창을 보이려고 페이지를 맨 위로 올리므로, 자리를 차지하지 않게 모서리에 얹는다. */
+.mission-list-header button[data-reorder] {
+  position: relative;
+}
+.mission-list-header button[data-reorder]::after {
+  content: "";
+  position: absolute;
+  top: 3px;
+  right: 3px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
 }

@@ -6,4 +6,9 @@ export type RoleBinding = { role: Role, primary_binding_id: Id,
 /**
  * Ordered; user-configured; never inferred.
  */
-fallback_binding_ids: Array<Id>, };
+fallback_binding_ids: Array<Id>, 
+/**
+ * Connections that take this role's new tasks together with the primary.
+ * Omitted when None so older request fingerprints still replay.
+ */
+pool_binding_ids?: Array<Id>, };

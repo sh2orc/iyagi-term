@@ -131,11 +131,15 @@ export function AutomationButton(): JSX.Element {
           <path d="M21 13v2a4 4 0 0 1-4 4H3" />
         </svg>
       </button>
+      {/* 응답을 기다리는 동안 disabled로 두면 초점이 문서로 빠져, 키보드로 누른 뒤의 다음 키가 이 버튼에 닿지 않는다.
+          그동안의 누름은 toggleProviders가 무시한다. 길게 누른 Enter는 응답 직후 반대 조작을 다시 보내지 않게 막는다. */}
       {client?.automationProviders && (
         <button type="button" className="automation-global-toggle icon-button"
           aria-label={t(providerPaused ? "automation.provider.resume" : "automation.provider.pause")}
           title={`${t(providerPaused ? "automation.provider.resume" : "automation.provider.pause")}\n${t(providerPaused ? "automation.provider.resumeHint" : "automation.provider.hint")}`}
-          aria-busy={providerBusy} disabled={providerBusy} onClick={() => void toggleProviders()}>
+          aria-busy={providerBusy} aria-disabled={providerBusy}
+          onKeyDown={event => { if (event.repeat && event.key === "Enter") event.preventDefault(); }}
+          onClick={() => void toggleProviders()}>
           <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
             {providerPaused
               ? <path d="M8 5v14l11-7z" />

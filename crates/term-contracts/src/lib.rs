@@ -37,6 +37,7 @@ pub mod session;
 pub mod snapshot;
 pub mod state;
 pub mod summary;
+pub mod terminal_link;
 pub mod terminal_project;
 pub mod workload;
 

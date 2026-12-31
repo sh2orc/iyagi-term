@@ -36,7 +36,8 @@ test("검색한 기록에서 규칙을 열 때 AI 초안을 보호하고 과거 
   const inputs = panel.locator(".automation-history-row code");
   await expect(inputs).toHaveText(["과거 입력"]);
   await panel.getByRole("combobox", { name: "상태", exact: true }).selectOption("failed");
-  const edit = panel.getByRole("button", { name: "저장된 검토", exact: true });
+  // 기록 행의 규칙 이름 단추는 동작을 이름에 담는다.
+  const edit = panel.getByRole("button", { name: "규칙 편집 · 저장된 검토", exact: true });
   await expect(inputs).toHaveText(["과거 입력"]);
   await edit.press("Enter");
   const dialog = page.getByRole("dialog", { name: /저장된 검토/ });

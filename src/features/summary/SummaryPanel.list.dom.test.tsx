@@ -262,7 +262,7 @@ it.each(["클라이언트 교체", "같은 클라이언트 재등록"])("패널�
   expect(suggestion()).toBe("echo fresh");
 });
 
-it.each(["suggested_input is invalid", "summary response is not valid JSON"])(
+it.each(["suggested_input is invalid", "summary response is not valid JSON", "summary text is empty"])(
   "AI 응답 검증 실패 시 재시도를 안내하고 다시 요약해도 수정한 초안을 보존한다 (%s)", async error => {
     const record = {
       session_id: "shell", enabled: true, status: "working" as const, summary: "progress",

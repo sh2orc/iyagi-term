@@ -93,7 +93,9 @@ pbpaste | ./target/debug/iyagi-termd connection add --preset claude-api --key-st
 
 ## OpenCode 인증 연결
 
-OpenCode 자동 실행은 사용자의 전역 인증 설정을 읽지 않는다. 먼저 로컬 `iyagi-termd connection add`로 키를 데몬에 등록한다. 개발 저장소에서는 `cargo build -p iyagi-termd`로 만든 `./target/debug/iyagi-termd`를 사용할 수 있다. 앱이 별도 데이터 디렉터리를 사용한다면 명령에도 같은 `--data-dir`를 지정한다.
+OpenCode 자동 실행은 사용자의 전역 인증 설정을 읽지 않으므로 키를 데몬에 한 번 등록해야 한다. 데스크톱 앱에서는 **설정 → AI 작업 → 직접 입력(고급)** 에서 키 종류를 고르고 **API 키** 칸에 붙여넣은 뒤 **키 등록**을 누른다. 앱이 아래 명령을 대신 실행하고(키는 stdin으로만 전달) 두 참조를 채운다. Codex와 Claude Code의 API 키 연결도 같다.
+
+명령으로 등록하려면 로컬 `iyagi-termd connection add`로 키를 데몬에 등록한다. 개발 저장소에서는 `cargo build -p iyagi-termd`로 만든 `./target/debug/iyagi-termd`를 사용할 수 있다. 앱이 별도 데이터 디렉터리를 사용한다면 명령에도 같은 `--data-dir`를 지정한다.
 
 macOS에서 비밀 관리 도구로 복사한 키를 등록하는 예시다. 키는 인자나 셸 명령에 직접 적지 않고 stdin으로 전달한다.
 
@@ -109,7 +111,7 @@ pbpaste | ./target/debug/iyagi-termd connection add --preset zai-coding --key-st
 | `openai-api` | `openai` | API 키 | `https://api.openai.com/v1` |
 | `anthropic-api` | `anthropic` | API 키 | `https://api.anthropic.com/v1` |
 
-출력 JSON의 `credential_ref`와 `endpoint_ref`를 **모델 연결 → OpenCode → 저장된 인증 참조 / 저장된 엔드포인트 ID**에 입력한다. 제공자와 인증 방식도 표에 맞춘다. 모델 ID는 정확한 API ID를 직접 지정한다. 키 자체는 설정 화면에 입력하지 않는다. 출력과 메타데이터 파일에는 키가 포함되지 않는다.
+출력 JSON의 `credential_ref`와 `endpoint_ref`를 **모델 연결 → OpenCode → 저장된 인증 참조 / 저장된 엔드포인트 ID**에 입력한다. 제공자와 인증 방식도 표에 맞춘다. 모델 ID는 정확한 API ID를 직접 지정한다. 참조 칸에는 키 자체를 적지 않는다. 출력과 메타데이터 파일에는 키가 포함되지 않는다.
 
 키를 바꿀 때는 새 연결을 만들고 모델 연결의 두 참조를 수정한다. 기존 연결의 키를 지우려면 `iyagi-termd connection revoke --endpoint UUID`를 사용한다. 실행 기록용 엔드포인트 메타데이터는 유지된다. 이미 시작한 프로세스에 전달된 키를 소급해서 지우지는 않으므로 해당 실행을 먼저 중단하고, 제공자의 키 폐기도 별도로 수행한다.
 
@@ -239,7 +241,9 @@ AI 작업 화면 위쪽에 **저장 확인 필요**가 보이면 펼쳐서 수�
 
 ## 자동 재시도를 기다릴 때
 
-모델에 요청을 보내기 전 일시적인 연결·시작 오류가 발생했고 실행 종료도 확인되면 짧은 간격으로 최대 두 번 자동 재시도한다. 제공자가 사용량 제한과 유효한 재개 시각을 알려 준 경우에는 두 번이 지난 뒤에도 미전송이 확인된 요청을 다시 예약할 수 있다. **할 일 목록 → 할 일 상세**에서 예정 시각을 확인한다. 시작 전 모델과 비용 정책을 다시 확인한다. 이미 접수됐을 수 있는 요청은 자동으로 다시 보내지 않는다.
+모델에 요청을 보내기 전 일시적인 연결·시작 오류가 발생했고 실행 종료도 확인되면 짧은 간격으로 최대 두 번 자동 재시도한다. 제공자가 사용량 제한과 유효한 재개 시각을 알려 준 경우에는 두 번이 지난 뒤에도 미전송이 확인된 요청을 다시 예약할 수 있다. **할 일 목록 → 할 일 상세**에서 예정 시각을 확인한다. 시작 전 모델과 비용 정책을 다시 확인한다.
+
+**CLI 종료 후 재실행 대기**는 Codex 또는 Claude Code의 첫 실행이 최종 결과 없이 종료 코드 0으로 끝난 경우다. 데몬이 프로세스 종료까지 확인하면 5초 후 한 번 새로 실행한다. 첫 요청에도 비용이 발생할 수 있다. 결과 저장 중이거나 승인 요청 이력이 있는 실행, 네트워크 또는 전체 접근을 허용한 작업, 통합·검증 단계, 사용량 제한 또는 실행 한도에 걸린 경우는 이 재실행 대상에서 제외된다. 두 번째 실행도 같은 방식으로 끝나면 이전 기록을 확인하고 다음 조치를 선택한다.
 
 새 시도에는 새 실행과 작업 공간을 사용하고 이전 실패·모델·작업 공간은 보존한다. 대기 중 **모델 변경**은 다음 실행에 적용하며 예정 시각은 유지한다. 일시정지 중에는 시작하지 않고, 할 일을 취소하면 예약된 재시도도 취소된다. 데몬을 재시작하거나 저장을 재시도해도 같은 대기 시각을 사용한다.
 
@@ -331,7 +335,7 @@ AI 작업 화면 위쪽에 **저장 확인 필요**가 보이면 펼쳐서 수�
 
 ## 작업 공간 정리의 동작
 
-`workspace.usage`로 AI 작업별 작업 공간 수·용량·정리 가능 여부를 읽고, 사용자가 누를 때만 `workspace.cleanup`으로 정리한다. 자동 삭제는 없다. 사용량 조회가 실패하면 화면은 조용히 숨긴다. 진행 중인 AI 작업(`mission_active`)이나 종료가 확인되지 않은 실행이 있는 AI 작업(`run_unreconciled`)은 정리를 거절한다. 정리 결과에는 지운 수, 확보한 용량, 남긴 항목과 이유(`dirty`, `run_active`, `not_daemon_owned`, `quarantined`, `unregistered_worktree`, `repository_unavailable`, `status_unavailable`, `deferred`, `remove_failed`)가 온다. `quarantined`는 결과가 불확실했거나 직접 확인으로 정리한 실행의 격리 작업 공간이라 조사용으로 남긴 것이다. `deferred`는 시간 예산 때문에 건너뛴 항목이며 다시 정리하면 이어서 지운다.
+`workspace.usage`로 AI 작업별 작업 공간 수·용량·정리 가능 여부를 읽고, 사용자가 누르면 `workspace.cleanup`으로 정리한다. 끝난 AI 작업의 작업 공간은 마지막으로 바뀐 지 7일이 지나면 데몬이 같은 조건으로 자동 정리한다. 사용량 조회가 실패하면 화면은 조용히 숨긴다. 진행 중인 AI 작업(`mission_active`)이나 종료가 확인되지 않은 실행이 있는 AI 작업(`run_unreconciled`)은 정리를 거절한다. 정리 결과에는 지운 수, 확보한 용량, 남긴 항목과 이유(`dirty`, `run_active`, `not_daemon_owned`, `quarantined`, `unregistered_worktree`, `repository_unavailable`, `status_unavailable`, `deferred`, `remove_failed`)가 온다. `quarantined`는 결과가 불확실했거나 직접 확인으로 정리한 실행의 격리 작업 공간이라 조사용으로 남긴 것이다. `deferred`는 시간 예산 때문에 건너뛴 항목이며 다시 정리하면 이어서 지운다.
 
 ## 구현을 확인할 위치
 

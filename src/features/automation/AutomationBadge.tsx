@@ -9,8 +9,9 @@ import type { AutomationRuleSnapshot } from "../../generated/AutomationRuleSnaps
 import type { AutomationTargetState } from "../../generated/AutomationTargetState";
 import { useI18n } from "../../i18n";
 import { flashToast, useWorkbenchStore } from "../../store/workbenchStore";
-import { normalizeHostId } from "../bridge/hostKeys";
+import { normalizeHostId, scopedSessionKey } from "../bridge/hostKeys";
 import type { DaemonClient } from "../daemon/client";
+import { terminalNames } from "../notifications/terminalNames";
 import { auditText } from "./auditMask";
 import { reportError } from "./fieldReport";
 import { automationFailureText } from "./automationLoopStatus";
@@ -185,7 +186,10 @@ function paneWriter(rules: readonly AutomationRuleSnapshot[], sessionId: string)
       const reason = target.reason_code;
       if (reason === "ai-cancelled" && rule.status === "paused") {
         outcome ??= { name, phase: "cancelled", message: "automation.target.cancelled" } as const;
-      } else if (target.phase === "paused" && (reason === "ai-input-cancelled" || reason === "ai-turn-cancelled")) {
+      // 작성이 취소된 채 멈춘 터미널은 사람이 재개·취소할 때까지 그대로다 — 평소 배지로 두면 돌고 있는 것처럼 보인다.
+      } else if (target.phase === "paused"
+        && (reason === "ai-input-cancelled" || reason === "ai-turn-cancelled" || reason === "ai-focus-changed"
+          || reason === "ai-input-changed" || reason === "ai-owner-changed" || reason === "ai-shell-changed")) {
         outcome ??= { name, phase: "cancelled", message: `automation.reason.${reason}` } as const;
       } else if (rule.status === "active" && target.phase === "held" && reason === "ai-rate-limited") {
         outcome ??= { name, phase: "retrying", message: "automation.reason.ai-rate-limited" } as const;
@@ -214,10 +218,16 @@ function PaneReviewDialog({ sessionId, client, opener, fallback, onClose, announ
   const review = useAutomationStore(s => paneReviewTarget(s.rules, sessionId));
   const pending = review !== null;
   useEffect(() => { if (!pending) onClose("empty"); }, [pending, onClose]);
+  // 결정하면 같은 터미널에서 기다리던 다른 규칙의 제안이 같은 자리에 바로 들어온다 — 그 시각을 적어 둔다.
+  const shown = useRef<{ ruleId: string; replacedAt: number } | null>(null);
   if (!review) return null;
   const { rule, target } = review;
+  if (shown.current?.ruleId !== rule.rule_id) {
+    shown.current = { ruleId: rule.rule_id, replacedAt: shown.current ? performance.now() : -Infinity };
+  }
   const identity = JSON.stringify([rule.rule_id, target.session_id, !!target.fields_applied]);
   return <PaneReviewEditor key={identity} rule={rule} target={target} client={client} savedDraft={savedDraft}
+    replacedAt={shown.current.replacedAt}
     opener={opener} fallback={fallback} onClose={onClose} announce={announce} isCurrent={isCurrent} />;
 }
 
@@ -231,6 +241,8 @@ type PaneReviewProps = {
   onClose: () => void;
   announce: (kind: "approved" | "rejected", text: string) => void;
   isCurrent: () => boolean;
+  /** 열려 있던 창에 다른 규칙의 제안이 바뀌어 들어온 시각(`performance.now`). 처음 연 제안은 -Infinity. */
+  replacedAt: number;
 };
 
 type PaneDraft = { original: string | null; lines: string[]; fillable: boolean[]; keptEdits?: boolean };
@@ -274,7 +286,7 @@ function PaneReviewState(props: PaneEditorProps) {
     problem={problem} setProblem={setProblem} outcome={outcome} setOutcome={setOutcome} />;
 }
 
-function PaneReviewForm({ rule, target, client, opener, fallback, onClose, announce, isCurrent,
+function PaneReviewForm({ rule, target, client, opener, fallback, onClose, announce, isCurrent, replacedAt,
   draft, setDraft, savedDraft, problem, setProblem, outcome, setOutcome }: PaneEditorProps & {
   problem: string;
   setProblem: (value: string) => void;
@@ -286,6 +298,8 @@ function PaneReviewForm({ rule, target, client, opener, fallback, onClose, annou
   const id = useId();
   const dialog = useRef<HTMLDialogElement>(null);
   const compositionKeys = useCompositionKeys();
+  // 창은 화면 가운데에 떠서 어느 터미널의 제안인지 보이지 않는다 — 자동 입력 화면·알림과 같은 이름으로 밝힌다.
+  const terminal = useWorkbenchStore(s => terminalNames(s.tabs, s.panes).get(scopedSessionKey(undefined, target.session_id)));
   // 처리 중 재진입은 렌더 상태만으로 막지 않는다 — 같은 틱에 들어온 두 번째 호출이 finally에서 상태를 되돌릴 수 있다.
   const deciding = useRef(false);
   const rejectOrigin = useRef<HTMLButtonElement | null>(null);
@@ -504,6 +518,8 @@ function PaneReviewForm({ rule, target, client, opener, fallback, onClose, annou
 
   async function decide(action: "approve" | "reject") {
     if (reviewId == null || busy || deciding.current) return;
+    // 앞 제안에 누른 승인·거절의 나머지(더블클릭·연타)다 — 방금 바뀌어 들어온 제안은 아직 읽지 않았다.
+    if (performance.now() - replacedAt < 500) return;
     if (action === "approve" && syncEditorChanges()) return;
     deciding.current = true;
     setPhase(action);
@@ -565,7 +581,7 @@ function PaneReviewForm({ rule, target, client, opener, fallback, onClose, annou
         // 검토 버튼에서 누른 Enter가 창으로 포커스가 옮겨진 뒤 반복될 수 있다.
         if (!event.repeat && canDecide) void decide("approve");
       }}>
-      <h2 id={id + "-title"}>{copy.dialog} · {rule.spec.name.trim() || rule.rule_id}</h2>
+      <h2 id={id + "-title"}>{copy.dialog} · {rule.spec.name.trim() || rule.rule_id}{terminal ? ` · ${terminal}` : ""}</h2>
       <div id={id + "-original"}>{copy.original}</div>
       <pre id={id + "-original-text"} aria-labelledby={id + "-original"}>{original}</pre>
       {(editable || draft) && lines.map((line, i) => (

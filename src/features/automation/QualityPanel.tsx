@@ -82,11 +82,14 @@ export function QualityPanel({ client, revision, showHistory, goToForm }: {
     });
     return () => { ignore = true; };
   }, [open, client, revision, offset, expected, retry]);
-  const active = result?.client === client && result.revision === revision && result.offset === offset ? result : null;
+  // 새 기록이 생겨 순위를 다시 읽는 동안에도 보던 목록을 남긴다. 비우면 그 안의 키보드 초점과 읽던 위치를 잃는다.
+  const active = result?.client === client && result.offset === offset ? result : null;
+  // 다시 읽는 중에는 표시한 순위의 버전이 이미 지나 데몬이 다음 페이지를 거절한다.
+  const current = active?.revision === revision;
   const page = active?.page;
   const next = page ? offset + page.rows.length : 0;
   const goTo = (target: number) => {
-    if (!page || target < 0 || target >= page.total) return;
+    if (!page || !current || target < 0 || target >= page.total) return;
     setCursor(target === 0 ? undefined : { client, revision, pageRevision: page.revision, offset: target });
   };
   const changeOpen = (nextOpen: boolean) => {
@@ -126,8 +129,8 @@ export function QualityPanel({ client, revision, showHistory, goToForm }: {
           </button>
         )}
         {(result?.page?.total ?? 0) > pageSize && <nav {...paginationFocus} aria-label={t("automation.quality.pages")}>
-          <button type="button" aria-disabled={!page || !offset} onClick={() => goTo(offset - pageSize)}>{t("automation.history.prev")}</button>
-          <button type="button" aria-disabled={!page || next >= page.total} onClick={() => goTo(next)}>{t("automation.history.next")}</button>
+          <button type="button" aria-disabled={!page || !current || !offset} onClick={() => goTo(offset - pageSize)}>{t("automation.history.prev")}</button>
+          <button type="button" aria-disabled={!page || !current || next >= page.total} onClick={() => goTo(next)}>{t("automation.history.next")}</button>
         </nav>}
         {page && page.total > 0 && <ol role="list" aria-label={t("automation.quality.rank")} start={offset + 1}>
           {page.rows.map((row, index) => <QualityRow key={row.rule_id} row={row} rank={offset + index + 1} showHistory={openHistory} />)}

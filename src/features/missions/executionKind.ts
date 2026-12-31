@@ -46,7 +46,7 @@ export function waitingForQuota(task: Task) {
 export function canAssignBeforeDispatch(task: Task) {
   return task.state === "planned" || task.state === "ready" || waitingForQuota(task) ||
     (task.state === "blocked" && ["cost_limit", "cost_unknown",
-      "transient_retry", "plan_format_repair"].includes(task.blocked_code ?? ""));
+      "transient_retry", "cli_exit_retry", "plan_format_repair"].includes(task.blocked_code ?? ""));
 }
 
 // Match controls::unstarted_assignments. The caller also checks run history

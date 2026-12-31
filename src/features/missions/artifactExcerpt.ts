@@ -8,7 +8,7 @@
 
 import { useEffect, useState, useSyncExternalStore } from "react";
 import type { ArtifactRef } from "../../generated/ArtifactRef";
-import type { DaemonClient } from "../daemon/client";
+import { RpcClientError, type DaemonClient } from "../daemon/client";
 import { lastTransportStatus, subscribeTransportStatus } from "../daemon/transportFeed";
 import { getMissionClient, subscribeMissionClient } from "./clientAccess";
 
@@ -110,6 +110,8 @@ export async function readArtifactExcerpt(
 export interface ArtifactExcerptState {
   excerpt: ArtifactExcerpt | null;
   error: boolean;
+  /** 보관 기간이 지나 지워졌다 — 다시 읽어도 나오지 않는다. */
+  expired?: boolean;
 }
 
 /** ref가 null이면 읽지 않는다(접힌 로그는 펼칠 때만 읽는다). */
@@ -135,12 +137,13 @@ export function useArtifactExcerpt(ref: ArtifactRef | null): ArtifactExcerptStat
         if (!alive) return;
         unsubscribe();
         setState({ id: ref.id, client, value: { excerpt, error: false } });
-      } catch {
+      } catch (cause) {
         if (!alive) return;
         // 끊어진 요청의 실패가 재연결보다 늦게 도착해도 한 번 다시 읽는다.
         if (recoveredDuringRead) return void read();
         failed = true;
-        setState({ id: ref.id, client, value: { excerpt: null, error: true } });
+        setState({ id: ref.id, client, value: { excerpt: null, error: true,
+          expired: cause instanceof RpcClientError && cause.code === "CONTENT_EXPIRED" } });
       }
     };
     const unsubscribe = subscribeTransportStatus(next => {

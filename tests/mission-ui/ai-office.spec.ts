@@ -2,6 +2,9 @@ import { expect, test } from "@playwright/test";
 import type { MockDaemonClient } from "../../src/features/daemon/mockClient";
 import { prepare, seedAndOpen } from "./helpers";
 
+// AI 오피스는 대화상자가 아니라 작업 영역의 탭으로 열린다. 탭 패널은 탭 이름("AI 오피스")으로 불리고,
+// 화면이 넘치면 대화상자(.modal) 대신 오피스 화면(.ai-office)이 스크롤된다.
+
 test.describe("AI 오피스 터치 카메라", () => {
   test.use({ hasTouch: true, isMobile: true });
 
@@ -9,7 +12,7 @@ test.describe("AI 오피스 터치 카메라", () => {
     await prepare(page);
     await seedAndOpen(page, { agents: 30 });
     await page.locator(".top-actions").getByRole("button", { name: "AI 오피스", exact: true }).tap();
-    const office = page.getByRole("dialog", { name: "AI 오피스" });
+    const office = page.getByRole("tabpanel", { name: "AI 오피스" });
     await page.setViewportSize({ width: 320, height: 640 });
     const map = office.locator(".office-map");
     await expect(map.locator(".office-desk")).toHaveCount(30);
@@ -25,7 +28,7 @@ test.describe("AI 오피스 터치 카메라", () => {
     await prepare(page);
     await seedAndOpen(page, { agents: 30 });
     await page.locator(".top-actions").getByRole("button", { name: "AI 오피스", exact: true }).tap();
-    const office = page.getByRole("dialog", { name: "AI 오피스" });
+    const office = page.getByRole("tabpanel", { name: "AI 오피스" });
     const viewport = office.locator(".office-viewport");
     const columns = () => office.locator(".office-desks").evaluate(el =>
       getComputedStyle(el).gridTemplateColumns.split(" ").length);
@@ -64,7 +67,7 @@ test.describe("AI 오피스 터치 카메라", () => {
       await prepare(page);
       await seedAndOpen(page, { agents: 30 });
       await page.locator(".top-actions").getByRole("button", { name: "AI 오피스", exact: true }).tap();
-      const office = page.getByRole("dialog", { name: "AI 오피스" });
+      const office = page.getByRole("tabpanel", { name: "AI 오피스" });
       await page.setViewportSize({ width: 320, height: 640 });
       const viewport = office.locator(".office-viewport");
       await viewport.scrollIntoViewIfNeeded();
@@ -107,7 +110,7 @@ test.describe("AI 오피스 터치 카메라", () => {
     await prepare(page);
     await seedAndOpen(page, { agents: 30 });
     await page.locator(".top-actions").getByRole("button", { name: "AI 오피스", exact: true }).tap();
-    const office = page.getByRole("dialog", { name: "AI 오피스" });
+    const office = page.getByRole("tabpanel", { name: "AI 오피스" });
     const zoom = office.getByTitle("기본 배율로 복원");
     await expect(zoom).toHaveText("100%");
     await page.setViewportSize({ width: 390, height: 844 });
@@ -177,49 +180,59 @@ test.describe("AI 오피스 터치 카메라", () => {
     }
   });
 
-  // 지도가 넘칠 때만 가장자리에서 대화상자로 스크롤을 넘기지 않는다. 스크롤할 것이 없는 지도는 스와이프를 삼키지 않는다.
+  // 지도가 넘칠 때만 가장자리에서 오피스 화면으로 스크롤을 넘기지 않는다. 스크롤할 것이 없는 지도는 스와이프를 삼키지 않는다.
   for (const { agents, pannable } of [{ agents: 2, pannable: false }, { agents: 30, pannable: true }]) {
-    test(`좌석 ${agents}개 지도 위 스와이프는 ${pannable ? "지도 끝에서 대화상자를 움직이지 않는다" : "대화상자를 스크롤한다"}`, async ({ page, browserName }) => {
+    test(`좌석 ${agents}개 지도 위 스와이프는 ${pannable ? "지도 끝에서 오피스 화면을 움직이지 않는다" : "오피스 화면을 스크롤한다"}`, async ({ page, browserName }) => {
       test.skip(browserName !== "chromium", "CDP로 터치 스와이프를 보낸다.");
       await prepare(page);
       await seedAndOpen(page, { agents });
       await page.locator(".top-actions").getByRole("button", { name: "AI 오피스", exact: true }).tap();
-      const map = page.getByRole("dialog", { name: "AI 오피스" }).locator(".office-viewport");
+      const map = page.getByRole("tabpanel", { name: "AI 오피스" }).locator(".office-viewport");
       await page.setViewportSize({ width: 390, height: 844 });
       await map.scrollIntoViewIfNeeded();
-      const dialogTop = () => map.evaluate(el => el.closest<HTMLElement>(".modal")!.scrollTop);
+      const officeTop = () => map.evaluate(el => el.closest<HTMLElement>(".ai-office")!.scrollTop);
       await map.evaluate(el => {
         el.scrollTop = el.scrollHeight;
-        el.closest<HTMLElement>(".modal")!.scrollTop = 0;
+        el.closest<HTMLElement>(".ai-office")!.scrollTop = 0;
       });
-      expect(await map.evaluate(el => el.closest<HTMLElement>(".modal")!.scrollHeight - el.closest<HTMLElement>(".modal")!.clientHeight))
+      expect(await map.evaluate(el => el.closest<HTMLElement>(".ai-office")!.scrollHeight - el.closest<HTMLElement>(".ai-office")!.clientHeight))
         .toBeGreaterThan(100);
       if (pannable) await expect(map).toHaveAttribute("data-pannable", "true");
       else {
         await expect(map).not.toHaveAttribute("data-pannable");
         expect(await map.evaluate(el => el.scrollHeight - el.clientHeight)).toBe(0);
       }
-      const mapTop = await map.evaluate(el => el.scrollTop);
+      let mapTop = await map.evaluate(el => el.scrollTop);
       const box = (await map.boundingBox())!;
       const x = Math.round(box.x + box.width / 2);
       const y = Math.round(box.y + Math.min(box.height, 844 - box.y) / 2);
       const session = await page.context().newCDPSession(page);
-      try {
+      const swipe = async () => {
         await session.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y }] });
         for (let i = 1; i <= 6; i++) {
           await session.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x, y: y - 20 * i }] });
         }
         await session.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+      };
+      try {
+        if (pannable) {
+          // 지도 높이가 소수(예: 239.14px)면 스크립트로 맞춘 끝 위치가 실제 끝보다 조금 크다. 첫 스와이프는 그 차이를 지도가
+          // 받아 가서, 넘김을 막지 않아도 오피스 화면이 움직이지 않는다. 한 번 밀어 실제 끝에 놓은 뒤의 스와이프를 본다.
+          await swipe();
+          await page.waitForTimeout(600);
+          mapTop = await map.evaluate(el => el.scrollTop);
+        }
+        await swipe();
       } finally {
         await session.detach();
       }
       if (pannable) {
         // 움직이지 않음을 보는 시험이라 관성 스크롤이 끝날 시간을 둔다.
         await page.waitForTimeout(600);
-        expect(await dialogTop()).toBe(0);
+        expect(await officeTop()).toBe(0);
         expect(await map.evaluate(el => el.scrollTop)).toBe(mapTop);
       } else {
-        await expect.poll(dialogTop).toBeGreaterThan(0);
+        await expect.poll(officeTop).toBeGreaterThan(0);
       }
     });
   }
@@ -228,7 +241,7 @@ test.describe("AI 오피스 터치 카메라", () => {
     await prepare(page);
     await seedAndOpen(page, { agents: 6 });
     await page.locator(".top-actions").getByRole("button", { name: "AI 오피스", exact: true }).tap();
-    const office = page.getByRole("dialog", { name: "AI 오피스" });
+    const office = page.getByRole("tabpanel", { name: "AI 오피스" });
     const camera = office.locator(".office-camera");
     const reset = camera.getByTitle("기본 배율로 복원");
     await expect(reset).toHaveText("100%");
@@ -285,7 +298,7 @@ for (const count of [6, 30]) {
       ]);
     }, { id, title, count });
     await page.locator(".top-actions").getByRole("button", { name: "AI 오피스", exact: true }).press("Enter");
-    const office = page.getByRole("dialog", { name: "AI 오피스" });
+    const office = page.getByRole("tabpanel", { name: "AI 오피스" });
     const selected = office.locator('.office-desk[aria-pressed="true"]');
     await expect(office.locator(".office-desk")).toHaveCount(count);
     const running = office.locator(".office-running-seat");
@@ -297,7 +310,7 @@ for (const count of [6, 30]) {
     await expect(office.locator(".office-desk").nth(count === 6 ? 5 : 7)).toBeInViewport({ ratio: 0.99 });
     await page.screenshot({ path: testInfo.outputPath("desktop.png") });
     await office.getByRole("button", { name: "다음 실행 중인 작업" }).press("Enter");
-    await expect(selected.locator("strong")).toHaveText("작업 4");
+    await expect(selected.locator("strong")).toHaveText("#4 · 작업 4");
     await expect(office.locator(".mission-detail-title")).toHaveText("작업 4");
     await expect(office.locator(".office-attention")).toContainText("비용 한도 초과");
     await expect(office.locator(".office-attention")).toContainText("후속 작업 1건 대기");
@@ -360,7 +373,11 @@ for (const count of [6, 30]) {
     await expect(selected).toContainText("작업 2");
     await search.press("Escape");
     await expect(search).toHaveValue("");
+    // 빈 검색칸의 Escape는 탭을 닫지 않는다. 오피스는 탭의 닫기 버튼으로 닫는다.
     await search.press("Escape");
+    await expect(page.getByRole("tab", { name: "AI 오피스", exact: true })).toHaveAttribute("aria-selected", "true");
+    await expect(office).toBeVisible();
+    await page.getByRole("button", { name: "탭 닫기 · AI 오피스" }).press("Enter");
     await expect(office).toBeHidden();
   });
 }
@@ -370,7 +387,7 @@ test("오피스에서 같은 작업을 다시 선택하면 상세 탭을 유지�
   await prepare(page);
   await seedAndOpen(page, { agents: 2 });
   await page.locator(".top-actions").getByRole("button", { name: "AI 오피스", exact: true }).press("Enter");
-  const office = page.getByRole("dialog", { name: "AI 오피스" });
+  const office = page.getByRole("tabpanel", { name: "AI 오피스" });
   const desks = office.locator(".office-desk");
   const activity = office.getByTestId("detail-tab-activity");
   const changes = office.getByTestId("detail-tab-changes");
@@ -406,19 +423,24 @@ test("터미널 좌석은 스피너 프레임과 제목 변경으로는 알리�
   }, { session, text });
   const setTitle = (title: string) => emit(`\x1b]0;${title}\x07`);
   const paneTitle = page.locator(".pane-title-text").first();
+  // 오피스 탭이 열린 동안에는 터미널 머리글이 화면에 없다. 머리글이 읽는 창 제목(저장소)으로 제목이 닿았는지 본다.
+  const paneTitles = () => page.evaluate(async () => {
+    const { useWorkbenchStore } = await import("/src/store/workbenchStore.ts");
+    return Object.values(useWorkbenchStore.getState().panes).map(pane => pane.title);
+  });
   await setTitle("\u25d0 Review");
   await expect(paneTitle).toHaveText("\u25d0 Review");
   await page.locator(".top-actions").getByRole("button", { name: "AI 오피스", exact: true }).press("Enter");
-  const office = page.getByRole("dialog", { name: "AI 오피스" });
+  const office = page.getByRole("tabpanel", { name: "AI 오피스" });
   const seat = office.locator('.office-desk[aria-pressed="true"]');
   const notice = office.getByRole("status").and(office.locator(".office-state-notice"));
   await expect(seat.locator(".office-seat-title")).toHaveText("\u25d0 Review");
   await expect(seat.locator(".office-state")).toContainText("실행 중");
   await expect(notice).toHaveText("");
-  // 스피너 프레임: 터미널 머리글에 닿은 뒤에도 알림은 비어 있다.
+  // 스피너 프레임: 터미널의 창 제목에 닿은 뒤에도 알림은 비어 있다.
   for (const frame of ["\u25d1", "\u25d0", "\u25d1"]) {
     await setTitle(`${frame} Review`);
-    await expect(paneTitle).toHaveText(`${frame} Review`);
+    await expect.poll(paneTitles).toContain(`${frame} Review`);
   }
   await expect(notice).toHaveText("");
   // 대기 표시로 바뀐 제목은 좌석에 보이지만 상태 변경이 아니라 알리지 않는다.

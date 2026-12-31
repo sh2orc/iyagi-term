@@ -1,6 +1,7 @@
 import { act } from "react";
 import { beforeEach, expect, it, vi } from "vitest";
 import { t } from "../../i18n";
+import { RpcClientError } from "../daemon/client";
 import { setMissionClient } from "./clientAccess";
 import { applyConnection, useMissionConnectionStore } from "./missionConnection";
 import { RunResult } from "./RunResult";
@@ -220,6 +221,37 @@ it.each([
     );
   } finally {
     ui.unmount();
+    client.dispose();
+  }
+});
+
+it("보관 기간이 지난 실행 결과는 연결이 끊겨도 만료만 안내하고 일시 오류만 다시 읽는다", async () => {
+  const previous = useMissionConnectionStore.getState();
+  const client = installMockClient({ resourceIntervalMs: 0 });
+  const task = fakeTask("mission", "succeeded");
+  const artifact = await uploadMockText(client, "report");
+  const read = vi.spyOn(client, "artifactRead").mockRejectedValueOnce(new RpcClientError("STORAGE_UNAVAILABLE", "busy", true))
+    .mockRejectedValue(new RpcClientError("CONTENT_EXPIRED", "expired"));
+  const ui = renderUi(<RunResult task={task} artifact={artifact} />);
+  try {
+    const toggle = ui.container.querySelector("button")!;
+    click(toggle);
+    await flushAsync();
+    click(ui.container.querySelector('[role="alert"] button'));
+    await flushAsync();
+    const expired = () => {
+      expect(ui.container.querySelector('[role="status"]')?.textContent).toBe(t("missions.error.code.contentExpired"));
+      expect(ui.container.querySelector('[role="alert"]')).toBeNull();
+      expect([...ui.container.querySelectorAll("button")]).toEqual([toggle]);
+    };
+    expired();
+    expect(document.activeElement).toBe(toggle);
+    act(() => applyConnection("disconnected", 1));
+    expired();
+    expect(read).toHaveBeenCalledTimes(2);
+  } finally {
+    ui.unmount();
+    useMissionConnectionStore.setState(previous);
     client.dispose();
   }
 });

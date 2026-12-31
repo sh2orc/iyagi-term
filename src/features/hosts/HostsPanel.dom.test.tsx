@@ -974,6 +974,83 @@ it.each(["취소", "확인"])("기기 해제 확인에서 Escape는 설정을 �
   }
 });
 
+it("기기 해제 단추는 새로 누른 것만 받는다 — 더블탭·더블클릭·길게 누른 Enter는 확인을 건너뛰거나 여닫지 않고, 잠시 뒤의 해제 확인은 해제한다", async () => {
+  let devices = ["phone", "tablet"].map(id => ({ device_id: id, name: id, paired_at_ms: 1, last_seen_ms: 2 }));
+  const remoteRevoke = vi.fn(async (id: string) => {
+    devices = devices.filter(device => device.device_id !== id);
+    return true;
+  });
+  const client = {
+    events: { subscribe: () => ({ dispose() {} }) },
+    remoteStatus: async () => ({
+      enabled: true, host_id: "ab".repeat(32), host_name: "server", connected_devices: [],
+      listener: { state: "open", address: "100.100.10.8:48100" },
+    }),
+    remoteDevices: async () => devices,
+    remoteRevoke,
+  } as unknown as DaemonClient;
+  const host = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(host);
+  try {
+    await act(async () => root.render(<InviteDeviceCard client={client} onLocalId={vi.fn()} />));
+    const row = host.querySelector(".device-row")!;
+    const toggle = row.querySelector("button")!;
+    const confirm = () => row.querySelector<HTMLButtonElement>(".danger");
+    // 누름 하나: 포인터는 pointerdown으로 알리고(키보드는 없다), 클릭에는 누름 횟수와 시각을 싣는다.
+    const press = async (button: HTMLButtonElement, pointerType: "touch" | "mouse" | "", detail: number, at: number) => {
+      const click = new MouseEvent("click", { bubbles: true, cancelable: true, detail });
+      Object.defineProperty(click, "timeStamp", { value: at });
+      await act(async () => {
+        if (pointerType) button.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, pointerType }));
+        button.dispatchEvent(click);
+      });
+    };
+
+    // WebKit은 더블탭의 둘째 두드림도 누름 횟수 1로 알린다 — 그 자리에 온 해제 확인에 닿아도 해제하지 않는다.
+    await press(toggle, "touch", 1, 1000);
+    expect(confirm()).not.toBeNull();
+    await press(confirm()!, "touch", 1, 1300);
+    expect(remoteRevoke).not.toHaveBeenCalled();
+    expect(confirm()).not.toBeNull();
+    // 막힌 두드림은 0.5초를 다시 세지 않는다 — 받은 두드림(1000)에서 0.5초가 지나면 받는다.
+    await press(toggle, "touch", 1, 1499);
+    expect(confirm()).not.toBeNull();
+    await press(toggle, "touch", 1, 1500);
+    expect(confirm()).toBeNull();
+    // 마우스는 터치 직후에도 기다리게 하지 않고, 더블클릭의 둘째 클릭은 연 확인을 도로 닫지 않는다.
+    await press(toggle, "mouse", 1, 1501);
+    expect(confirm()).not.toBeNull();
+    await press(toggle, "mouse", 2, 1550);
+    expect(confirm()).not.toBeNull();
+    // 키보드도 터치 직후에 기다리게 하지 않는다.
+    await press(toggle, "touch", 1, 2500);
+    expect(confirm()).toBeNull();
+    await press(toggle, "", 0, 2501);
+    expect(confirm()).not.toBeNull();
+    // 길게 누른 Enter의 반복은 단추를 누르지 않고, 새로 누른 Enter는 그대로 둔다.
+    const enter = (repeat: boolean) => {
+      const event = new KeyboardEvent("keydown", { key: "Enter", repeat, bubbles: true, cancelable: true });
+      act(() => { toggle.dispatchEvent(event); });
+      return event.defaultPrevented;
+    };
+    expect(enter(true)).toBe(true);
+    expect(enter(false)).toBe(false);
+    await press(toggle, "", 0, 4000);
+    expect(confirm()).toBeNull();
+
+    // 의도한 두 번: 확인을 열고 0.5초 뒤 해제 확인을 두드리면 그 기기만 해제한다.
+    await press(toggle, "touch", 1, 5000);
+    await press(confirm()!, "touch", 1, 5500);
+    expect(remoteRevoke.mock.calls).toEqual([["phone"]]);
+    await act(async () => {});
+    expect(host.querySelectorAll(".device-row")).toHaveLength(1);
+    expect(host.querySelector(".device-row")?.textContent).toContain("tablet");
+  } finally {
+    act(() => root.unmount());
+    host.remove();
+  }
+});
+
 it("같은 연결에서 기기가 재등록되면 이전 기기 해제 실패를 표시하지 않는다", async () => {
   let phone = { device_id: "phone", name: "Phone", paired_at_ms: 1, last_seen_ms: 2 };
   let refresh!: () => void;

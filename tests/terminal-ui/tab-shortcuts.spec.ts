@@ -1,4 +1,4 @@
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Locator, type Page } from "@playwright/test";
 import { prepare } from "../mission-ui/helpers";
 
 /**
@@ -26,6 +26,9 @@ async function recordInput(page: Page): Promise<void> {
 
 const typed = (page: Page): Promise<string> =>
   page.evaluate(() => (window as unknown as ReceivedWindow).__received.join(""));
+
+/** 터미널의 입력 요소. */
+const terminalInput = (scope: Locator): Locator => scope.getByRole("textbox", { name: "터미널 입력", exact: true });
 
 function firstSession(page: Page): Promise<string | null> {
   return page.evaluate(`import("/src/store/workbenchStore.ts").then((m) => {
@@ -90,7 +93,7 @@ test("화살표로 다른 탭을 탐색하다 현재 탭 번호를 다시 누르
   await page.getByTestId("new-tab-button").click();
   const tabs = page.getByRole("tablist").getByRole("tab");
   await page.keyboard.press("Meta+1");
-  const input = page.locator(".terminal-view:visible .xterm-helper-textarea");
+  const input = terminalInput(page.locator(".terminal-view:visible"));
   await expect(input).toBeFocused();
   await recordInput(page);
   await tabs.first().focus();
@@ -131,6 +134,7 @@ test("탭 이름 편집은 Enter로만 저장하고 Escape는 취소하며 닫�
 for (const key of ["Escape", "Enter"]) {
   test(`비활성 탭에서 F2 편집을 ${key}로 끝내면 그 탭에서 탐색을 이어간다`, async ({ page }) => {
     await prepare(page);
+    await expect(page.locator('.pane-body[data-phase="live"]')).toBeVisible();
     await page.getByTestId("new-tab-button").click();
     await expect(page.locator(".empty-project .empty-actions .primary")).toBeFocused();
     const tabs = page.getByRole("tablist").getByRole("tab");
@@ -162,6 +166,7 @@ for (const key of ["Escape", "Enter"]) {
 
 test("탭을 탐색하고 전환해도 패널 이름에 닫기 버튼이 섞이지 않는다", async ({ page }) => {
   await prepare(page);
+  await expect(page.locator('.pane-body[data-phase="live"]')).toBeVisible();
   await page.getByTestId("new-tab-button").click();
   await expect(page.locator(".empty-project .empty-actions .primary")).toBeFocused();
   const tabs = page.getByRole("tablist").getByRole("tab");
@@ -183,7 +188,7 @@ test("탭을 탐색하고 전환해도 패널 이름에 닫기 버튼이 섞이�
   await checkPanel(1);
   await page.keyboard.press("Enter");
   await checkPanel(0);
-  await expect(panel.locator(".xterm-helper-textarea")).toBeFocused();
+  await expect(terminalInput(panel)).toBeFocused();
   await tabs.first().focus();
   await page.keyboard.press("ArrowRight");
   await expect(tabs.last()).toBeFocused();
@@ -193,6 +198,7 @@ test("탭을 탐색하고 전환해도 패널 이름에 닫기 버튼이 섞이�
 
 test("F2 편집 중 입력을 비워도 탭과 패널은 저장된 이름을 유지한다", async ({ page }) => {
   await prepare(page);
+  await expect(page.locator('.pane-body[data-phase="live"]')).toBeVisible();
   await page.getByTestId("new-tab-button").click();
   await expect(page.locator(".empty-project .empty-actions .primary")).toBeFocused();
   const tab = page.getByRole("tab", { selected: true });
@@ -219,6 +225,7 @@ test("F2 편집 중 입력을 비워도 탭과 패널은 저장된 이름을 유
 
 test("이름이 같은 탭을 키보드로 구별하고 연결된 패널과 닫기 버튼도 같은 이름으로 찾는다", async ({ page }) => {
   await prepare(page);
+  await expect(page.locator('.pane-body[data-phase="live"]')).toBeVisible();
   const tabs = page.getByRole("tablist").getByRole("tab");
   const panel = page.getByRole("tabpanel");
   for (let i = 0; i < 2; i++) {
@@ -269,7 +276,7 @@ for (const key of ["Enter", "Space"]) {
     await expect(tabs.first()).toBeFocused();
     await page.keyboard.down(key);
     await expect(tabs.first()).toHaveAttribute("aria-selected", "true");
-    await expect(page.locator(".terminal-view:visible .xterm-helper-textarea")).toBeFocused();
+    await expect(terminalInput(page.locator(".terminal-view:visible"))).toBeFocused();
     await page.keyboard.down(key);
     await page.keyboard.up(key);
     await page.keyboard.press("x");
@@ -280,3 +287,29 @@ for (const key of ["Enter", "Space"]) {
     await expect.poll(() => typed(page)).toBe(key === "Enter" ? "x\r\r" : "x  ");
   });
 }
+
+test("돌아온 탭의 크기 변경 덮개가 화면을 복제해 둔 동안에도 터미널 입력은 하나로 잡히고 초점을 받는다", async ({ page }) => {
+  await prepare(page);
+  await expect(page.locator('.pane-body[data-phase="live"]')).toBeVisible();
+  await page.getByTestId("new-tab-button").click();
+  await expect(page.locator(".empty-project .empty-actions .primary")).toBeFocused();
+  // 덮개는 크기 변경이 적용될 때까지 떠 있다 — 응답을 붙잡아 그 구간에서 검사한다.
+  await page.evaluate(() => {
+    const client = window.__mockDaemon!.client as unknown as { sessionResize: (params: unknown) => Promise<unknown> };
+    const original = client.sessionResize.bind(client);
+    const held = new Promise<void>(release => { (window as unknown as { __releaseResize: () => void }).__releaseResize = release; });
+    client.sessionResize = async (params) => { await held; return original(params); };
+  });
+  await page.setViewportSize({ width: 900, height: 600 });
+  const tabs = page.getByRole("tablist").getByRole("tab");
+  await tabs.last().focus();
+  await page.keyboard.press("ArrowLeft");
+  await page.keyboard.press("Enter");
+  const view = page.locator(".terminal-view:visible");
+  const cover = view.locator(".terminal-zoom-preview");
+  await expect(cover).toHaveCount(1);
+  await expect(view.locator(".xterm-helper-textarea")).toHaveCount(1);
+  await expect(terminalInput(view)).toBeFocused();
+  await page.evaluate(() => (window as unknown as { __releaseResize: () => void }).__releaseResize());
+  await expect(cover).toHaveCount(0);
+});

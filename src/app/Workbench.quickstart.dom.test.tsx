@@ -48,7 +48,8 @@ it.each(["settings", "empty", "settings-retry", "settings-active"] as const)("%s
     act(() => useWorkbenchStore.setState({ missionProtocol: 1 }));
     await settle();
     if (location === "empty") {
-      expect(find('.empty-mission-card [aria-current="step"]').textContent).toContain(t("missions.start.setup"));
+      // 저장된 팀이 없어도 작성 화면이 로그인된 CLI로 시작한다. 빠른 설정은 고를 수만 있다.
+      expect(find('.empty-mission-card [aria-current="step"]').textContent).toContain(t("missions.start.create"));
     }
     click(button(".empty-mission-card", "missions.start.openSetup"));
     await settle();
@@ -286,7 +287,7 @@ it("첫 작업 작성 중 빠른 설정으로 팀을 만든 뒤 닫으면 첫 �
     await settle();
     act(() => useWorkbenchStore.setState({ missionProtocol: 1 }));
     await settle();
-    expect(next().textContent).toContain(t("missions.start.setup"));
+    expect(next().textContent).toContain(t("missions.start.create"));
     create();
     await settle();
     click([...ui.container.querySelectorAll('[data-testid="create-quick-setup"] [data-runtime="codex"] button')]
@@ -433,6 +434,12 @@ it("상단 관제 배지는 조치 건수를 우선 표시하고 마지막 실�
     expect(button.getAttribute("aria-label")).toBe(t("missions.fleet.liveSummary", { running: 0, paused: 0, attention: 1 }));
     act(() => upsertMissionSummaries([{ ...running, revision: "7", state: "failed", archived_at: running.created_at }]));
     expect(badge()).toBeNull();
+    // 일시정지·중단을 눌러도 CLI가 끝날 때까지 실행 중이다.
+    for (const state of ["pausing", "stopping"] as const) {
+      act(() => useMissionStore.setState({ missions: { [running.id]: { ...running, state } } }));
+      expect([badge()?.textContent, button.getAttribute("aria-label")])
+        .toEqual(["1", t("missions.fleet.liveSummary", { running: 1, paused: 0, attention: 0 })]);
+    }
   } finally {
     ui.unmount();
     client.dispose();
@@ -461,12 +468,15 @@ it.each(["empty", "settings", "palette", "복구 안내"] as const)("%s에서 �
     previous.addTab("empty", "Empty");
     await act(async () => root.render(<Workbench client={client} platform="darwin" home="/home/test" />));
     act(() => useWorkbenchStore.setState({ missionProtocol: 1 }));
+    // 미션 목록은 비동기로 온다. 기다리지 않으면 느린 실행에서 안내가 아직 비어 있다.
+    await flushAsync();
     if (location === "settings") {
       act(() => useWorkbenchStore.getState().openSettings("missions"));
       await act(async () => { await vi.dynamicImportSettled(); });
     }
     if (location === "palette") {
       click(host.querySelector('[data-testid="command-palette-button"]'));
+      await act(async () => { await import("./Modals"); });
       const input = host.querySelector<HTMLInputElement>('[role="combobox"]')!;
       setValue(input, t("missions.fleet.title"));
       expect(host.querySelector('[role="option"][aria-selected="true"]')?.textContent).toContain(t("missions.fleet.title"));
@@ -480,16 +490,39 @@ it.each(["empty", "settings", "palette", "복구 안내"] as const)("%s에서 �
     }
     await act(async () => { await import("../features/missions/MissionList"); });
     await act(async () => { await vi.dynamicImportSettled(); });
-    const dialog = host.querySelector('[role="dialog"][data-kind="mission-list"]')!;
-    expect(dialog.querySelector("#mission-list-title")?.textContent).toBe(t("missions.fleet.title"));
+    const fleetPage = host.querySelector('[role="tabpanel"] .mission-fleet-page')!;
+    expect(host.querySelector('[role="dialog"][data-kind="mission-list"]')).toBeNull();
+    expect(fleetPage.querySelector("#mission-fleet-title")?.textContent).toBe(t("missions.fleet.title"));
+    const header = fleetPage.querySelector(".mission-list-header")!;
+    expect(fleetPage.querySelectorAll(".mission-list-search")).toHaveLength(1);
+    expect(header.querySelector(".mission-list-search")).not.toBeNull();
+    expect(header.querySelector(".fleet-metrics")).not.toBeNull();
+    const id = useWorkbenchStore.getState().activeTabId;
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="mission-fleet-button"]')!.click());
+    expect(useWorkbenchStore.getState().tabs.filter(tab => tab.kind === "fleet")).toMatchObject([{ id }]);
+    expect(useWorkbenchStore.getState().activeTabId).toBe(id);
     if (recovery) {
-      expect(dialog.querySelector('[data-testid="mission-list-filter-failed"]')?.getAttribute("aria-pressed")).toBe("true");
-      expect(dialog.querySelectorAll(".mission-fleet-grid [data-mission-id]")).toHaveLength(1);
+      expect(fleetPage.querySelector('[data-testid="mission-list-filter-failed"]')?.getAttribute("aria-pressed")).toBe("true");
+      expect(fleetPage.querySelectorAll(".mission-fleet-grid [data-mission-id]")).toHaveLength(1);
     }
-    const card = dialog.querySelector(`.mission-fleet-grid [data-mission-id="${mission.id}"]`)!;
+    const card = fleetPage.querySelector(`.mission-fleet-grid [data-mission-id="${mission.id}"]`)!;
     expect(card.textContent).toContain(mission.title);
     expect(card.textContent).toContain(t(recovery ? "missions.missionState.failed" : "missions.missionState.running"));
     expect(card.querySelector(".mission-fleet-lanes")).not.toBeNull();
+    if (location === "palette") {
+      setValue(fleetPage.querySelector<HTMLInputElement>(".mission-list-search")!, "빌드");
+      const office = host.querySelector<HTMLButtonElement>(`.top-actions button[aria-label="${t("missions.office.title")}"]`)!;
+      click(office);
+      // TerminalOverview를 불러온 뒤에야 AiOffice를 불러오므로 두 단계를 모두 기다린다.
+      await act(async () => { await import("./office/AiOffice"); });
+      await act(async () => { await vi.dynamicImportSettled(); });
+      expect(host.querySelector('[role="tabpanel"] .ai-office')).not.toBeNull();
+      click(office);
+      expect(useWorkbenchStore.getState().tabs.filter(tab => tab.kind === "ai-office")).toHaveLength(1);
+      click(host.querySelector('[data-testid="mission-fleet-button"]'));
+      expect(useWorkbenchStore.getState().activeTabId).toBe(id);
+      expect(host.querySelector<HTMLInputElement>(".mission-fleet-page .mission-list-search")?.value).toBe("빌드");
+    }
   } finally {
     act(() => root.unmount());
     host.remove();
@@ -518,7 +551,8 @@ it("빈 상태의 빠른 실행 카드를 관리 실행으로 구분해 낭독�
     const steps = host.querySelectorAll(".empty-mission-card li");
     expect(steps).toHaveLength(3);
     expect(steps[0].textContent).toContain(t("missions.start.setup"));
-    expect(steps[0].getAttribute("aria-current")).toBe("step");
+    expect(steps[0].textContent).toContain(t("missions.start.optional"));
+    expect(steps[1].getAttribute("aria-current")).toBe("step");
     await act(async () => {
       steps[0].querySelector("button")!.click();
       await vi.dynamicImportSettled();

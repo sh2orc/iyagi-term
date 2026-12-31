@@ -153,7 +153,8 @@ jobs:
           "$1" --ignored --exact "$smoke" --format=pretty | tee "$HOME/result"
           grep -Fxq "test $smoke ... ok" "$HOME/result"
           SH
-      - run: cargo test --workspace --locked
+      # --no-fail-fast: one failing test binary must not hide every binary after it.
+      - run: cargo test --workspace --locked --no-fail-fast
       # `git status` also catches newly exported types that were never committed.
       # The container user differs from the checkout owner; without this git
       # refuses the repository ("dubious ownership", exit 128).
@@ -301,6 +302,14 @@ jobs:
               cmp "$staging/first.service" "$unit"
             fi
           done
+      # Last, so a failing test cannot hide the packaging checks above. No other Unix job tests
+      # a release daemon: there this suite's race test waits for the product's first clean-up
+      # sweep and fails if the test-only sweep cadence still applies (config.rs `test_sweep`).
+      # The aarch64 leg is cross-built and cannot run its tests here.
+      - name: Release daemon ignores the test-only sweep cadence
+        if: matrix.arch == 'x86_64'
+        timeout-minutes: 20
+        run: cargo test --release -p iyagi-termd --locked --target "${{ matrix.target }}" --test workspace_usage_off_loop
 
   # Linux cgroup delegation tests on a dedicated self-hosted runner label.
   # They self-skip without a delegated subtree; IYAGI_CGROUP_REQUIRE_DELEGATION
@@ -401,7 +410,8 @@ jobs:
       - name: Stage the sidecar binary the Tauri build script requires
         run: node scripts/prepare-bundle.mjs --profile debug
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - run: cargo test --workspace --locked
+      # --no-fail-fast: one failing test binary must not hide every binary after it.
+      - run: cargo test --workspace --locked --no-fail-fast
 
   # ---------- Frontend (containerized; every ref) ----------
   frontend:
@@ -412,6 +422,8 @@ jobs:
       - uses: actions/checkout@v5
       - run: npm ci
       - run: npm run typecheck
+      # tests/mission-ui has its own tsconfig: the app check above covers only src.
+      - run: npm run typecheck:mission-ui
       # The app ships the committed bundle, not vendor/ source: editing the source
       # without rebuilding silently drops the fix (2026-09-17 audit, vendored webgl).
       # Compare bytes, not `git diff`: in the node:22 container the workspace is not
@@ -431,16 +443,64 @@ jobs:
       - run: npm run test:unit
       - run: npm run build:frontend
 
+  # Split into parts: the 2,600 terminal-ui tests run one at a time and would not
+  # fit one job's timeout, and as a second step of one job they never ran at all
+  # while a mission-ui test was red.
   browser-ui:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     container: node:22
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { suite: mission-ui, args: --shard=1/2 }
+          - { suite: mission-ui, args: --shard=2/2 }
+          - { suite: terminal-ui, args: --project=chromium --shard=1/4 }
+          - { suite: terminal-ui, args: --project=chromium --shard=2/4 }
+          - { suite: terminal-ui, args: --project=chromium --shard=3/4 }
+          - { suite: terminal-ui, args: --project=chromium --shard=4/4 }
     steps:
       - uses: actions/checkout@v5
       - run: npm ci
       - run: npx playwright install --with-deps chromium webkit
-      - run: npm run test:mission-ui
-      - run: npm run test:terminal-ui
+      - run: npm run test:${{ matrix.suite }} -- ${{ matrix.args }}
+
+  # These specs stand in for the macOS app, whose webview is macOS WebKit. The Linux
+  # build of WebKit measures text and undoes edits differently.
+  terminal-ui-webkit:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1/2, 2/2]
+    steps:
+      - uses: actions/checkout@v5
+      - run: npm ci
+      - run: npx playwright install webkit
+      - run: npm run test:terminal-ui -- --project=webkit --shard=${{ matrix.shard }}
+
+  # A real daemon process (storage, engine, socket) behind the real control
+  # centre screen; only the AI CLI is a stand-in, so no credential is needed.
+  # A job of its own: `cargo test --workspace` failing in linux-check must not
+  # skip it, and it builds two test binaries instead of the workspace.
+  fleet-daemon-ui:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install 1.98.0 --profile minimal --no-self-update && rustup default 1.98.0
+      - run: npm ci
+      - run: cargo build -p term-fixture --locked
+      # Without this variable the test skips itself (the frontend job), and a run
+      # that skipped everything still exits 0: here a skipped test is an error.
+      - shell: bash
+        run: |
+          npm run test:unit -- src/features/missions/MissionFleet.daemon.dom.test.tsx | tee "$RUNNER_TEMP/fleet"
+          ! grep skipped "$RUNNER_TEMP/fleet"
+        env:
+          IYAGI_MISSION_FIXTURE_DIR: ${{ github.workspace }}/target/debug
 
   # ---------- Bundles ----------
   bundle-linux:

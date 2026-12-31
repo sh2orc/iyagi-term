@@ -1,0 +1,26 @@
+/* 입력을 멈춘 창의 표시와 "입력 다시 받기"(133px, 영어 163px)는 줄지 않는다(workbench.css의 .pane-input-stalled).
+   CPU·RAM 칸(21ch, 약 160px)도 줄지 않아, 2×3으로 나눈 1280px 창(머리글 411px)에서 멈춘 창만 제목이 0으로 줄고 ×가
+   머리글 밖으로 잘렸다 — 어느 터미널이 멈췄는지 그 창에서 읽을 수 없었다. 멈춘 동안 좁은 머리글에서는 CPU·RAM 칸을
+   비워 자리를 내주고 오른쪽 정렬만 맡긴다(automationBadge.css, paneAgentBadge.css의 한도 배지와 같은 방식).
+   기준 680px은 그 칸까지 다 보이는 데 필요한 폭(영어 633px: 호스트 칩 82 + 제목 42 + 동시 입력 62 + 멈춤 163 +
+   칸 165 + ⋯·× 48 + 간격)에 제목이 길어질 여유를 둔 값이다. */
+.pane-header:has(> .pane-input-held) {
+  container-type: inline-size;
+}
+
+@container (max-width: 680px) {
+  .pane-header > .pane-input-held ~ .pane-usage {
+    visibility: hidden;
+    /* 칸은 0까지 줄고, 보이지 않는 글자가 칸 밖으로 나가 머리글을 가로로 넘치게 하지 않는다. */
+    min-width: 0;
+    overflow: hidden;
+    flex: 1 1 0;
+    white-space: nowrap;
+  }
+  /* 에이전트·자동 입력 배지가 함께 있는 머리글은 그 칸을 비워도 모자라 ×와 제목이 밀렸다(1280px 창의 2×3 분할에서
+     28px). "동시 입력" 표시(53px)도 비운다 — 멈춘 창은 동시 입력을 받지도 퍼뜨리지도 않고, 모드는 다른 창과 상단
+     단추가 알린다. */
+  .pane-header:has(> .pane-input-held) > .pane-broadcast {
+    display: none;
+  }
+}

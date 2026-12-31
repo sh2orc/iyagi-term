@@ -3,7 +3,7 @@ import type { AutomationHistoryQuery } from "../../generated/AutomationHistoryQu
 import type { AutomationHistorySlice as Slice } from "../../generated/AutomationHistorySlice";
 import type { AutomationChangedPayload as Entry } from "../../generated/AutomationChangedPayload";
 import type { DaemonClient } from "../daemon/client";
-import { auditText, maskEntry } from "./auditMask";
+import { auditText, detailText, maskEntry } from "./auditMask";
 import { HISTORY_LIMIT, historyStatus } from "./auditHistory";
 
 type Reader = Pick<DaemonClient, "automationHistoryQuery">;
@@ -175,13 +175,15 @@ function csvCell(value: unknown) {
 export function serializeAudit(entries: Entry[], format: "csv" | "json"): string {
   // Explicit allowlist excludes review credentials, prompts and future fields.
   const safe = (value?: string | null) => value ? auditText(value) : null;
+  // A detail is masked the way the history row shows it: the plain mask also hid the fixed key-store failure sentence.
+  const cause = (value?: string | null) => value ? detailText(value) : null;
   const rows = entries.map(item => {
     const e = maskEntry(item);
     const version = e.config_version;
     return {
       at_utc: new Date(e.at_ms).toISOString(), event_id: safe(e.event_id), proposal_id: safe(e.audit?.proposal_id),
       rule_id: safe(e.rule_id), name: safe(e.name), session_id: safe(e.session_id), status: safe(historyStatus(e)),
-      change: safe(e.change), reason_code: safe(e.reason_code), detail: safe(e.detail), text: safe(e.text),
+      change: safe(e.change), reason_code: safe(e.reason_code), detail: cause(e.detail), text: safe(e.text),
       trigger: safe(e.audit?.trigger), submit: typeof e.audit?.submit === "boolean" ? e.audit.submit : null,
       feedback: safe(e.audit?.feedback), duplicate: e.audit?.duplicate ?? null,
       config_version: version != null && Number.isInteger(version) && version >= 0 && version <= 0xffff_ffff ? version : null,

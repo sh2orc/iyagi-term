@@ -19,7 +19,7 @@ import {
   pressKey, renderUi, resetAllMissionState, seedStore, setValue, uploadMockText,
 } from "../../features/missions/testSupport";
 import { t } from "../../i18n";
-import { useWorkbenchStore } from "../../store/workbenchStore";
+import { selectActiveTab, useWorkbenchStore } from "../../store/workbenchStore";
 import AiOffice from "./AiOffice";
 import { ReplyIssues } from "../../features/missions/ReplyIssues";
 import * as deskModule from "./Desk";
@@ -272,6 +272,70 @@ it("검색과 초안 탐색은 전송하지 않고 대기 중 작성한 지시�
   }
 });
 
+it("확인 필요에서 실패한 실행의 재시도만 열고 한 번 접수한 뒤 일시정지 대기를 안내한다", async () => {
+  resetAllMissionState();
+  const previous = useWorkbenchStore.getState();
+  const connection = useMissionConnectionStore.getState();
+  useWorkbenchStore.setState({ missionProtocol: 1 });
+  const client = installMockClient({ resourceIntervalMs: 0 });
+  const mission = fakeMission({ state: "paused" });
+  const binding = { ...compatibleBinding(), runtime: "claude" as const, provider_id: "anthropic", model_id: "saved", revision: "8" };
+  mission.policy.allowed_binding_ids = [binding.id];
+  const task = fakeTask(mission.id, "failed", { binding_id: binding.id });
+  const run = fakeRun(mission.id, task, "failed", {
+    binding_snapshot: binding, failure_code: "RESULT_INVALID", ended_at: mission.updated_at,
+  });
+  task.active_run_id = null;
+  let queued = false;
+  vi.spyOn(client, "bindingList").mockResolvedValue({ bindings: [binding] });
+  vi.spyOn(client, "missionList").mockResolvedValue({ items: [mission], next_cursor: null });
+  vi.spyOn(client, "missionSnapshot").mockImplementation(async () => {
+    const revision = queued ? "6" : "5";
+    return { mission_id: mission.id, next_cursor: null, expires_at: mission.created_at,
+      revision, at_seq: revision, snapshot_id: "office-" + revision, entities: [
+        { kind: "mission", value: { ...mission, revision } },
+        { kind: "task", value: queued ? { ...task, state: "ready" } : task },
+        { kind: "run", value: run },
+      ] };
+  });
+  const retry = vi.spyOn(client, "missionTaskControl").mockImplementation(async () => {
+    queued = true;
+    return { mission_id: mission.id, revision: "6", event_seq: "6", entity_ids: [task.id] };
+  });
+  const stop = startMissionSync(client);
+  const ui = renderUi(<AiOffice initialMission={mission.id} terminals={[]} />);
+  try {
+    await flushAsync();
+    expect(ui.container.querySelector(".office-health")).toBeNull();
+    const direct = ui.container.querySelector<HTMLButtonElement>(".office-recovery .office-retry-now")!;
+    expect(direct.disabled).toBe(false);
+    expect(direct.textContent).toContain(t("missions.office.retryNow", { n: task.ordinal + 1 }));
+    click(ui.container.querySelector(".office-more-info"));
+    expect(ui.container.querySelector(".office-recovery")).toBeNull();
+    expect(ui.container.querySelector(".mission-detail-tabs")).not.toBeNull();
+    click(ui.container.querySelector(".office-attention button"));
+    await flushAsync();
+    const panel = ui.container.querySelector(".office-recovery")!;
+    expect(panel.textContent).toContain(t("missions.office.retryPaused"));
+    expect(panel.querySelector('[role=tablist], [data-testid=task-cancel]')).toBeNull();
+    expect(retry).not.toHaveBeenCalled();
+    click(panel.querySelector("[data-testid=task-retry]"));
+    await flushAsync(12);
+    expect(retry).toHaveBeenCalledTimes(1);
+    expect(retry.mock.calls[0][0]).toMatchObject({ task_id: task.id, action: "retry",
+      binding_id: binding.id, expected_binding_revision: binding.revision });
+    expect(ui.container.querySelector(".office-recovery")).toBeNull();
+    expect(ui.container.querySelector(".office-inspector")?.textContent).toContain(t("missions.office.retryPaused"));
+  } finally {
+    ui.unmount();
+    stop();
+    client.dispose();
+    resetAllMissionState();
+    useWorkbenchStore.setState(previous);
+    useMissionConnectionStore.setState(connection);
+  }
+});
+
 it("오피스에서 멈춘 좌석의 모델을 고르고 자리를 옮기거나 배정이 바뀌면 확인 전 선택을 버린다", async () => {
   resetAllMissionState();
   const previous = useWorkbenchStore.getState();
@@ -348,7 +412,12 @@ it("오피스에서 멈춘 좌석의 모델을 고르고 자리를 옮기거나 
     act(() => seedStore({ tasks: [{ ...retry, dispatch_after_unix_ms: null }] }));
     expect(status()).toContain(t("missions.notice.retryUnknown"));
     expect(status()).not.toContain(scheduled);
+    act(() => seedStore({ tasks: [{ ...retry, blocked_code: "cli_exit_retry", attempt_count: 1, dispatch_after_unix_ms: null }] }));
+    expect(status()).toContain(t("missions.blocked.exitRetry"));
+    expect(ui.container.querySelector(".office-stages")?.textContent).toContain(t("missions.flow.scheduledTasks", { count: 1 }));
+    expect(ui.container.querySelector(".office-attention")).toBeNull();
     act(() => seedStore({ tasks: [held] }));
+    expect(ui.container.querySelector(".office-stages")?.textContent).not.toContain(t("missions.flow.scheduledTasks", { count: 1 }));
     expect(status()).not.toContain(t("missions.notice.retryUnknown"));
     expect(status()).toContain(t("missions.team.changed"));
     expect(control).not.toHaveBeenCalled();
@@ -553,7 +622,7 @@ it.each([false, true])("tracks the active seat and distinguishes role defaults f
     expect(ui.container.querySelector("progress")).toMatchObject({ value: 1, max: 4 });
     expect(selected()?.textContent).toContain("Current");
     expect(ui.container.querySelector('[data-testid="detail-requested-model"]')?.textContent).toBe("Requested");
-    expect(ui.container.querySelector(".office-brief > details summary")?.textContent)
+    expect(ui.container.querySelector('[data-tool="usage"]')?.textContent)
       .toContain(t("missions.office.unpriced", { count: 1 }));
     expect(selected()?.getAttribute("data-typing")).toBe("true");
     expect(ui.container.querySelectorAll(".office-wires > path")).toHaveLength(2);
@@ -598,6 +667,7 @@ it.each([false, true])("tracks the active seat and distinguishes role defaults f
     expect(ui.container.querySelector(".office-open-board")?.textContent).toContain(t("missions.office.locateOnBoard"));
     click(ui.container.querySelector(".office-open-board"));
     expect(useMissionUiStore.getState().getUi(mission.id).boardOrigin?.taskId).toBe(child.id);
+    expect(useMissionUiStore.getState().getUi(mission.id).boardOverview).toBe(true);
     expect(control).not.toHaveBeenCalled();
   } finally {
     ui.unmount();
@@ -612,7 +682,7 @@ it("담당 경로로 좌석을 찾고 편집 대기 연결을 양방향으로 �
   resetAllMissionState();
   const previous = useWorkbenchStore.getState();
   const mission = fakeMission();
-  useWorkbenchStore.setState({ missionProtocol: 1, modal: { kind: "ai-office", missionId: mission.id } });
+  useWorkbenchStore.setState({ missionProtocol: 1, activeTabId: "office", tabs: [{ kind: "ai-office", id: "office", title: "AI 오피스", visit: 1, missionId: mission.id }] });
   const owner = fakeTask(mission.id, "running", { title: "화면", ordinal: 0 });
   const waiter = fakeTask(mission.id, "ready", { title: "검토 준비", ordinal: 1 });
   owner.contract.allowed_paths = ["src/ui/form.ts", "src/ui/input.ts"];
@@ -673,7 +743,7 @@ it("복구 연결선으로 원본 좌석과 Lead를 오가고 적용 대기 중�
   resetAllMissionState();
   const previous = useWorkbenchStore.getState();
   const mission = fakeMission();
-  useWorkbenchStore.setState({ missionProtocol: 1, modal: { kind: "ai-office", missionId: mission.id } });
+  useWorkbenchStore.setState({ missionProtocol: 1, activeTabId: "office", tabs: [{ kind: "ai-office", id: "office", title: "AI 오피스", visit: 1, missionId: mission.id }] });
   const source = fakeTask(mission.id, "failed", { title: "Build API" });
   const failure = fakeRun(mission.id, source, "failed", { failure_code: "PROVIDER_UNAVAILABLE" });
   source.active_run_id = null;
@@ -754,7 +824,7 @@ it("오피스에서 동시에 진행하는 단계와 현재 결과의 검증·�
     severity: "major", path: "api.ts", line: 8, evidence_ref: fakeRef(), requirement_id: null,
     resolution: "open", resolution_ref: null } as const;
   useMissionUiStore.setState({ showFleetOutput: false });
-  useWorkbenchStore.setState({ missionProtocol: 1, modal: { kind: "ai-office", missionId: mission.id } });
+  useWorkbenchStore.setState({ missionProtocol: 1, activeTabId: "office", tabs: [{ kind: "ai-office", id: "office", title: "AI 오피스", visit: 1, missionId: mission.id }] });
   const client = installMockClient({ resourceIntervalMs: 0 });
   const send = vi.spyOn(client, "missionMessage");
   vi.spyOn(client, "missionList").mockResolvedValue({ items: [mission], next_cursor: null });
@@ -775,6 +845,19 @@ it("오피스에서 동시에 진행하는 단계와 현재 결과의 검증·�
   const field = () => ui.container.querySelector<HTMLTextAreaElement>(".fleet-agent-chat textarea")!;
   try {
     await flushAsync();
+    const stages = ui.container.querySelector('[data-tool="stages"]')!;
+    expect(stages.textContent).toContain(t("missions.flow.tasks", { done: 0, total: 2 }));
+    expect(stages.getAttribute("aria-expanded")).toBe("false");
+    expect(ui.container.querySelector(".office-tools-panel:not([hidden])")).toBeNull();
+    click(ui.container.querySelector(".office-tools .office-tool-toggle"));
+    expect(ui.container.querySelector(".office-tools-panel:not([hidden]) .office-controls")).not.toBeNull();
+    click(stages);
+    expect(ui.container.querySelectorAll(".office-tools-panel:not([hidden])")).toHaveLength(1);
+    expect(ui.container.querySelector(".office-stages")?.hasAttribute("hidden")).toBe(false);
+    pressKey(stage("implementing"), "Escape");
+    expect(stages.getAttribute("aria-expanded")).toBe("false");
+    expect(document.activeElement).toBe(stages);
+    click(stages);
     expect(ui.container.querySelectorAll(".office-stages button")).toHaveLength(6);
     expect(stage("implementing").getAttribute("aria-current")).toBe("step");
     expect(stage("planning").textContent).toContain(t("missions.flow.runningTasks", { count: 1 }));
@@ -794,6 +877,7 @@ it("오피스에서 동시에 진행하는 단계와 현재 결과의 검증·�
     click(stage("reviewing"));
     const saved = useMissionUiStore.getState().getUi(mission.id);
     expect(saved.boardStage).toBe("reviewing");
+    expect(saved.boardOverview).toBe(false);
     expect(saved.boardOrigin).toBeUndefined();
     expect(saved.officeReturn?.chat).toEqual({ taskId: worker.id, runId: run.id });
     ui.rerender(<MissionPage missionId={mission.id} />);
@@ -822,7 +906,7 @@ it.each(["record", "tracked", "changes", "verification"] as const)(
     const task = fakeTask(mission.id, "running", { attempt_count: 2 });
     const past = fakeRun(mission.id, task, "failed", { attempt: 1, requested_model: "old-model" });
     const live = fakeRun(mission.id, task, "running", { requested_model: "live-model" });
-    useWorkbenchStore.setState({ missionProtocol: 1, modal: { kind: "ai-office", missionId: mission.id } });
+    useWorkbenchStore.setState({ missionProtocol: 1, activeTabId: "office", tabs: [{ kind: "ai-office", id: "office", title: "AI 오피스", visit: 1, missionId: mission.id }] });
     const client = installMockClient({ resourceIntervalMs: 0 });
     vi.spyOn(client, "missionList").mockResolvedValue({ items: [mission], next_cursor: null });
     vi.spyOn(client, "missionSnapshot").mockResolvedValue({
@@ -845,6 +929,7 @@ it.each(["record", "tracked", "changes", "verification"] as const)(
         click(ui.container.querySelector(".office-desk"));
         click(mode === "record" ? ui.container.querySelector("button.office-attempts") : tab());
       }
+      click(ui.container.querySelector('[data-tool="stages"]'));
       click(ui.container.querySelector(".office-stages [data-phase=reviewing]"));
       ui.rerender(<MissionPage missionId={mission.id} />);
       await flushAsync(5);
@@ -895,7 +980,7 @@ it("오피스는 현재 결과와 일치한 독립 리뷰만 완료로 표시하
   review.active_run_id = null;
   const current = await result(candidate.id);
   const read = vi.spyOn(client, "artifactRead");
-  useWorkbenchStore.setState({ missionProtocol: 1, modal: { kind: "ai-office", missionId: mission.id } });
+  useWorkbenchStore.setState({ missionProtocol: 1, activeTabId: "office", tabs: [{ kind: "ai-office", id: "office", title: "AI 오피스", visit: 1, missionId: mission.id }] });
   vi.spyOn(client, "missionList").mockResolvedValue({ items: [mission], next_cursor: null });
   vi.spyOn(client, "missionSnapshot").mockResolvedValue({
     mission_id: mission.id, next_cursor: null, expires_at: mission.created_at,
@@ -948,12 +1033,12 @@ it("3D 공간에서 입장한 작업은 좌석이 없어도 팀 관제로 이어
   try {
     await flushAsync(3);
     expect(ui.container.querySelector(".office-tools")?.textContent).toContain(t("missions.fleet.backToSpaces"));
-    expect(ui.container.querySelector(".office-brief > strong")?.textContent).toBe(t("missions.phase.awaitingAcceptance"));
+    expect(ui.container.querySelector('[data-tool="stages"] strong')?.textContent).toBe(t("missions.phase.awaitingAcceptance"));
     click(ui.container.querySelector(".office-open-board"));
     await flushAsync(2);
     expect(useWorkbenchStore.getState().modal).toBeNull();
     expect(useMissionUiStore.getState().getUi(mission.id)).toMatchObject({
-      rightPane: "board", observedPhase: mission.phase, boardStage: "current", sheetOpen: false,
+      rightPane: "board", observedPhase: mission.phase, boardStage: "current", boardOverview: true, sheetOpen: false,
     });
     ui.rerender(<div />);
     openMissionFleet();
@@ -1191,6 +1276,7 @@ it.each(["대화", "로그", "교체된 대화", "끝난 로그", "읽던 메모
       expect(fresh()).toHaveLength(1);
       expect(fresh()[0].closest(".office-desk")?.textContent).toContain("API");
       click(ui.container.querySelector(".office-open-board"));
+      expect(useMissionUiStore.getState().getUi(mission.id).boardOverview).toBe(false);
       expect(useMissionUiStore.getState().getUi(mission.id).boardOrigin).toEqual({
         taskId: uiTask.id, chatRunId: recipient.id,
         chatNote: { taskId: uiTask.id, runId: recipient.id, cursor: { id: "new-ui", latest: "new-ui" } },
@@ -1206,7 +1292,7 @@ it.each(["대화", "로그", "교체된 대화", "끝난 로그", "읽던 메모
       expect(selected()).toContain("API");
       setValue(field()!, "API 초안");
       click([...ui.container.querySelectorAll(".office-tools button")].find(b => b.textContent === t("missions.fleet.title"))!);
-      expect(useWorkbenchStore.getState().modal?.kind).toBe("mission-list");
+      expect(selectActiveTab(useWorkbenchStore.getState())?.kind).toBe("fleet");
       expect(saved()).toEqual({ spaces, inspector: { ...inspector, notes, chat: reply } });
     } else if (mode === "대화") {
       expect(field()?.value).toBe("UI 초안");
@@ -1590,7 +1676,7 @@ it("오피스는 보이는 좌석 요청만 미리 읽고 연결 상태와 이�
   const other = fakeDecision(mission.id, { kind: "approval", affected_task_ids: [peer.id], requesting_run_id: live.id,
     question_ref: await uploadMockText(client, JSON.stringify({ question: "검증 명령 실행", details: "private payload" })) });
   useMissionUiStore.setState({ showFleetOutput: false });
-  useWorkbenchStore.setState({ missionProtocol: 1, modal: { kind: "ai-office", missionId: mission.id } });
+  useWorkbenchStore.setState({ missionProtocol: 1, activeTabId: "office", tabs: [{ kind: "ai-office", id: "office", title: "AI 오피스", visit: 1, missionId: mission.id }] });
   const catalog = vi.spyOn(client, "bindingList").mockResolvedValue({ bindings: [{ ...binding, enabled: false }] });
   vi.spyOn(client, "missionList").mockResolvedValue({ items: [mission], next_cursor: null });
   vi.spyOn(client, "missionSnapshot").mockResolvedValue({
@@ -1656,7 +1742,7 @@ it("3D 좌석에서 질문을 열고 초안을 복원한 뒤 해당 실행에만
   const question = fakeDecision(mission.id, { affected_task_ids: [task.id], requesting_run_id: run.id,
     question_ref: await uploadMockText(client, "호환성을 유지할까요?") });
   const reply = fakeMessage(mission.id, "system", { delivery: "queued", target_task_id: task.id });
-  useWorkbenchStore.setState({ missionProtocol: 1, modal: { kind: "ai-office", missionId: mission.id } });
+  useWorkbenchStore.setState({ missionProtocol: 1, activeTabId: "office", tabs: [{ kind: "ai-office", id: "office", title: "AI 오피스", visit: 1, missionId: mission.id }] });
   vi.spyOn(client, "bindingList").mockResolvedValue({ bindings: [binding] });
   vi.spyOn(client, "missionList").mockResolvedValue({ items: [mission], next_cursor: null });
   let answered = false;
@@ -1740,7 +1826,7 @@ it("3D 좌석에서 질문을 열고 초안을 복원한 뒤 해당 실행에만
     expect(toggle()).toBeNull();
     expect(ui.container.querySelector(".office-request")).toBeNull();
     expect(ui.container.querySelector('.office-desk[aria-pressed="true"]')?.textContent).toContain(task.title);
-    expect(useWorkbenchStore.getState().modal?.kind).toBe("ai-office");
+    expect(selectActiveTab(useWorkbenchStore.getState())?.kind).toBe("ai-office");
     const result = () => ui.container.querySelector(".office-request-result");
     expect(result()?.textContent).toContain(t("missions.office.replySaved"));
     expect(result()?.textContent).toContain(t("missions.office.deliveryPending"));
@@ -1818,7 +1904,7 @@ it.each(["seat", "chat", "peer", "inline"])("returns to the original %s after re
   const question = fakeDecision(mission.id, { requesting_run_id: run.id, affected_task_ids: [task.id],
     created_at: "2026-09-14T02:00:00.000Z" });
   useMissionUiStore.setState({ showFleetOutput: false });
-  useWorkbenchStore.setState({ missionProtocol: 1, modal: { kind: "ai-office", missionId: mission.id } });
+  useWorkbenchStore.setState({ missionProtocol: 1, activeTabId: "office", tabs: [{ kind: "ai-office", id: "office", title: "AI 오피스", visit: 1, missionId: mission.id }] });
   const client = installMockClient({ resourceIntervalMs: 0 });
   const send = vi.spyOn(client, "missionMessage");
   vi.spyOn(client, "missionList").mockResolvedValue({ items: [mission], next_cursor: null });
@@ -1857,7 +1943,7 @@ it.each(["seat", "chat", "peer", "inline"])("returns to the original %s after re
       expect(ui.container.querySelector(".office-seat-request")?.getAttribute("aria-expanded")).toBe("false");
       expect(answer).not.toHaveBeenCalled();
       expect(send).not.toHaveBeenCalled();
-      expect(useWorkbenchStore.getState().modal?.kind).toBe("ai-office");
+      expect(selectActiveTab(useWorkbenchStore.getState())?.kind).toBe("ai-office");
       return;
     }
     if (mode === "peer") {
@@ -1883,7 +1969,7 @@ it.each(["seat", "chat", "peer", "inline"])("returns to the original %s after re
       click(more.querySelector("button"));
     } else click(ui.container.querySelector('[data-testid="detail-answer-question"]'));
     if (mode !== "peer") {
-      expect(useWorkbenchStore.getState().modal?.kind).toBe("ai-office");
+      expect(selectActiveTab(useWorkbenchStore.getState())?.kind).toBe("ai-office");
       expect(ui.container.querySelector(".office-request [data-testid=decision-panel]")?.getAttribute("data-decision-kind"))
         .toBe(mode === "chat" ? "product" : "approval");
       click(ui.container.querySelector(".office-request-board"));
@@ -1929,7 +2015,7 @@ it("opens a mission-wide decision without a task and keeps unreported cost disti
   const mission = fakeMission({ active_time_ms: "90000" });
   const earlier = fakeDecision(mission.id, { kind: "product", blocking: false });
   const decision = fakeDecision(mission.id, { kind: "budget", blocking: true });
-  useWorkbenchStore.setState({ missionProtocol: 1, modal: { kind: "ai-office", missionId: mission.id } });
+  useWorkbenchStore.setState({ missionProtocol: 1, activeTabId: "office", tabs: [{ kind: "ai-office", id: "office", title: "AI 오피스", visit: 1, missionId: mission.id }] });
   const client = installMockClient({ resourceIntervalMs: 0 });
   vi.spyOn(client, "missionList").mockResolvedValue({ items: [mission], next_cursor: null });
   vi.spyOn(client, "missionSnapshot").mockResolvedValue({
@@ -1944,8 +2030,12 @@ it("opens a mission-wide decision without a task and keeps unreported cost disti
     await flushAsync(3);
     expect(ui.container.querySelector(".office-desk")).toBeNull();
     expect(ui.container.querySelector(".office-brief")?.textContent).toContain("0:01:30");
+    const usage = ui.container.querySelector('[data-tool="usage"]')!;
+    expect(usage.getAttribute("title")).toContain(t("missions.cost.notReported"));
+    expect(ui.container.querySelector('[data-testid="usage-summary"]')).toBeNull();
+    click(usage);
     expect(ui.container.querySelector('[data-testid="usage-summary"]')?.textContent).toContain(t("missions.cost.notReported"));
-    expect(ui.container.querySelector(".office-brief > details summary")?.textContent).toContain(t("missions.cost.notReported"));
+    click(usage);
     const review = ui.container.querySelector(".office-requests > button");
     expect(review?.textContent).toContain(t("missions.decision.blocking"));
     expect(review?.textContent).toContain(t("missions.banner.kind.budget"));
@@ -2205,15 +2295,18 @@ it("배율 복원 버튼은 보이는 배율과 복원 동작을 함께 알린�
   try {
     const reset = ui.container.querySelector<HTMLButtonElement>(".office-camera button[title]")!;
     const zoomIn = ui.container.querySelector<HTMLButtonElement>(`.office-camera [aria-label="${t("missions.office.in")}"]`)!;
-    for (const [steps, value] of [[0, 100], [1, 120], [2, 140]] as const) {
+    const figureWidth = () => ui.container.querySelector<HTMLElement>(".office-desks")!.style.getPropertyValue("--office-figure-width");
+    for (const [steps, value, width] of [[0, 100, 176], [1, 120, 211], [2, 140, 246]] as const) {
       for (let i = 0; i < steps; i++) click(zoomIn);
       expect(reset.textContent).toBe(`${value}%`);
+      expect(figureWidth()).toBe(`${width}px`);
       // 보이는 배율이 접근 가능한 이름에 들어 있고, 복원 동작도 함께 알린다.
       const label = reset.getAttribute("aria-label") ?? "";
       expect(label).toContain(`${value}%`);
       expect(label).toContain(t("missions.office.reset"));
       click(reset);
       expect(reset.textContent).toBe("100%");
+      expect(figureWidth()).toBe("176px");
     }
   } finally {
     ui.unmount();

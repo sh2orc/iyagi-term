@@ -14,9 +14,15 @@ export function routeReady(route: SetupRoute, keys: StoredKeys): boolean {
   return route.keyStore ? keys[route.keyStore] === true : login === "found";
 }
 
-/** The user's pick while that provider is still listed, else the first ready one, else the first. */
+/** The user's pick while that provider is still listed, else the first ready one, else the first CLI found here, else the first. */
 export function shownRoute(routes: readonly SetupRoute[], keys: StoredKeys, picked: string | null): string | undefined {
-  return (routes.find(route => route.key === picked) ?? routes.find(route => routeReady(route, keys)) ?? routes[0])?.key;
+  return (routes.find(route => route.key === picked) ?? routes.find(route => routeReady(route, keys))
+    ?? routes.find(route => route.detected.program) ?? routes[0])?.key;
+}
+
+/** Quick setup opens on this provider's card the next time it is shown. */
+export function pickProvider(key: string): void {
+  try { localStorage.setItem(PICK_KEY, key); } catch { /* The pick still holds for this visit. */ }
 }
 
 /**
@@ -30,7 +36,7 @@ export function usePickedProvider(): [string | null, (key: string) => void] {
   });
   return [picked, key => {
     setPicked(key);
-    try { localStorage.setItem(PICK_KEY, key); } catch { /* The pick still holds for this visit. */ }
+    pickProvider(key);
   }];
 }
 

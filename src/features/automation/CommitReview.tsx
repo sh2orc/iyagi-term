@@ -80,7 +80,7 @@ export function CommitReview({ client, context, ruleId, sessionId, proposal, dis
   const active = useRef<symbol | null>(null);
   const locked = disabled || busy;
   const fileTrigger = useRef<HTMLButtonElement | null>(null);
-  const failedFileTrigger = useRef<HTMLButtonElement | null>(null);
+  const failedFileTrigger = useRef<HTMLElement | null>(null);
   const showButton = useRef<HTMLButtonElement>(null);
   const restoreAfterCollapse = useRef(false);
   const invalidMessage = error === "automation.commit.invalid";
@@ -144,6 +144,8 @@ export function CommitReview({ client, context, ruleId, sessionId, proposal, dis
   }
 
   function expire() {
+    // 만료로 사라지는 파일 목록·승인 버튼에 있던 초점은 문서로 빠진다. 누르던 키가 버튼을 누르지 않게 이 영역으로 돌린다.
+    if (section.current?.contains(document.activeElement)) failedFileTrigger.current = section.current;
     setPreview(null);
     setPaths([]);
     setError("automation.commit.expired");
@@ -190,9 +192,12 @@ export function CommitReview({ client, context, ruleId, sessionId, proposal, dis
         setPreview({ ...result, expiresAt: started + PREVIEW_MS });
         // Choosing paths to inspect never preselects a file for publication.
         setPaths([]);
-      } else {
+      } else if (result.kind === "committed" || result.kind === "dismissed") {
         setFinished(result.kind === "committed" ? result.oid : "");
         setPreview(null);
+      } else {
+        // 종류를 알 수 없는 빈 응답은 닫힌 것으로 읽지 않는다: 결과를 모르는 채 검토 영역이 사라졌다.
+        throw new Error("empty reply");
       }
     } catch (cause) {
       if (active.current !== token) return;
@@ -241,7 +246,8 @@ export function CommitReview({ client, context, ruleId, sessionId, proposal, dis
   const subject = message.trim();
   const scope = preview ?? page;
   const picking = page && !preview;
-  const showEditor = !!preview || edit?.pending;
+  // 만료 안내가 떠 있는 동안에는 입력란을 남긴다. 쓰던 글자가 끊기지 않고, 다시 불러오면 그대로 이어진다.
+  const showEditor = !!preview || edit?.pending || error === "automation.commit.expired";
   const description = [id, !showEditor && message && id + "-message", scope && id + "-repo",
     edit?.pending && id + "-suggestion"].filter(Boolean).join(" ");
   return (

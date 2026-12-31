@@ -107,6 +107,7 @@ test("배치 편집의 블록·배치됨 항목을 Tab으로 골라 Enter로 그
 test("사이드바에서 Tab으로 고른 터미널의 화면 밖 블록을 보여 주고 Space로 연다", async ({ page }) => {
   await page.setViewportSize({ width: 800, height: 420 });
   await prepare(page);
+  await expect(page.locator('.pane-body[data-phase="live"]')).toBeVisible();
   await page.getByTestId("new-tab-button").click();
   await page.getByRole("button", { name: "새 터미널", exact: true }).click();
   await expect.poll(() => tabLeaf(page, 1)).toBeTruthy();
@@ -281,7 +282,8 @@ test("그룹 삭제 실행 취소는 원래 그룹의 실행 중 세션을 새 �
   }
   await page.locator(".layout-group-open").press("Enter");
   await expect(live).toHaveCount(1);
-  await expect(live.locator("textarea.xterm-helper-textarea")).toBeFocused();
+  // 돌아온 pane의 크기 변경 덮개가 화면을 복제해 둔 동안 CSS로는 입력 요소가 둘로 잡힌다 — 역할로 찾으면 가려진 사본은 빠진다.
+  await expect(live.getByRole("textbox", { name: "터미널 입력" })).toBeFocused();
   expect(await page.evaluate(`import("/src/store/workbenchStore.ts").then(m =>
     Object.values(m.useWorkbenchStore.getState().panes).map(p => p.sessionId))`)).toEqual([session]);
 });

@@ -6,7 +6,7 @@
  *   <ProfilesPanel probe={probe} capabilities={snapshot.capabilities} />
  */
 
-import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, type MutableRefObject } from "react";
 import type { Capabilities } from "../../generated/Capabilities";
 import { useI18n } from "../../i18n";
 import type { SystemProbe } from "./probeTypes";
@@ -26,6 +26,8 @@ export interface ProfilesPanelProps {
   probe?: SystemProbe | null;
   platform?: PlatformFlag;
   capabilities?: Capabilities | null;
+  /** 삭제 확인이 열려 있는 동안 그 확인을 닫는 함수가 들어온다 — 설정 화면이 목록 밖에서 누른 Esc에 쓴다. */
+  cancelDeleteRef?: MutableRefObject<(() => void) | null>;
 }
 
 const DELETE_CONFIRM_MS = 4_000;
@@ -79,11 +81,17 @@ export function ProfilesPanel(props: ProfilesPanelProps): JSX.Element {
   // 같은 ID로 수정·교체된 프로필에는 이전 삭제 확인을 적용하지 않는다.
   const [confirmDelete, setConfirmDelete] = useState<LaunchProfile | null>(null);
   const [failedDelete, setFailedDelete] = useState<LaunchProfile | null>(null);
+  const { cancelDeleteRef } = props;
   useEffect(() => {
     if (confirmDelete === null) return;
-    const timer = setTimeout(() => setConfirmDelete(null), DELETE_CONFIRM_MS);
-    return () => clearTimeout(timer);
-  }, [confirmDelete]);
+    const cancel = () => setConfirmDelete(null);
+    if (cancelDeleteRef) cancelDeleteRef.current = cancel;
+    const timer = setTimeout(cancel, DELETE_CONFIRM_MS);
+    return () => {
+      clearTimeout(timer);
+      if (cancelDeleteRef) cancelDeleteRef.current = null;
+    };
+  }, [confirmDelete, cancelDeleteRef]);
   const [creating, setCreating] = useState(false);
   const newProfileButton = useRef<HTMLButtonElement>(null);
   const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false);

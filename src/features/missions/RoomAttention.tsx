@@ -157,7 +157,9 @@ export function RoomAttention({ items, groups, cursor, locate, saved, currentVie
   const directory = open ? results : undefined;
   // The list buttons describe their entire scope, even during a search within the panel.
   const remaining = useMemo(() => items.length - countReviewed(items, marks), [items, marks]);
-  const quickCount = unreviewedOnly ? remaining : items.length;
+  // 결정 없이 응답 대기만 남은 방은 이미 답해 전달 중이다. 상단 조치 필요 필터처럼 다음 조치 대상에서 뺀다.
+  const quick = useMemo(() => unreviewedOnly ? items : items.filter(item => item.reason !== "waiting"), [items, unreviewedOnly]);
+  const quickCount = unreviewedOnly ? remaining : quick.length;
   function reviewLabel(count: number) {
     return unreviewedOnly || marks?.size ? " · " + t("missions.space.unreviewedCount", { count }) : "";
   }
@@ -210,10 +212,14 @@ export function RoomAttention({ items, groups, cursor, locate, saved, currentVie
   return <>
     {!open && trail && results && <AttentionSteps position={trail} results={results} currentView={currentView}
       visit={visit} step={step} markRoom={markRoom} cursor={cursor} />}
-    {!source && quickCount > 0 && <QuickAttention items={items} cursor={cursor} marks={marks}
+    {!source && quickCount > 0 && <QuickAttention items={quick} cursor={cursor} marks={marks}
       unreviewedOnly={unreviewedOnly} count={quickCount} locate={locate} step={step} />}
     {(items.length > 0 || open === "floor") && <button type="button" className="fleet-attention-toggle" aria-expanded={open === "floor"} ref={toggle}
-      aria-controls={open === "floor" ? id : undefined} onClick={() => show(open === "floor" ? undefined : "floor")}
+      aria-controls={open === "floor" ? id : undefined} onClick={event => {
+        // WebKit은 마우스로 누른 버튼에 초점을 주지 않아 Esc를 받지 못한다. 목록 안의 버튼은 목록 상자가 초점을 받는다.
+        event.currentTarget.focus({ preventScroll: true });
+        show(open === "floor" ? undefined : "floor");
+      }}
       onKeyDown={event => {
         if (event.key !== "Escape" || !open) return;
         event.preventDefault();
@@ -221,14 +227,17 @@ export function RoomAttention({ items, groups, cursor, locate, saved, currentVie
       }}>{t("missions.space.attentionList")}{reviewLabel(remaining)} {open === "floor" ? "▴" : "▾"}</button>}
     {(!!saved?.items.length || open === "saved") && <button type="button" ref={savedToggle}
       className="fleet-attention-toggle fleet-saved-attention" aria-expanded={open === "saved"}
-      aria-controls={open === "saved" ? id : undefined} onClick={() => show(open === "saved" ? undefined : "saved")}
+      aria-controls={open === "saved" ? id : undefined} onClick={event => {
+        event.currentTarget.focus({ preventScroll: true });
+        show(open === "saved" ? undefined : "saved");
+      }}
       onKeyDown={event => {
         if (event.key !== "Escape" || !open) return;
         event.preventDefault();
         close();
       }}>{t("missions.views.attention")} · {saved?.items.length ?? 0}
       {saved && reviewLabel(saved.items.length - saved.reviewed)} {open === "saved" ? "▴" : "▾"}</button>}
-    {directory && <section ref={panel} className="fleet-attention-list" id={id} aria-label={title}
+    {directory && <section ref={panel} className="fleet-attention-list" id={id} aria-label={title} tabIndex={-1}
       onKeyDown={event => {
         if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
         if (event.key === "Enter" && event.repeat) {

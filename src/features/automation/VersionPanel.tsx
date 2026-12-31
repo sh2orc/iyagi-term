@@ -148,6 +148,8 @@ export function VersionPanel({ client, rules, incoming, labelFor, initiallyOpen 
         client.automationVersions({ action: "read", rule_id: id }), client.automationAiGet(),
       ]);
       if (serial !== active.current) return;
+      // 기록이 없는 빈 응답은 버전 목록으로 받지 않는다: 그대로 그리면 화면 전체가 오류 화면으로 바뀐다.
+      if (!Array.isArray(result?.history)) throw new Error("empty reply");
       const policy = result.draft?.writer?.policy ?? result.current?.writer?.policy ?? {
         base_url: auditText(ai.config?.base_url ?? ""), model: auditText(ai.config?.model ?? ""), threshold: "risky" as const,
       };
@@ -296,6 +298,8 @@ export function VersionPanel({ client, rules, incoming, labelFor, initiallyOpen 
         await load(selected);
         return;
       }
+      // 빈 응답이나 초안 없는 저장 응답은 확인으로 보지 않는다: 저장으로 읽으면 작성 폼과 편집 중인 초안이 함께 지워졌다.
+      if (!Array.isArray(result?.history) || (action === "save" && !result.draft)) throw new Error("empty reply");
       if (action === "save") {
         source.current?.onSaved();
         source.current = undefined;

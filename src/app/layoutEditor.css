@@ -33,6 +33,13 @@
   color: var(--fg-muted);
 }
 
+.layout-save-failed {
+  margin-top: 4px;
+  font-weight: 600;
+  color: var(--warn);
+  border: 1px solid currentColor;
+}
+
 .layout-editor-actions {
   display: flex;
   flex: 0 0 auto;

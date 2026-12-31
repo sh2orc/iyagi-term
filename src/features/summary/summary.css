@@ -11,6 +11,12 @@
   content-visibility: auto;
   contain-intrinsic-block-size: auto 180px;
 }
+/*
+ * 패널을 열 때 바로 보이는 앞쪽 행은 항상 그린다. WebKit은 첫 화면 갱신 전에 초점을 받은 auto 행을
+ * 초점이 안에 있을 때만 그려서, 초점이 나가면 화면에 있어도 비고 클릭이 단추에 닿지 않는다.
+ * shortcut: 26번째 행부터는 auto 그대로다(행이 100px을 넘어 약 2,800px보다 높은 창에서만 처음부터 보인다), 그런 창에서 빈 행이 보이면 수를 늘린다.
+ */
+.summary-item:nth-child(-n+25) { content-visibility: visible; }
 .summary-item > header { display: flex; justify-content: space-between; gap: 8px; }
 .summary-item > header strong { overflow-wrap: anywhere; }
 .summary-item > header span { color: var(--fg-muted); font-size: 11px; }

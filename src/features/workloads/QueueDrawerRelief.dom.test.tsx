@@ -499,6 +499,77 @@ it.each(["성공", "실패"])("작업 종료 요청은 중복을 막고 %s 응�
   }
 });
 
+it("종료 확인은 새로 누른 것만 받는다 — 더블클릭의 둘째 클릭과 길게 누른 Enter의 반복은 종료하지 않는다", async () => {
+  const controller = controllerFor(client!);
+  controller.cancelWorkload = vi.fn(async () => {});
+  useWorkbenchStore.setState({ workloads: [{
+    workload_id: "build", session_id: "session", title: "build project", cwd: "/work", program: "make",
+    mode: "managed", state: "RUNNING", priority: 1, cpu_slots: 1,
+    reservation_bytes: "0", enforcement: "observe", root_exited: false, cancel_requested: false,
+    connection: "attached", relief: { kind: "NONE" }, guard: { kind: "NONE" }, protected: false,
+  }] });
+  render(controller);
+  const terminate = () => [...container!.querySelectorAll(".workload-actions button")].at(-1) as HTMLButtonElement;
+  // 브라우저처럼: 더블클릭의 둘째 클릭은 detail 2로 오고, 막히지 않은 Enter keydown은 클릭이 된다.
+  const click = (detail: number) => terminate().dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, detail }));
+  const keydown = (init: KeyboardEventInit) => terminate().dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...init }));
+
+  await act(async () => { click(1); });
+  await act(async () => { click(2); });
+  await act(async () => { click(3); });
+  expect(controller.cancelWorkload).not.toHaveBeenCalled();
+  expect(terminate().textContent).toBe(t("queue.terminateConfirm"));
+
+  await act(async () => { if (keydown({ key: "Enter", repeat: true })) terminate().click(); });
+  expect(controller.cancelWorkload).not.toHaveBeenCalled();
+  // 막는 것은 단추를 누르는 키의 반복뿐이다 — 방향키로 서랍을 스크롤하는 반복은 그대로 둔다.
+  expect(keydown({ key: "ArrowDown", repeat: true })).toBe(true);
+
+  await act(async () => { if (keydown({ key: "Enter" })) terminate().click(); });
+  expect(controller.cancelWorkload).toHaveBeenCalledTimes(1);
+  expect(controller.cancelWorkload).toHaveBeenCalledWith("build", "local", "RUNNING");
+});
+
+it("터치: 두 번 두드리기의 둘째 두드림은 누름 횟수가 1로 와도 종료하지 않는다 — 0.5초 뒤의 새 두드림과 마우스·키보드의 새 누름은 종료한다", async () => {
+  const controller = controllerFor(client!);
+  controller.cancelWorkload = vi.fn(async () => {});
+  useWorkbenchStore.setState({ workloads: [{
+    workload_id: "build", session_id: "session", title: "build project", cwd: "/work", program: "make",
+    mode: "managed", state: "RUNNING", priority: 1, cpu_slots: 1,
+    reservation_bytes: "0", enforcement: "observe", root_exited: false, cancel_requested: false,
+    connection: "attached", relief: { kind: "NONE" }, guard: { kind: "NONE" }, protected: false,
+  }] });
+  render(controller);
+  const terminate = () => [...container!.querySelectorAll(".workload-actions button")].at(-1) as HTMLButtonElement;
+  // WebKit의 두드림처럼: 터치인 것은 pointerdown만 알리고, 클릭은 두 번 두드려도 누름 횟수 1로 온다.
+  const press = async (pointerType: "touch" | "mouse", at: number) => {
+    const click = new MouseEvent("click", { bubbles: true, cancelable: true, detail: 1 });
+    Object.defineProperty(click, "timeStamp", { value: at });
+    await act(async () => {
+      terminate().dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, pointerType }));
+      terminate().dispatchEvent(click);
+    });
+  };
+
+  await press("touch", 1000);
+  expect(terminate().textContent).toBe(t("queue.terminateConfirm"));
+  await press("touch", 1499);
+  expect(controller.cancelWorkload).not.toHaveBeenCalled();
+  expect(terminate().textContent).toBe(t("queue.terminateConfirm"));
+  await press("touch", 1500);
+  expect(controller.cancelWorkload).toHaveBeenCalledTimes(1);
+
+  // 터치한 적이 있는 단추도 키보드로 누르면(누름 횟수 0) 기다리지 않는다.
+  await act(async () => { terminate().click(); });
+  await act(async () => { terminate().click(); });
+  expect(controller.cancelWorkload).toHaveBeenCalledTimes(2);
+
+  // 마우스의 새 누름(누름 횟수 1)도 바로 뒤에 듣는다 — 시간으로 가리는 것은 터치로 확인을 띄웠을 때뿐이다.
+  await press("mouse", 3000);
+  await press("mouse", 3001);
+  expect(controller.cancelWorkload).toHaveBeenCalledTimes(3);
+});
+
 it("모두 연결은 일부가 열리지 않아도 성공·실패 수를 알린다", async () => {
   const controller = controllerFor(client!);
   controller.attachWorkloadTerminal = vi.fn(async (workloadId: string) => workloadId === "w-live");

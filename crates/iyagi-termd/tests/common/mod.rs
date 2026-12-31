@@ -475,8 +475,28 @@ impl Drop for DaemonProc {
     }
 }
 
+/// Half of the cores are CPU slots, so a 3-core CI runner has one: fixture daemons
+/// use this count instead, and scenarios with several launches keep their slots.
+pub fn fixture_logical_cpus() -> u32 {
+    std::thread::available_parallelism()
+        .map_or(1, |n| n.get() as u32)
+        .max(12)
+}
+
+/// A second workload beside a managed one, on the real daemon: a shell needs no
+/// CPU slot, and a host below 4 cores has only one.
+pub fn bystander_mode() -> &'static str {
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    if cores < 4 {
+        "shell"
+    } else {
+        "managed"
+    }
+}
+
 /// Runs only as a child of `spawn_placement_fixture`; production binaries never
-/// accept or read this fixture. Tests may pin CPU and memory telemetry.
+/// accept or read this fixture. Tests may pin CPU and memory telemetry; without a
+/// pin the CPU reads idle, because the tests themselves fill a 3-core CI runner.
 pub fn run_placement_fixture_daemon() {
     use term_platform::telemetry::{
         CpuReading, DiskReading, InterfaceReading, MemoryReading, PlatformSource, ProcessReading,
@@ -487,7 +507,7 @@ pub fn run_placement_fixture_daemon() {
         inner: SysinfoSource,
         mount: String,
         memory: Option<MemoryReading>,
-        cpu: Option<CpuReading>,
+        cpu: CpuReading,
     }
     impl PlatformSource for FixtureSource {
         fn refresh_host(&mut self) {
@@ -506,7 +526,7 @@ pub fn run_placement_fixture_daemon() {
             self.memory.unwrap_or_else(|| self.inner.read_memory())
         }
         fn read_cpu(&self) -> CpuReading {
-            self.cpu.clone().unwrap_or_else(|| self.inner.read_cpu())
+            self.cpu.clone()
         }
         fn read_disks(&self) -> Vec<DiskReading> {
             vec![DiskReading {
@@ -551,6 +571,10 @@ pub fn run_placement_fixture_daemon() {
                 logical_count: values[0].parse().expect("fixed logical CPU count"),
                 cores_used: Some(values[1].parse().expect("fixed used CPU cores")),
             }
+        })
+        .unwrap_or_else(|| CpuReading {
+            logical_count: fixture_logical_cpus(),
+            cores_used: Some(0.0),
         });
     // Or a mock GPU, like IYAGI_FIXTURE_GPU, for a test that also pins memory.
     let mock_gpu = std::path::Path::new(&dir).join("mock-gpu").exists();
@@ -558,7 +582,13 @@ pub fn run_placement_fixture_daemon() {
         .enable_all()
         .build()
         .unwrap();
-    let daemon = iyagi_termd_lib::Daemon::start(dir.into(), runtime.handle().clone()).unwrap();
+    let daemon =
+        iyagi_termd_lib::Daemon::start_with_setup(dir.into(), runtime.handle().clone(), |state| {
+            let mut config = *state.ledger.config();
+            config.logical_cpus = fixture_logical_cpus();
+            state.ledger.set_config(config);
+        })
+        .unwrap();
     let state = &daemon.state;
     // Tests never probe a real host GPU, even on a Linux machine with NVIDIA.
     *state.gpu_inventory.lock().unwrap() = None;
@@ -824,6 +854,21 @@ impl Client {
             }
             let frame = self.wire.recv_frame(remaining)?;
             self.stash_event(frame);
+        }
+    }
+
+    /// Reads `mission.changed` until it announces `seq`: hints of one mission are
+    /// merged into the newest, so their number says nothing.
+    pub fn wait_mission_seq(&mut self, seq: u64) {
+        let mut latest = Value::Null;
+        while latest["latest_seq"]
+            .as_str()
+            .is_none_or(|value| value.parse::<u64>().unwrap() < seq)
+        {
+            let last = latest;
+            latest = self
+                .wait_event("mission.changed", Duration::from_secs(5))
+                .unwrap_or_else(|| panic!("no mission.changed for seq {seq} after {last}"));
         }
     }
 

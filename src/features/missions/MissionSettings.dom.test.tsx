@@ -1,5 +1,5 @@
 import { act } from "react";
-import { useWorkbenchStore } from "../../store/workbenchStore";
+import { selectActiveTab, useWorkbenchStore } from "../../store/workbenchStore";
 import { missionListReturn } from "./entryPoints";
 import { beforeEach, expect, it, vi } from "vitest";
 import type { BindingSaveParams } from "../../generated/BindingSaveParams";
@@ -2523,11 +2523,16 @@ it.each(["codex", "claude"] as const)("%s 직접 입력은 종류를 고르면 �
     const form = ui.container.querySelector<HTMLDetailsElement>("[data-testid=mission-model-advanced]")!;
     form.open = true;
     const kind = fieldIn(form, "missions.settings.runtime");
-    const program = fieldIn(form, "missions.settings.program");
     // 새 연결은 Codex로 시작하므로 다른 종류를 거쳐야 그 종류를 고르는 일이 생긴다.
     setValue(kind, runtime === "codex" ? "claude" : "codex");
-    expect(program.value).toBe("");
+    expect(fieldIn(form, "missions.settings.program").value).toBe("");
     setValue(kind, runtime);
+    const program = fieldIn(form, "missions.settings.program");
+    expect(program.tagName).toBe("SELECT");
+    expect(program.value).toBe(cli.program);
+    setValue(program, "manual");
+    setValue(fieldIn(form, "missions.settings.customProgram"), "/custom/cli");
+    setValue(program, cli.program);
     expect(program.value).toBe(cli.program);
     expect(manualModelIn(form)?.value).toBe("");
     setValue(fieldIn(form, "missions.settings.label"), "Custom");
@@ -2553,7 +2558,8 @@ it("직접 쓴 실행 경로는 그 뒤에 도착한 탐지 결과로 바뀌지 
     setValue(program, "/custom/claude");
     detect({ runtimes: [detectedRuntime("claude", [])] });
     await flushAsync();
-    expect(program.value).toBe("/custom/claude");
+    expect(fieldIn(form, "missions.settings.customProgram").value).toBe("/custom/claude");
+    expect(fieldIn(form, "missions.settings.program").value).toBe("manual");
   } finally { ui.unmount(); client.dispose(); }
 });
 
@@ -3273,7 +3279,9 @@ it.each(["provider","program","auth","credentialRef","endpointRef","label"] as c
       const replacement="22222222-2222-4222-8222-222222222222";
       const values={provider:"other",program:"/other/opencode",auth:"subscription",
         credentialRef:"keyring:"+replacement,endpointRef:replacement,label:"Renamed"};
-      setValue(input(field),values[field]);
+      // 감지된 경로가 있으면 실행 파일은 목록이다. 다른 경로는 직접 입력을 골라야 적을 수 있다.
+      if (field==="program") setValue(input(field),"manual");
+      setValue(input(field==="program"?"customProgram":field),values[field]);
       if (field==="provider") {
         setValue(input("credentialRef"),"keyring:"+id);
         setValue(input("endpointRef"),id);
@@ -3780,7 +3788,7 @@ it.each([true,false])("시작 안내에서 설치 확인에 실패한 팀을 제
     if (hasAlternative) {
       expect(guide.textContent).toContain(t("missions.start.team",{team:other.label}));
     } else {
-      expect(guide.querySelector('[aria-current="step"]')?.textContent).toContain(t("missions.start.setup"));
+      expect(guide.querySelector('[aria-current="step"]')?.textContent).toContain(t("missions.start.install"));
       click(probe);
       await flushAsync();
       expect(guide.textContent).toContain(first);
@@ -3810,7 +3818,7 @@ it.each([true, false])("시작 안내는 필수 역할 지원 여부에 따라 �
     await flushAsync();
     const guide = ui.container.querySelector(".mission-start")!;
     const current = () => guide.querySelector('[aria-current="step"]')?.textContent;
-    expect(current()).toContain(t(supported ? "missions.start.create" : "missions.start.setup"));
+    expect(current()).toContain(t(supported ? "missions.start.create" : "missions.start.install"));
     expect(guide.textContent?.includes("Demo")).toBe(supported);
     if (!supported) {
       const setup = buttonIn(guide, "missions.start.openSetup");
@@ -3828,13 +3836,13 @@ it.each([true, false])("시작 안내는 필수 역할 지원 여부에 따라 �
     act(() => useWorkbenchStore.setState({ profileDirty: false }));
     const mission = fakeMission({ state: "draft" });
     act(() => seedStore({ missions: [mission] }));
-    expect(current()).toContain(t(supported ? "missions.start.create" : "missions.start.setup"));
+    expect(current()).toContain(t(supported ? "missions.start.create" : "missions.start.install"));
     for (const state of ["running", "pausing", "paused", "stopping"] as const) {
       act(() => seedStore({ missions: [{ ...mission, state }] }));
       expect(current(), state).toContain(t("missions.start.manage"));
     }
     click(buttonIn(guide, "missions.fleet.title"));
-    expect(useWorkbenchStore.getState().modal?.kind).toBe("mission-list");
+    expect(selectActiveTab(useWorkbenchStore.getState())?.kind).toBe("fleet");
     expect(missionListReturn(useWorkbenchStore.getState())?.fleetPage).toBe(0);
     act(() => useWorkbenchStore.getState().closeModal());
     act(() => seedStore({ missions: [{ ...mission, state: "failed" }] }));
@@ -3844,7 +3852,7 @@ it.each([true, false])("시작 안내는 필수 역할 지원 여부에 따라 �
     act(() => useWorkbenchStore.getState().closeModal());
     // 더 최근에 끝난 작업이 있으면 과거 실패 때문에 복구를 계속 권하지 않는다.
     act(() => seedStore({ missions: [fakeMission({ state: "cancelled", updated_at: "2026-09-14T01:00:00.000Z" })] }));
-    expect(current()).toContain(t(supported ? "missions.start.create" : "missions.start.setup"));
+    expect(current()).toContain(t(supported ? "missions.start.create" : "missions.start.install"));
     click(buttonIn(guide, "app.empty.missionNew"));
     expect(useWorkbenchStore.getState()).toMatchObject({ page: "terminal", missionCreate: { kind: "mission-create" } });
   } finally {

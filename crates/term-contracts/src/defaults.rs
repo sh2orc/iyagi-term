@@ -175,7 +175,7 @@ mod tests {
     fn spec_defaults_parse_and_match_hardcoded_limits() {
         let defaults = load_spec_defaults().expect("docs/implementation/defaults.json must parse");
         assert_eq!(defaults.spec_version, 1);
-        assert_eq!(defaults.limits.managed_concurrency, 2);
+        assert_eq!(defaults.limits.managed_concurrency, 8);
         assert_eq!(defaults.limits.sessions, 32);
         assert_eq!(defaults.limits.output_chunk_bytes, 16_384);
         assert_eq!(defaults.limits.journal_session_bytes, 128 << 20);

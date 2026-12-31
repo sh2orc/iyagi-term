@@ -9,7 +9,7 @@ import { currentPlatform } from "../terminal/shortcuts";
 import * as statusStrings from "../monitor/statusStrings";
 import { MobileApp } from "./MobileApp";
 import { useSummaryStore } from "../summary/summaryStore";
-import { t } from "../../i18n";
+import { LANGUAGES, t, translate } from "../../i18n";
 
 vi.mock("../terminal/shortcuts", async (original) => ({
   ...await original<typeof import("../terminal/shortcuts")>(),
@@ -220,10 +220,14 @@ describe("mobile host list", () => {
       systemSnapshot: async () => ({ workloads: [
         { workload_id: "work-a", session_id: "limited", title: "limited shell", state: "RUNNING", agent: null },
         { workload_id: "work-b", session_id: "failed", title: "failed shell", state: "RUNNING", agent: null },
+        { workload_id: "work-c", session_id: "empty", title: "empty shell", state: "RUNNING", agent: null },
+        { workload_id: "work-d", session_id: "unsaved", title: "unsaved shell", state: "RUNNING", agent: null },
       ] }),
       summaryList: async () => ({ items: [
         { ...skipped, session_id: "limited", error: "hourly summary call limit reached" },
         { ...skipped, session_id: "failed", error: "provider refused the request" },
+        { ...skipped, session_id: "empty", error: "summary text is empty" },
+        { ...skipped, session_id: "unsaved", error: "summary storage failed: No space left on device (os error 28)" },
       ] }),
     };
     const hosts: HostDescriptor[] = [{ host_id: "remote", name: "EC2", direct_addr: "100.64.0.1:47391", color: "#5b8def", control_alive: true, data_alive: true }];
@@ -241,6 +245,25 @@ describe("mobile host list", () => {
       expect(card).toContain(t("summary.errorLimit"));
       expect(card).not.toContain("hourly summary call limit reached");
       expect(card).toContain("provider refused the request");
+      // 이 목록에는 다시 요약하는 단추가 없다 — 여기서 누르거나 다시 시도하라고 하지 않고, 실제로 있는 두 경로
+      // (데몬의 다음 주기 요약, 컴퓨터 화면의 요약 패널)만 그 자리와 함께 안내한다.
+      const labels = (translated: (key: string) => string) => ({
+        auto: translated("summary.autoEnabled"), open: translated("summary.open"), action: translated("summary.runNow"),
+      });
+      const elsewhere = t("summary.errorRetryElsewhere", labels(t));
+      expect(card).toContain(`${t("summary.errorInvalidResponseNoAction")} ${elsewhere}`);
+      expect(card).toContain(`${t("summary.errorStorageNoAction")} ${elsewhere}`);
+      expect(card).not.toContain("summary text is empty");
+      expect(card).not.toContain("summary storage failed");
+      // 단추가 바로 아래 있는 데스크톱 패널용 문장은 나오지 않는다.
+      expect(card).not.toContain(t("summary.errorInvalidResponse", { action: t("summary.runNow") }));
+      expect(card).not.toContain(t("summary.errorStorage"));
+      for (const language of LANGUAGES) {
+        const key = (name: string) => translate(language, name);
+        const hint = translate(language, "summary.errorRetryElsewhere", labels(key));
+        for (const label of Object.values(labels(key))) expect(hint).toContain(label);
+        expect(hint + key("summary.errorStorageNoAction")).not.toMatch(/[{}]|summary\./);
+      }
     } finally {
       await act(async () => root.unmount());
       local.dispose();

@@ -3,6 +3,7 @@ import type { DaemonClient } from "../daemon/client";
 import type { MissionCreateParams } from "../../generated/MissionCreateParams";
 import type { Role } from "../../generated/Role";
 import type { createMissionTeamSaver } from "./saveMissionTeam";
+import type { SwarmDraft } from "./swarm";
 import { create } from "zustand";
 import { auditText, safePath } from "../../store/metadata";
 
@@ -68,6 +69,8 @@ export interface MissionCreateDraft {
   undo?: OutlineUndo | null;
   groupId?: string;
   templateId: string | null;
+  /** The CLI swarm on screen instead of a saved team. */
+  swarm?: SwarmDraft;
   /** Last known team name and one-step switch history belong to this window only. */
   teamPreview?: { templateId: string; revision: string; label: string; hint?: string; clientVersion: number };
   appliedTeam?: {
@@ -81,6 +84,8 @@ export interface MissionCreateDraft {
   reviewChoice: boolean | null;
   requirements: RequirementDraft[];
   maxParallel: number;
+  /** maxParallel still follows the number of CLIs. */
+  autoParallel?: boolean;
   maxAttempts: number;
   timeLimitMs: number;
   timeLimitText: string;
@@ -104,6 +109,8 @@ export interface FleetTeamDraft {
 
 interface MissionCreateDraftState {
   team?: FleetTeamDraft;
+  /** The form without a folder was opened over a terminal that had not reported its folder yet. */
+  folderPending?: boolean;
   drafts: Record<string, MissionCreateDraft>;
   owners: Record<string, number>;
   claim(key: string, owner: number): MissionCreateDraft | null;
@@ -149,7 +156,7 @@ export const useMissionCreateDraftStore = create<MissionCreateDraftState>((set, 
 }));
 
 export function resetMissionCreateDraftsForTests(): void {
-  useMissionCreateDraftStore.setState({ drafts: {}, owners: {}, team: undefined });
+  useMissionCreateDraftStore.setState({ drafts: {}, owners: {}, team: undefined, folderPending: undefined });
 }
 
 const reloadKey = "iyagi.mission.create-reload.v1";
@@ -166,6 +173,16 @@ export function markMissionTab() {
 
 function safeInput(value: string): string {
   return typeof value === "string" && auditText(value) !== "[redacted]" ? value : "";
+}
+
+/** A swarm read back from storage. Unknown or damaged picks leave the suggested crew in place. */
+export function safeSwarm(value: SwarmDraft | null | undefined): SwarmDraft | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const { picks, lead } = value;
+  const valid = Array.isArray(picks) && picks.length <= 16 && picks.every(pick => pick && typeof pick.effort === "string"
+    && safeInput(pick.key) && safeInput(pick.model));
+  return { ...(valid && { picks: picks.map(({ key, model, effort }) => ({ key, model, effort: safeInput(effort) })) }),
+    ...(lead && safeInput(lead) && { lead }) };
 }
 
 // 작성 화면의 입력만 허용한다. AI 지시·제안, 실행 권한, 생성된 작업의 재시도 정보는 복사하지 않는다.
@@ -187,8 +204,10 @@ function reloadDraft(draft: MissionCreateDraft): MissionCreateDraft {
     groupId: safeInput(draft.groupId ?? "") || undefined,
     templateId: safeInput(draft.templateId ?? "") || null,
     ...(draft.primaryOnly === true && { primaryOnly: true }),
+    swarm: safeSwarm(draft.swarm),
     reviewChoice: typeof draft.reviewChoice === "boolean" ? draft.reviewChoice : null,
     maxParallel: Number.isInteger(draft.maxParallel) ? draft.maxParallel : 4,
+    ...(draft.autoParallel === true && { autoParallel: true }),
     maxAttempts: Number.isInteger(draft.maxAttempts) ? draft.maxAttempts : 2,
     timeLimitMs: Number.isSafeInteger(draft.timeLimitMs) ? draft.timeLimitMs : 3600000,
     timeLimitText: safeInput(draft.timeLimitText), costCap: safeInput(draft.costCap),
@@ -205,7 +224,7 @@ export function missionDraftKey(path: string, goal?: string | null, followUpOf?:
 /** A mount, automatic model suggestion or repository inspection alone is not a user draft. */
 export function hasMissionDraftContent(draft: MissionCreateDraft): boolean {
   return !!(draft.createdMission || draft.pendingCreate || draft.goal.trim() || draft.instruction?.trim()
-    || draft.proposal || draft.steps?.length || draft.outlineTemplateName?.trim() || draft.teamDraft || draft.teamEdits?.length || draft.groupId
+    || draft.proposal || draft.steps?.length || draft.outlineTemplateName?.trim() || draft.teamDraft || draft.teamEdits?.length || draft.swarm?.picks || draft.groupId
     || draft.allowNetwork || draft.costCap.trim() || draft.reviewChoice !== null || draft.unknownCost !== null
     || draft.teamChosen || draft.limitsEdited || draft.primaryOnly || !draft.autoPlan || !draft.fullAccess || !draft.includeUncommitted
     || draft.requirements.some(row => row.text.trim() || row.verificationId)
@@ -218,6 +237,20 @@ let fleetDraftSeed = 0;
 export function freshMissionDraftId(path: string): number | undefined {
   const current = useMissionCreateDraftStore.getState().drafts[missionDraftKey(path)];
   return current ? ++fleetDraftSeed : undefined;
+}
+
+/** A draft begun before the terminal reported its folder carries on in the first folder the form opens with. */
+export function placeMissionDraft(path: string): void {
+  const { drafts, owners, folderPending } = useMissionCreateDraftStore.getState();
+  const before = missionDraftKey(""), key = missionDraftKey(path);
+  const { [before]: draft, ...others } = drafts;
+  if (!folderPending || !draft || drafts[key]) return;
+  const { [before]: _owner, ...otherOwners } = owners;
+  useMissionCreateDraftStore.setState({
+    folderPending: false,
+    owners: otherOwners,
+    drafts: { ...others, [key]: { ...draft, origin: undefined, repositoryPath: draft.repositoryPath.trim() ? draft.repositoryPath : path } },
+  });
 }
 
 /** 저장에서 제외하는 입력은 브라우저를 떠나기 전에 취소할 기회를 준다. */

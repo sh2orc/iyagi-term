@@ -367,6 +367,7 @@ pub mod methods {
     pub const AUTOMATION_HEALTH: &str = "automation.health";
     pub const TERMINAL_PROJECT: &str = "terminal.project";
     pub const TERMINAL_PALETTE: &str = "terminal.palette";
+    pub const TERMINAL_LINK: &str = "terminal.link";
     pub const AUTOMATION_FIELDS: &str = "automation.fields";
     pub const AUTOMATION_CONTEXT: &str = "automation.context";
     pub const AUTOMATION_COMMIT: &str = "automation.commit";

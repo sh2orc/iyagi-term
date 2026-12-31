@@ -5,8 +5,9 @@ test.use({ locale: "en-US" });
 test.beforeEach(async ({ page }) => {
   // Skip the first-run shell picker while leaving the language preference untouched.
   await page.addInitScript(() => {
+    const platform = `${navigator.userAgent} ${navigator.platform}`;
     localStorage.setItem("iyagi.shellprofiles.v1", JSON.stringify({
-      state: { custom: [], defaultProfileId: /\bwin/i.test(navigator.platform) ? "powershell" : /mac|darwin/i.test(navigator.platform) ? "zsh" : "bash" },
+      state: { custom: [], defaultProfileId: /\bwin/i.test(platform) ? "powershell" : /mac|darwin/i.test(platform) ? "zsh" : "bash" },
       version: 0,
     }));
   });

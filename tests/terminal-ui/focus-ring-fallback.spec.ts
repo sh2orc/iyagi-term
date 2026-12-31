@@ -156,6 +156,7 @@ for (const theme of ["dark", "light"] as const) {
       localStorage.setItem("iyagi.terminal-preferences.v1", JSON.stringify({ state: { theme: value }, version: 0 }));
     }, theme);
     await prepare(page);
+    await expect(page.locator('.pane-body[data-phase="live"]')).toBeVisible();
     const tabs = page.getByRole("tab");
     await expect(tabs).toHaveCount(1);
     await page.getByTestId("new-tab-button").click();

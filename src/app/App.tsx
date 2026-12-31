@@ -134,9 +134,9 @@ function AppContent({ loadFonts }: AppProps): JSX.Element {
     state.page === "settings" || state.page === "layout" || state.modal?.kind === "palette" ||
     state.modal?.kind === "shortcut-help" || state.modal?.kind === "projects" || state.modal?.kind === "mission-list" ||
     state.modal?.kind === "handoff" || state.modal?.kind === "agent-sessions" ||
-    state.modal?.kind === "terminal-overview" || state.modal?.kind === "ai-office" ||
+    state.modal?.kind === "terminal-overview" ||
     (state.page === "terminal" && (state.missionCreate !== null ||
-      state.tabs.some(tab => tab.id === state.activeTabId && (tab.kind === "mission" || tab.kind === "agent-view")))));
+      state.tabs.some(tab => tab.id === state.activeTabId && tab.kind !== "terminal"))));
   const mobile = compact && (platform === "android" || !keepWorkbench);
   const wasMobile = useRef(mobile);
   usePrePaintEffect(() => { wasMobile.current = mobile; }, [mobile]);

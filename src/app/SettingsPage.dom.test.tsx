@@ -7,6 +7,7 @@ import * as hints from "../features/settings/shortcutHints";
 import { t } from "../i18n";
 import { DEFAULT_PREFERENCES, usePreferences } from "../store/preferences";
 import { useWorkbenchStore } from "../store/workbenchStore";
+import { useShellProfileStore } from "../stores/shellProfileStore";
 import { SettingsPage } from "./SettingsPage";
 import { ControllerContext } from "./controllerContext";
 import { ModalHost } from "./Modals";
@@ -372,16 +373,21 @@ it("사이드바 결과 단추에 초점을 옮기면 선택 표시와 검색 �
   act(() => buttons[0].focus());
   act(() => family.focus());
   // 다른 행 위로 포인터만 움직여도 Enter는 여전히 초점을 가진 단추를 누른다.
-  act(() => { buttons[0].dispatchEvent(new MouseEvent("mousemove", { bubbles: true })); });
+  const move = (button: HTMLElement, clientX: number) =>
+    act(() => { button.dispatchEvent(new MouseEvent("mousemove", { bubbles: true, clientX })); });
+  move(buttons[0], 10);
   expect(document.activeElement).toBe(family);
   const selected = container.querySelectorAll('.settings-results [aria-selected="true"]');
   expect(selected).toHaveLength(1);
   expect(selected[0]).toBe(family.closest('[role="option"]'));
   expect(input.getAttribute("aria-activedescendant")).toBe(selected[0].id);
   input.focus();
-  act(() => { buttons[0].dispatchEvent(new MouseEvent("mousemove", { bubbles: true })); });
+  // 목록이 스크롤돼 포인터 밑에 온 행은 포인터가 움직여야 선택된다.
+  move(buttons[0], 10);
+  expect(selected[0].getAttribute("aria-selected")).toBe("true");
+  move(buttons[0], 11);
   expect(buttons[0].closest('[role="option"]')?.getAttribute("aria-selected")).toBe("true");
-  act(() => { family.dispatchEvent(new MouseEvent("mousemove", { bubbles: true })); });
+  move(family, 12);
   enter(input);
   expect(document.activeElement).toBe(container.querySelector('[data-setting-id="fontFamily"] input'));
   expect(container.querySelector('.settings-nav [aria-current="page"] span')?.textContent).toBe(t("settings.terminal"));
@@ -735,6 +741,63 @@ it("설정 사이드바에서 첫 Esc는 초기화 확인만 닫고 다음 Esc�
   expect(useWorkbenchStore.getState().page).toBe("terminal");
 });
 
+/** 초기화 영역의 단추를 마우스나 터치로 누른다(누름 횟수 `detail`, 시각 `at`). 터치인 것은 pointerdown만 알린다. */
+async function pointerPress(target: Element, pointerType: "mouse" | "touch", detail: number, at: number) {
+  const click = new MouseEvent("click", { bubbles: true, cancelable: true, detail });
+  Object.defineProperty(click, "timeStamp", { value: at });
+  await act(async () => {
+    target.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, pointerType }));
+    target.dispatchEvent(click);
+  });
+}
+const resetTrigger = () => container.querySelector<HTMLButtonElement>(".settings-reset-all");
+const resetActions = () => [...container.querySelectorAll<HTMLButtonElement>(".settings-reset-actions button")];
+
+it("기본값 복원 확인은 더블클릭의 둘째 클릭을 받지 않는다 — 그 자리에 온 되돌리기·취소는 새로 눌러야 듣는다", async () => {
+  usePreferences.getState().setBaseFontSize(20);
+  await mount("general");
+  // 첫 클릭이 확인을 띄우면 되돌리기(오른쪽)·취소(왼쪽)가 그 자리에 온다. 둘째 클릭은 누름 횟수 2로 거기에 떨어진다.
+  await pointerPress(resetTrigger()!, "mouse", 1, 1000);
+  await pointerPress(resetActions()[1], "mouse", 2, 1100);
+  expect(usePreferences.getState().baseFontSize).toBe(20);
+  await pointerPress(resetActions()[0], "mouse", 2, 1100);
+  expect(resetActions()).toHaveLength(2);
+
+  // 취소한 자리에는 다시 초기화 단추가 온다 — 취소를 더블클릭해도 확인이 다시 뜨지 않는다.
+  await pointerPress(resetActions()[0], "mouse", 1, 2000);
+  await pointerPress(resetTrigger()!, "mouse", 2, 2100);
+  expect(resetActions()).toHaveLength(0);
+
+  // 마우스로 새로 누른 것(누름 횟수 1)은 바로 뒤여도 듣는다.
+  await pointerPress(resetTrigger()!, "mouse", 1, 3000);
+  await pointerPress(resetActions()[1], "mouse", 1, 3001);
+  expect(usePreferences.getState().baseFontSize).toBe(DEFAULT_PREFERENCES.baseFontSize);
+});
+
+it("터치: 두 번 두드리기의 둘째 두드림은 누름 횟수가 1로 와도 기본값으로 되돌리지 않는다 — 0.5초 뒤의 새 두드림과 키보드는 듣는다", async () => {
+  usePreferences.getState().setBaseFontSize(20);
+  await mount("general");
+  // WebKit은 두 번 두드려도 둘째 두드림의 클릭을 누름 횟수 1로 알린다.
+  await pointerPress(resetTrigger()!, "touch", 1, 1000);
+  await pointerPress(resetActions()[1], "touch", 1, 1499);
+  expect(usePreferences.getState().baseFontSize).toBe(20);
+  await pointerPress(resetActions()[0], "touch", 1, 1499);
+  expect(resetActions()).toHaveLength(2);
+
+  // 두드린 적이 있어도 키보드로 누르면(누름 횟수 0) 기다리지 않는다.
+  await act(async () => resetActions()[0].click());
+  await act(async () => resetTrigger()!.click());
+  expect(resetActions()).toHaveLength(2);
+  await act(async () => resetActions()[0].click());
+
+  // 0.5초는 확인을 띄운 두드림부터 센다 — 받지 않은 두드림이 기다림을 늘리지 않는다.
+  await pointerPress(resetTrigger()!, "touch", 1, 5000);
+  await pointerPress(resetActions()[1], "touch", 1, 5499);
+  expect(usePreferences.getState().baseFontSize).toBe(20);
+  await pointerPress(resetActions()[1], "touch", 1, 5500);
+  expect(usePreferences.getState().baseFontSize).toBe(DEFAULT_PREFERENCES.baseFontSize);
+});
+
 it.each(["compositionend", "blur"])("설정 검색 조합 중 Esc는 초점을 유지하고 %s 후에만 제목으로 이동한다", async end => {
   await mount("general");
   act(() => useWorkbenchStore.setState({ page: "settings" }));
@@ -777,6 +840,125 @@ it("Esc는 입력 칸에서 초점만 빼고(검색어 유지) 페이지 다른 
   // 페이지의 다른 곳에서 누른 Esc는 터미널로 돌아간다.
   expect(press(heading, "Escape")).toBe(true);
   expect(useWorkbenchStore.getState().page).toBe("terminal");
+});
+
+it("사용자 셸 삭제 확인이 열려 있으면 목록 밖의 Esc는 그 확인만 닫는다 — 초점과 입력은 그대로 두고, 확인이 없거나 패널이 가려지면 평소대로 동작한다", async () => {
+  const previous = useShellProfileStore.getState().custom;
+  useShellProfileStore.setState({ custom: [] });
+  try {
+    await mount("terminal");
+    act(() => useWorkbenchStore.setState({ page: "settings" }));
+    const [name, program] = container.querySelectorAll<HTMLInputElement>(".custom-shell-form input");
+    const type = (input: HTMLInputElement, text: string) => act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, text);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    type(name, "Dev");
+    type(program, "/bin/sh");
+    act(() => container.querySelector<HTMLButtonElement>(".custom-shell-form button")!.click());
+    // 줄의 첫 단추는 삭제·취소, 확인이 열려 있을 때만 둘째 단추(삭제 확인)가 있다.
+    const buttons = () => [...container.querySelectorAll<HTMLButtonElement>(".custom-shell-list button")];
+    const heading = container.querySelector<HTMLElement>("#settings-title")!;
+    const page = () => useWorkbenchStore.getState().page;
+
+    // 이름 입력란: 첫 Esc는 확인만 닫는다 — 초점도 쓰던 글자도 그대로다.
+    act(() => buttons()[0].click());
+    type(name, "Next");
+    name.focus();
+    expect(press(name, "Escape")).toBe(true);
+    expect(buttons()).toHaveLength(1);
+    expect(page()).toBe("settings");
+    expect(document.activeElement).toBe(name);
+    expect(name.value).toBe("Next");
+    expect(useShellProfileStore.getState().custom.map(profile => profile.label)).toEqual(["Dev"]);
+    // 확인이 닫힌 뒤의 Esc는 평소대로 칸에서 빠져나와 제목으로 간다.
+    expect(press(name, "Escape")).toBe(true);
+    expect(document.activeElement).toBe(heading);
+    expect(page()).toBe("settings");
+
+    // 입력란이 아닌 곳(제목): 확인이 열려 있으면 터미널로 돌아가지 않고 확인만 닫는다.
+    act(() => buttons()[0].click());
+    heading.focus();
+    expect(press(heading, "Escape")).toBe(true);
+    expect(buttons()).toHaveLength(1);
+    expect(page()).toBe("settings");
+    expect(document.activeElement).toBe(heading);
+
+    // 조합 중·누른 채 반복되는 Esc와 대화상자가 떠 있는 동안의 Esc는 확인도 건드리지 않는다.
+    act(() => buttons()[0].click());
+    expect(press(name, "Escape", { isComposing: true })).toBe(false);
+    expect(press(name, "Escape", { repeat: true })).toBe(false);
+    act(() => useWorkbenchStore.getState().openModal({ kind: "notice", message: "too large" }));
+    expect(press(heading, "Escape")).toBe(false);
+    act(() => useWorkbenchStore.setState({ modal: null }));
+    expect(buttons()).toHaveLength(2);
+
+    // 다른 그룹으로 옮겨 패널이 가려지면 보이지 않는 확인이 Esc를 가져가지 않는다 — 평소대로 터미널로 돌아간다.
+    await openGroup("general");
+    expect(buttons()).toHaveLength(2);
+    expect(press(heading, "Escape")).toBe(true);
+    expect(page()).toBe("terminal");
+  } finally {
+    useShellProfileStore.setState({ custom: previous });
+  }
+});
+
+it("실행 프로필 삭제 확인이 열려 있으면 목록 밖의 Esc는 그 확인만 닫는다 — 확인이 저절로 닫혔거나 패널이 가려지면 평소대로 터미널로 돌아간다", async () => {
+  vi.useFakeTimers();
+  try {
+    await mount("profiles");
+    act(() => useWorkbenchStore.setState({ page: "settings" }));
+    const rows = () => container.querySelectorAll(".profile-list-item").length;
+    const count = rows();
+    expect(count).toBeGreaterThan(0);
+    // 줄의 둘째 단추가 삭제다 — 확인을 기다리는 동안에만 Esc 표시가 붙는다.
+    const remove = container.querySelector<HTMLButtonElement>(".profile-list-item button + button")!;
+    const confirming = () => remove.getAttribute("aria-keyshortcuts") === "Escape";
+    const heading = container.querySelector<HTMLElement>("#settings-title")!;
+    const search = container.querySelector<HTMLInputElement>(".settings-search")!;
+    const create = [...container.querySelectorAll<HTMLButtonElement>(".profiles-panel .modal-actions button")]
+      .find(button => button.textContent === t("profile.new"))!;
+    const page = () => useWorkbenchStore.getState().page;
+
+    // 목록 밖 세 곳(같은 패널의 단추, 제목, 입력란): 첫 Esc는 확인만 닫고 초점은 그대로 둔다.
+    for (const outside of [create, heading, search]) {
+      act(() => remove.click());
+      expect(confirming()).toBe(true);
+      outside.focus();
+      expect(press(outside, "Escape", { repeat: true })).toBe(false);
+      expect(confirming()).toBe(true);
+      expect(press(outside, "Escape")).toBe(true);
+      expect(confirming()).toBe(false);
+      expect(page()).toBe("settings");
+      expect(document.activeElement).toBe(outside);
+      expect(rows()).toBe(count);
+    }
+    // 확인이 닫힌 뒤의 Esc는 평소대로: 입력란에서는 제목으로 나온다.
+    expect(press(search, "Escape")).toBe(true);
+    expect(document.activeElement).toBe(heading);
+    expect(page()).toBe("settings");
+
+    // 대화상자가 떠 있는 동안의 Esc는 확인도 건드리지 않고, 4초 뒤 저절로 닫힌 확인은 Esc를 가져가지 않는다.
+    act(() => remove.click());
+    act(() => useWorkbenchStore.getState().openModal({ kind: "notice", message: "too large" }));
+    expect(press(heading, "Escape")).toBe(false);
+    act(() => useWorkbenchStore.setState({ modal: null }));
+    expect(confirming()).toBe(true);
+    act(() => { vi.advanceTimersByTime(4_000); });
+    expect(confirming()).toBe(false);
+    expect(press(heading, "Escape")).toBe(true);
+    expect(page()).toBe("terminal");
+
+    // 다른 그룹으로 옮겨 패널이 가려지면 보이지 않는 확인도 Esc를 가져가지 않는다.
+    act(() => useWorkbenchStore.setState({ page: "settings" }));
+    act(() => remove.click());
+    await openGroup("general");
+    expect(confirming()).toBe(true);
+    expect(press(heading, "Escape")).toBe(true);
+    expect(page()).toBe("terminal");
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 it("대화상자가 떠 있는 동안의 Esc는 설정 페이지를 닫지 않는다 — 그 Esc는 대화상자 몫이다", async () => {

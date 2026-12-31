@@ -1803,10 +1803,12 @@ impl Engine {
                 PeerEvent::Eof => {
                     if !self.shared.is_terminal() {
                         // Clean exit without turn/completed is never success.
-                        self.fail(
-                            MissionErrorCode::ResultInvalid,
-                            "app-server exited 0 without turn/completed (E19)",
-                        );
+                        self.emit(AdapterEvent::ExitedWithoutResult {
+                            run_id: self.run_id.clone(),
+                            fencing_token: self.token,
+                            message: "app-server stream ended without turn/completed (E19)".into(),
+                        });
+                        self.shared.mark_terminal();
                     }
                     return;
                 }

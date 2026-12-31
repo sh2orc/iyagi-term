@@ -98,6 +98,7 @@
 
 .automation-form,
 .automation-side {
+  position: relative; /* 화면에 안 보이는 라벨이 문서를 늘려 초점 이동이 앱 전체를 밀어 올리지 않게 한다. */
   min-width: 0;
   min-height: 0;
   overflow: auto;
@@ -203,6 +204,15 @@
   color: var(--fg-muted);
   font-size: 12px;
   line-height: 1.5;
+}
+
+/* 저장 뒤 다시 작성 검토의 적용·취소 단추 — 카드의 다른 단추처럼 터치 영역을 넓힌다. */
+@media (any-pointer: coarse) {
+  .automation-safety-summary > details > button,
+  .automation-safety-summary > details + button {
+    min-width: 44px;
+    min-height: 44px;
+  }
 }
 
 .automation-goal-warning {
@@ -1065,6 +1075,36 @@
   .automation-picker-title {
     flex: 1 1 auto;
   }
+
+  /* 키보드로 고르는 줄은 폴더를 이름 아래에 끝까지 편다 — 줄의 title(마우스 툴팁)은 키보드로 볼 수 없다.
+     마우스로 누른 줄은 펴지 않는다(:focus-visible). 이름의 기준 폭을 0으로 두어 AI 표시가 다음 줄로 넘어가지 않게 한다. */
+  .automation-picker-item:has(:focus-visible) {
+    flex-wrap: wrap;
+    row-gap: 0;
+  }
+
+  .automation-picker-item:has(:focus-visible) .automation-picker-title {
+    flex-basis: 0;
+  }
+
+  .automation-picker-item:has(:focus-visible) .automation-picker-cwd {
+    display: block;
+    flex-basis: 100%;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    text-align: left;
+  }
+
+  /* 펴진 줄이 같은 행의 옆 줄을 늘려 그 이름을 움직이지 않게 한다. */
+  .automation-picker-group {
+    align-items: start;
+  }
+
+  /* 목록 맨 아래에서 초점을 받아도 펴진 폴더가 목록 안에 들어오게 한다.
+     shortcut: 폴더가 3줄을 넘으면 맨 아래 줄에서 끝이 잘린다(스크롤하면 보인다), 그런 경로가 흔하면 초점 때 줄 전체를 보이게 스크롤한다. */
+  .automation-picker-item input {
+    scroll-margin-bottom: 4em;
+  }
 }
 
 /* 규칙 목록. */
@@ -1588,6 +1628,24 @@
 .automation-history-row.change-failed .automation-history-change,
 .automation-history-row.change-held .automation-history-change,
 .automation-history-row.change-paused .automation-history-change {
+  color: var(--warn);
+}
+
+/* 주의할 기록은 색만으로 알리지 않는다 — 상태마다 다른 테두리 선은 색을 강제하는 고대비 화면에서도 남는다:
+   실패는 실선, 보류는 점선(기다림), 멈춤은 두 줄(‖), 미실행은 끊긴 선.
+   자리를 차지하지 않는 외곽선이다: 테두리와 안쪽 여백은 좁은 기록 칸에서 행을 한 줄 더 접는다. */
+.automation-history-change:is([data-status="failed"], [data-status="held"], [data-status="paused"], [data-status="not_run"]) {
+  border-radius: 3px;
+  outline: 1px solid currentColor;
+  outline-offset: 2px;
+}
+
+.automation-history-change[data-status="held"] { outline-style: dotted; outline-width: 2px; }
+.automation-history-change[data-status="paused"] { outline-style: double; outline-width: 3px; }
+
+/* 실행하지 못한 '지금 보내기'의 행은 `change-target_done`이라 위의 주의 색 규칙에 걸리지 않는다. */
+.automation-history-change[data-status="not_run"] {
+  outline-style: dashed;
   color: var(--warn);
 }
 
@@ -2656,6 +2714,15 @@
   overflow: hidden;
   text-overflow: ellipsis;
   overflow-wrap: normal;
+}
+
+/* 이름·상태·검토 배지는 남는 폭을 똑같이 나누고 짧은 것은 제 글 폭에서 멈춘다 — 길이에 비례해 함께 줄이면
+   320~390px 화면에서 이름 "docs"가 "d…"로, 긴 이름 옆의 "감시 중"이 "감…"로 잘렸다. 220px 이하는 위 규칙대로 줄을 바꾼다. */
+@container automation-side (width > 220px) {
+  .automation-side .automation-target.collapsed :is(.automation-target-name, .automation-phase, .automation-review-status) {
+    flex: 1 1 0;
+    max-width: max-content;
+  }
 }
 
 /* 예약(한 번): 펼치면 명령 전체를 아래 줄에 보인다. */

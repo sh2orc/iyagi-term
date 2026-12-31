@@ -82,6 +82,17 @@ fn b26_stale_telemetry_queues_new_launches_but_keeps_running_work() {
         "running work is unaffected: {mine}"
     );
 
+    // A host below 4 cores has one CPU slot: there the first must end for the second to start.
+    let one_slot = common::bystander_mode() != "managed";
+    if one_slot {
+        client
+            .request(
+                "workload.cancel",
+                json!({"request_id": common::uuid_v4(), "workload_id": first["workload_id"]}),
+            )
+            .expect("free the only CPU slot");
+    }
+
     // Once the 6 s telemetry tick lands a fresh sample, admission proceeds.
     let started = common::wait_workload_state(
         &mut client,
@@ -90,8 +101,10 @@ fn b26_stale_telemetry_queues_new_launches_but_keeps_running_work() {
         Duration::from_secs(8),
     );
     assert_eq!(started["state"], "RUNNING", "got {started}");
-    let mine = common::snapshot_workload(&mut client, &first["workload_id"]).expect("first");
-    assert_eq!(mine["state"], "RUNNING");
+    if !one_slot {
+        let mine = common::snapshot_workload(&mut client, &first["workload_id"]).expect("first");
+        assert_eq!(mine["state"], "RUNNING");
+    }
 
     // Cleanup.
     for id in [first["workload_id"].clone(), second["workload_id"].clone()] {

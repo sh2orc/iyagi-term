@@ -1,6 +1,6 @@
 import { expect, test, type Locator } from "@playwright/test";
 import type { MockDaemonClient } from "../../src/features/daemon/mockClient";
-import { prepare, seedAndOpen } from "./helpers";
+import { openTaskCards, prepare, seedAndOpen, tabTo } from "./helpers";
 
 async function expectVisibleFocus(target: Locator) {
   await expect(target).toBeFocused();
@@ -22,7 +22,7 @@ test("선행 작업으로 이동하면 카드 제목에 초점이 가고 실행 
       { kind: "task", value: { ...child, depends_on: [parent.id] } },
     ]);
   }, id);
-  await page.getByTestId("toggle-board").press("Enter");
+  await openTaskCards(page);
   const dependency = page.locator(".orchestration-deps button");
   await dependency.press("Enter");
   const title = page.locator(".orchestration-title").filter({ hasText: "작업 1" });
@@ -44,7 +44,7 @@ test("같은 제목의 대기 카드를 Tab으로 구분하고 계획 순서 변
     return tasks[1].id;
   }, { id, reverse });
   const second = await setOrder(false);
-  await page.getByTestId("toggle-board").press("Enter");
+  await openTaskCards(page);
   const titles = page.locator("[data-lane=waiting] .orchestration-title");
   await expect(titles).toHaveCount(2);
   const current = page.locator(`[data-board-task="${second}"] .orchestration-title`);
@@ -65,7 +65,7 @@ for (const finish of [false, true]) {
   test(`초점이 있는 카드의 ${finish ? "완료 후 열 이동" : "실행 중단 진행"} 상태를 안내한다`, async ({ page }) => {
     await prepare(page);
     const id = await seedAndOpen(page, { agents: 1 });
-    await page.getByTestId("toggle-board").press("Enter");
+    await openTaskCards(page);
     const title = page.locator(".orchestration-title");
     await title.focus();
     await expect(title).toHaveAccessibleDescription("실행 중");
@@ -93,7 +93,7 @@ for (const finish of [false, true]) {
 test("키보드로 카드 실행 관리를 열고 닫을 때 대상 이름과 포커스 표시가 유지된다", async ({ page }) => {
   await prepare(page);
   await seedAndOpen(page, { agents: 2 });
-  await page.getByTestId("toggle-board").press("Enter");
+  await openTaskCards(page);
   const card = page.locator("[data-board-task]").filter({ hasText: "실행 관리" }).first();
   const title = card.locator(".orchestration-title");
   const name = `실행 관리 · ${await title.innerText()}`;
@@ -119,12 +119,12 @@ test("키보드로 카드 실행 관리를 열고 닫을 때 대상 이름과 �
 test("실행 관리에서 중단 확인을 키보드로 닫거나 승인하면 해당 작업에 초점이 남는다", async ({ page }) => {
   await prepare(page);
   await seedAndOpen(page, { agents: 2 });
-  await page.getByTestId("toggle-board").press("Enter");
+  await openTaskCards(page);
   const name = "실행 관리 · 작업 1";
   await page.getByRole("button", { name, exact: true }).press("Enter");
   const panel = page.getByRole("region", { name, exact: true });
   const stop = panel.getByRole("button", { name: "이 할 일 실행 중단", exact: true });
-  await expect(panel.getByTestId("task-reassign")).toBeDisabled();
+  await expect(panel.getByText("실행을 멈춘 뒤 모델을 변경할 수 있습니다.")).toBeVisible();
   await page.keyboard.press("Tab");
   await page.keyboard.press("Tab");
   await expectVisibleFocus(stop);
@@ -164,22 +164,20 @@ for (const changeModel of [false, true]) {
       ]);
       return binding.id;
     }, id);
-    await page.getByTestId("toggle-board").press("Enter");
+    await openTaskCards(page);
     await page.getByRole("button", { name: "재시도 및 복구 옵션 보기 · 작업 1" }).press("Enter");
     const name = "실행 관리 · 작업 1";
     const panel = page.getByRole("region", { name });
     await expectVisibleFocus(panel.getByRole("heading", { name }));
-    await page.keyboard.press("Tab");
-    await page.keyboard.press("Tab");
-    await expectVisibleFocus(panel.getByRole("button", { name: "할 일 취소" }));
-    await page.keyboard.press("Tab");
-    if (changeModel) await page.keyboard.press("Tab");
+    const cancelTask = panel.getByRole("button", { name: "할 일 취소", exact: true });
+    await tabTo(page, cancelTask);
+    await expectVisibleFocus(cancelTask);
     const trigger = panel.getByRole("button", { name: action, exact: true });
+    await tabTo(page, trigger);
     await expectVisibleFocus(trigger);
     await page.keyboard.press("Space");
     if (changeModel) {
-      const picker = panel.getByRole("group", { name: "새 모델 선택" });
-      const model = picker.getByRole("button", { name: "대체 모델 · fixture" });
+      const model = panel.getByTestId("reassign-picker").getByRole("button", { name: /^Codex · 대체 모델 · fixture/ });
       await expect(model).toBeEnabled();
       await page.keyboard.press("Tab");
       await expectVisibleFocus(model);
@@ -189,6 +187,9 @@ for (const changeModel of [false, true]) {
       await expect(model).toBeEnabled();
       await page.keyboard.press("Tab");
       await expectVisibleFocus(model);
+      await page.keyboard.press("Enter");
+      const confirm = panel.getByTestId("confirm-model-retry");
+      await tabTo(page, confirm);
       await page.keyboard.press("Enter");
     }
     await expect(trigger).toBeHidden();
@@ -201,14 +202,13 @@ for (const changeModel of [false, true]) {
     if (changeModel) return;
 
     // 준비 상태에서는 재시도 없이 모델만 변경하거나 할 일을 취소할 수 있다.
-    const cancel = panel.getByRole("button", { name: "할 일 취소", exact: true });
-    await page.keyboard.press("Tab");
-    await page.keyboard.press("Tab");
+    const cancel = cancelTask;
+    await tabTo(page, cancel);
     await expectVisibleFocus(cancel);
     await page.keyboard.press("Tab");
     await expectVisibleFocus(panel.getByRole("button", { name: "모델 변경", exact: true }));
     await page.keyboard.press("Enter");
-    const choice = panel.getByRole("button", { name: "대체 모델 · fixture" });
+    const choice = panel.getByTestId("reassign-picker").getByRole("button", { name: /^Codex · 대체 모델 · fixture/ });
     await expect(choice).toBeEnabled();
     await page.keyboard.press("Tab");
     await expectVisibleFocus(choice);
@@ -223,8 +223,7 @@ for (const changeModel of [false, true]) {
       return useMissionStore.getState().tasks[taskId]?.binding_id;
     }, reassigned[0].id)).toBe(bindingId);
 
-    await page.keyboard.press("Tab");
-    await page.keyboard.press("Tab");
+    await tabTo(page, cancel);
     await expectVisibleFocus(cancel);
     await page.keyboard.press("Space");
     const dialog = panel.getByRole("alertdialog", { name: "할 일 취소 · 작업 1" });
@@ -245,9 +244,10 @@ test.describe("작은 화면 보드", () => {
       await prepare(page);
       await seedAndOpen(page, { agents: 2 });
       await page.setViewportSize({ width, height });
-      await page.getByTestId("toggle-board").press("Enter");
+      await openTaskCards(page);
       const board = page.locator(".orchestration-board");
-      const summary = board.locator(":scope > .orchestration-summary");
+      const list = board.locator(".board-task-list");
+      const summary = list.locator(".orchestration-summary");
       const search = summary.getByRole("searchbox");
       await expect(search).toBeVisible();
       expect(await board.evaluate(el => el.scrollWidth - el.clientWidth)).toBe(0);
@@ -259,10 +259,9 @@ test.describe("작은 화면 보드", () => {
       await page.keyboard.type("no-such-task");
       await page.keyboard.press("Tab");
       await expect(summary.getByRole("combobox")).toBeFocused();
-      const reset = board.locator(":scope > p button");
-      await page.keyboard.press("Tab");
-      await expect(reset).toBeFocused();
-      await expect(reset).toBeInViewport({ ratio: 1 });
+      const reset = list.locator(":scope > p button");
+      await tabTo(page, reset);
+      await expect(reset).toBeInViewport({ ratio: 0.99 });
       expect((await reset.boundingBox())!.height).toBeGreaterThanOrEqual(44);
       await reset.tap({ position: { x: 12, y: 40 } });
       await expect(search).toBeFocused();

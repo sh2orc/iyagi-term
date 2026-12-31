@@ -49,6 +49,9 @@ pub struct DaemonConfig {
     pub max_pending_inputs: usize,
     /// 연결당 미완료 `session.resize` 완료 상한(ipc.rs, 기본 64).
     pub max_pending_resizes: usize,
+    /// retention 스윕 주기를 줄이는 시험 전용 레버(`timing_ms.retention_sweep`, 1초 이상). 릴리스 빌드는
+    /// 이 값을 읽지 않는다. 없으면 제품 주기 그대로다(retention.rs: 시작 30초 뒤 처음, 그 뒤 1시간마다).
+    pub retention_sweep: Option<Duration>,
 }
 
 const MAX_GUARD_CPU_CORES: u32 = 1024;
@@ -114,6 +117,7 @@ impl DaemonConfig {
             auto_continue_probe_url: crate::auto_continue::PROBE_URL.to_string(),
             max_pending_inputs: 64,
             max_pending_resizes: 64,
+            retention_sweep: None,
         };
         if let Some(path) = std::env::var_os("IYAGI_TEST_CONFIG").map(PathBuf::from) {
             if let Ok(text) = std::fs::read_to_string(&path) {
@@ -301,6 +305,9 @@ struct TimingOverride {
     idle_daemon_exit: Option<u64>,
     stop_grace: Option<u64>,
     relief_release_interval: Option<u64>,
+    /// retention 스윕 주기(retention.rs) — 제품 주기(1시간)를 줄이는 시험 전용 레버. 스윕이 무엇을
+    /// 지울지는 바꾸지 않는다. `DaemonConfig`에만 산다.
+    retention_sweep: Option<u64>,
 }
 
 impl OverrideFile {
@@ -393,7 +400,16 @@ impl OverrideFile {
         if let Some(v) = self.limits.max_pending_resizes {
             d.max_pending_resizes = v.max(1) as usize;
         }
+        d.retention_sweep = test_sweep(self.timing_ms.retention_sweep, cfg!(debug_assertions));
     }
+}
+
+/// 시험용 retention 스윕 주기. 릴리스 빌드(`dev_build`가 거짓)는 읽지 않는다: 운영 데몬의 정리 주기는
+/// 환경 변수로 바뀌지 않는다. 스윕 루프는 1초씩 잔다: 그보다 짧은 주기는 쉬지 않고 도는 루프가 되므로
+/// 1초로 올린다.
+fn test_sweep(ms: Option<u64>, dev_build: bool) -> Option<Duration> {
+    ms.filter(|_| dev_build)
+        .map(|ms| Duration::from_millis(ms.max(1000)))
 }
 
 /// O1 feature gate (ticket O01): on in every build profile, so a release
@@ -440,6 +456,27 @@ mod tests {
             cpu.classify(0.0, 8),
             Some(term_contracts::metrics::PressureLevel::Warning)
         );
+    }
+
+    /// 시험은 retention 스윕을 기다리지 않게 주기를 줄인다. 설정이 없으면 제품 주기 그대로고, 1초 아래는
+    /// 1초로 올린다. 릴리스 빌드는 설정이 있어도 제품 주기 그대로다.
+    #[test]
+    fn retention_sweep_override_never_applies_to_release_builds() {
+        let _guard = ENV_MUTEX.lock().unwrap_or_else(|p| p.into_inner());
+        assert_eq!(DaemonConfig::load().retention_sweep, None);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("sweep.json");
+        std::fs::write(&path, r#"{"timing_ms":{"retention_sweep":250}}"#).expect("write");
+        std::env::set_var("IYAGI_TEST_CONFIG", &path);
+        let cfg = DaemonConfig::load();
+        std::env::remove_var("IYAGI_TEST_CONFIG");
+        let second = Some(Duration::from_secs(1));
+        assert_eq!(test_sweep(Some(250), true), second);
+        assert_eq!(test_sweep(Some(250), false), None);
+        // 이 시험 자체의 빌드: 설정 파일은 읽혔고, 주기는 개발 빌드에서만 바뀐다.
+        assert!(cfg.override_source.is_some());
+        let expected = if cfg!(debug_assertions) { second } else { None };
+        assert_eq!(cfg.retention_sweep, expected);
     }
 
     #[test]

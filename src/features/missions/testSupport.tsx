@@ -366,6 +366,8 @@ export function seedStore(entities: {
 /** 매 시험 전 상태를 되돌린다. happy-dom의 navigator는 en-US라 문구 단언이
  * ko 정본과 일치하도록 언어를 고정한다. */
 export function resetAllMissionState(): void {
+  // The create dialog opens on saved teams here. Tests of the CLI swarm remove this record.
+  globalThis.localStorage?.setItem("iyagi.missionCrew.v1", '{"templateId":null}');
   useI18nStore.setState({ language: "ko" });
   resetMissionStoreForTests();
   resetMissionUiStoreForTests();

@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Locator } from "@playwright/test";
 
 // 저장 이력이 없는 최소 크기 창에서 Windows용 모의 셸 4개를 표시한다.
 test.use({
@@ -6,6 +6,9 @@ test.use({
   userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
   viewport: { width: 640, height: 400 },
 });
+
+/** 터미널의 입력 요소. */
+const terminalInput = (scope: Locator): Locator => scope.getByRole("textbox", { name: "터미널 입력", exact: true });
 
 test("320px 화면에서 가로 스크롤 없이 시작 셸과 저장 옵션, 취소를 조작한다", async ({ page }) => {
   await page.goto("/");
@@ -219,11 +222,37 @@ test("첫 셸 시작 중과 실패 후에 선택한 셸을 표시하고 Enter로
   await expect(title).toHaveText("WSL — Ubuntu");
   await expect(error.getByRole("button", { name: "재시도" })).toBeFocused();
   await page.keyboard.press("Enter");
-  await expect(page.locator('.pane-body[data-phase="live"] .xterm-helper-textarea')).toBeFocused();
+  await expect(terminalInput(page.locator('.pane-body[data-phase="live"]'))).toBeFocused();
   await expect(title).toHaveText("WSL — Ubuntu");
   const attempts = await probe.evaluate(p => p.attempts);
   expect(attempts).toHaveLength(2);
   expect(attempts[1]).toEqual(attempts[0]);
+});
+
+test("첫 셸의 크기 변경 덮개가 화면을 복제해 둔 동안에도 터미널 입력은 하나로 잡히고 초점을 받는다", async ({ page }) => {
+  await page.goto("/");
+  await page.getByRole("dialog", { name: "시작 터미널 선택" }).getByRole("group").getByRole("button").first().press("Enter");
+  const live = page.locator('.pane-body[data-phase="live"]');
+  await expect(terminalInput(live)).toBeFocused();
+  // 덮개는 크기 변경이 적용될 때까지 떠 있다 — 응답을 붙잡아 그 구간에서 검사한다.
+  const release = await page.evaluateHandle(() => {
+    const client = window.__mockDaemon!.client;
+    const resize = client.sessionResize.bind(client);
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    client.sessionResize = async request => {
+      await held;
+      return resize(request);
+    };
+    return release;
+  });
+  await page.setViewportSize({ width: 800, height: 500 });
+  const cover = live.locator(".terminal-zoom-preview");
+  await expect(cover).toHaveCount(1);
+  await expect(live.locator(".xterm-helper-textarea")).toHaveCount(1);
+  await expect(terminalInput(live)).toBeFocused();
+  await release.evaluate(open => open());
+  await expect(cover).toHaveCount(0);
 });
 
 test("첫 실행에서 기본 셸 저장에 실패해도 선택한 셸을 열고 저장 실패를 알린다", async ({ page }) => {

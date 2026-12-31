@@ -26,7 +26,7 @@ test("화면을 바꾼 뒤 본문으로 건너뛰면 선택한 화면 이름이 
   const skip = page.getByRole("link", { name: "본문으로 건너뛰기" });
   const main = page.getByRole("main");
   const url = page.url();
-  for (const [pane, name] of [["board", "오케스트레이션"], ["lead", "Lead 대화"], ["result", "결과"]]) {
+  for (const [pane, name] of [["board", "팀 관제"], ["lead", "Lead 대화"], ["result", "결과"]]) {
     const toggle = page.getByTestId("toggle-" + pane);
     await toggle.press("Enter");
     await expect(toggle).toHaveAttribute("aria-pressed", "true");
@@ -60,10 +60,11 @@ test("검색하지 않고 미션 상세를 열어도 뒤로 가면 목록을 키
   await expect(heading).toBeVisible();
   await page.goBack();
   await expect(list).toBeVisible();
-  await expect(search).toBeFocused();
+  // 방금 본 작업의 카드에서 탐색을 이어 간다.
+  await expect(cards.last()).toBeFocused();
   await expect(search).toHaveValue("");
   await expect(cards).toHaveCount(2);
-  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("ArrowUp");
   await expect(cards.first()).toBeFocused();
   await page.goForward();
   await expect(list).toBeHidden();

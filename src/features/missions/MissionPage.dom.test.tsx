@@ -1791,6 +1791,9 @@ describe("기록 없음·연결 상태(05 §10)", () => {
       await flushAsync(4);
       const { container } = handle;
       click(query(container, "toggle-board"));
+      expect(query(container, "board-overview")?.getAttribute("aria-pressed")).toBe("true");
+      expect(container.querySelector(`[data-overview-seat="${task.id}"]`)?.getAttribute("data-tone")).toBe("waiting");
+      click(query(container, "board-detailed"));
       const lane = () => container.querySelector(`[data-board-task="${task.id}"]`)?.closest("[data-lane]")?.getAttribute("data-lane");
       expect(lane()).toBe("waiting");
       await act(async () => { await syncMissionFromHint(mission.id, "6"); });
@@ -1850,6 +1853,7 @@ describe("기록 없음·연결 상태(05 §10)", () => {
     try {
       await flushAsync(4);
       click(query(handle.container, "toggle-board"));
+      click(query(handle.container, "board-detailed"));
       const card = () => handle.container.querySelector(`[data-board-task="${task.id}"]`);
       expect(card()?.closest("[data-lane]")?.getAttribute("data-lane")).toBe("running");
       act(() => applyConnection("connected", 2));
@@ -3408,6 +3412,140 @@ describe("초안 시작·삭제", () => {
     expect(control.mock.calls.map(([params]) => params.action)).toEqual(["cancel", "archive", "unarchive"]);
     expect(daemon).toMatchObject({ state: "cancelled", archived_at: null });
     handle.unmount();
+  });
+});
+
+describe("본문 고정(04 §8)", () => {
+  const pinnedAt = "2026-09-13T03:00:00.000Z";
+  /** 요청을 반영하고 다음 동기화에서 돌려주는 데몬. */
+  function pinnable(patch: Partial<Mission>) {
+    const client = installMockClient({ resourceIntervalMs: 0 });
+    const mission = fakeMission({ state: "completed", phase: "done", revision: "5", ...patch });
+    seedStore({ missions: [mission] });
+    useMissionStore.setState({
+      sync: { [mission.id]: { atSeq: "1", revision: "5", loading: false, error: null, dirty: false, hintSeq: null } },
+    });
+    const daemon = { mission };
+    fakeSync(() => seedStore({ missions: [daemon.mission] }));
+    const control = vi.spyOn(client, "missionControl").mockImplementation(async ({ action }) => {
+      const revision = String(Number(daemon.mission.revision) + 1);
+      daemon.mission = { ...daemon.mission, revision, content_pinned_at: action === "pin" ? pinnedAt : null };
+      return { mission_id: mission.id, revision, event_seq: "9", entity_ids: [] };
+    });
+    const handle = renderUi(<MissionPage missionId={mission.id} />);
+    return { mission, daemon, control, handle, button: () => query(handle.container, "mission-pin") };
+  }
+
+  it.each([
+    ["completed", null], ["failed", null], ["cancelled", null], ["completed", pinnedAt],
+  ] as const)("끝난 작업(%s, 보관 %s)의 본문을 고정하고, 해제는 확인을 받은 뒤 보낸다", async (state, archived_at) => {
+    const { control, handle, button } = pinnable({ state, archived_at });
+    try {
+      expect(button()!.textContent).toBe("본문 고정");
+      expect(query(handle.container, "mission-content-pinned")).toBeNull();
+      button()!.focus();
+      click(button());
+      await flushAsync(6);
+      expect(control.mock.calls.map(([p]) => [p.action, p.expected_revision])).toEqual([["pin", "5"]]);
+      expect(query(handle.container, "mission-content-pinned")!.textContent).toBe("본문 고정됨");
+      expect(button()!.textContent).toBe("본문 고정 해제");
+
+      click(button());
+      const confirm = query(handle.container, "mission-unpin-confirm")!;
+      expect(document.getElementById(confirm.getAttribute("aria-describedby")!)!.textContent).toContain("되돌릴 수 없습니다");
+      expect(document.activeElement?.textContent).toBe(t("missions.common.cancel"));
+      click(document.activeElement);
+      expect(query(handle.container, "mission-unpin-confirm")).toBeNull();
+      expect(document.activeElement).toBe(button());
+      click(button());
+      act(() => { document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })); });
+      expect(query(handle.container, "mission-unpin-confirm")).toBeNull();
+      expect(document.activeElement).toBe(button());
+      expect(control).toHaveBeenCalledTimes(1);
+
+      click(button());
+      click(query(handle.container, "mission-unpin-ok"));
+      expect(document.activeElement).toBe(button());
+      await flushAsync(6);
+      expect(control.mock.calls.map(([p]) => [p.action, p.expected_revision])).toEqual([["pin", "5"], ["unpin", "6"]]);
+      expect(query(handle.container, "mission-content-pinned")).toBeNull();
+      expect(button()!.textContent).toBe("본문 고정");
+    } finally { handle.unmount(); }
+  });
+
+  it.each(["draft", "running", "paused", "stopping"] as const)("끝나지 않은 작업(%s)에는 고정 단추가 없다", state => {
+    const { handle, button } = pinnable({ state });
+    expect(button()).toBeNull();
+    handle.unmount();
+  });
+
+  it("응답이 오기 전에 다시 눌러도 한 번만 보낸다", async () => {
+    const { control, handle, button } = pinnable({});
+    try {
+      let finish!: () => void;
+      const applied = control.getMockImplementation()!;
+      control.mockImplementationOnce(async params => {
+        await new Promise<void>(resolve => { finish = resolve; });
+        return applied(params);
+      });
+      click(button());
+      expect(button()!.getAttribute("aria-disabled")).toBe("true");
+      expect(handle.container.textContent).toContain(t("missions.control.pinPending"));
+      click(button());
+      expect(control).toHaveBeenCalledTimes(1);
+      await act(async () => finish());
+      await flushAsync(6);
+      expect(control).toHaveBeenCalledTimes(1);
+      expect(query(handle.container, "mission-unpin-confirm")).toBeNull();
+      expect(query(handle.container, "mission-content-pinned")).not.toBeNull();
+    } finally { handle.unmount(); }
+  });
+
+  it("처리된 뒤 응답만 유실되면 오류 대신 고정된 상태를 보여 준다", async () => {
+    const { daemon, mission, control, handle } = pinnable({});
+    try {
+      control.mockImplementationOnce(async () => {
+        daemon.mission = { ...mission, revision: "6", content_pinned_at: pinnedAt };
+        throw new RpcClientError("DAEMON_UNAVAILABLE", "timeout");
+      });
+      click(query(handle.container, "mission-pin"));
+      await flushAsync(6);
+      expect(query(handle.container, "mission-control-error")).toBeNull();
+      expect(query(handle.container, "mission-content-pinned")).not.toBeNull();
+    } finally { handle.unmount(); }
+  });
+
+  it("실패하면 이유를 알리고, 해제 재시도는 다시 확인을 받는다", async () => {
+    const { control, handle, button } = pinnable({ content_pinned_at: pinnedAt });
+    try {
+      control.mockRejectedValueOnce(new RpcClientError("INTERNAL", "server error"));
+      click(button());
+      click(query(handle.container, "mission-unpin-ok"));
+      await flushAsync(6);
+      const error = query(handle.container, "mission-control-error")!;
+      expect(error.textContent).toContain(t("missions.control.unpinFailed"));
+      expect(query(handle.container, "mission-content-pinned")).not.toBeNull();
+      click(query(error, "mission-error-action"));
+      expect(control).toHaveBeenCalledTimes(1);
+      expect(query(handle.container, "mission-unpin-confirm")).not.toBeNull();
+    } finally { handle.unmount(); }
+  });
+
+  it.each([
+    ["INVALID_ARGUMENT", "params mismatch: unknown variant `pin`, expected one of `start`, `pause`, `resume`, `cancel`, `archive`, `unarchive`", "missions.control.pinUnsupported"],
+    ["CONTENT_EXPIRED", "the mission's content has already expired", "missions.error.code.contentExpired"],
+  ] as const)("고정할 수 없으면(%s) 고정했다고 표시하지 않고 원인을 알린다", async (code, message, key) => {
+    const { control, handle, button } = pinnable({});
+    try {
+      control.mockRejectedValueOnce(new RpcClientError(code, message));
+      click(button());
+      await flushAsync(6);
+      const error = query(handle.container, "mission-control-error")!;
+      expect(error.textContent).toContain(t("missions.control.pinFailed"));
+      expect(error.textContent).toContain(t(key));
+      expect(button()!.textContent).toBe("본문 고정");
+      expect(query(handle.container, "mission-content-pinned")).toBeNull();
+    } finally { handle.unmount(); }
   });
 });
 

@@ -19,7 +19,7 @@ export function newBatch(missions: Mission[], mode: "parallel" | "sequential"): 
 export function parseBatch(raw: string): Sequence | Parallel | null {
   let value: Sequence | Parallel;
   try { value = JSON.parse(raw); } catch { return null; }
-  if (!Array.isArray(value?.requests) || value.requests.length < 2) return null;
+  if (!Array.isArray(value?.requests) || !value.requests.length) return null;
   if (value.mode === "parallel") {
     if (value.through !== undefined) return null;
   } else if ((value.mode !== undefined && value.mode !== "sequential") ||

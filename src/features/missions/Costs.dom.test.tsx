@@ -112,7 +112,8 @@ it("모델의 예상 비용을 정수 micros로 저장하고 비우면 미확인
   const client=installMockClient();const save=vi.spyOn(client,"bindingSave");
   const ui=renderUi(<MissionSettings client={client}/>);await flushAsync();
   const field=(key:string)=>[...ui.container.querySelectorAll("label")].find(e=>e.firstChild?.textContent===t(key))!.querySelector("input,select") as HTMLInputElement;
-  setValue(field("missions.settings.label"),"Budget model");setValue(field("missions.settings.program"),"/fixture/codex");
+  setValue(field("missions.settings.label"),"Budget model");
+  setValue(field("missions.settings.program"),"/opt/homebrew/bin/codex");
   // 감지된 카탈로그 때문에 모델 칸은 select다 — 카탈로그에 없는 id는 '직접 입력'으로.
   setValue(field("missions.settings.model"),"__manual__");
   setValue(ui.container.querySelector(`input[aria-label="${t("missions.settings.modelCustomInput")}"]`)!,"test-model");

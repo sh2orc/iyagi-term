@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { AutomationChangedPayload as Entry } from "../../generated/AutomationChangedPayload";
 import type { DaemonClient } from "../daemon/client";
 import { maskEntry } from "./auditMask";
-import { isUnknownMethod } from "./automationStore";
+import { isNotRun, isUnknownMethod } from "./automationStore";
 
 type Client = Pick<DaemonClient, "automationHistoryPage">;
 type Archive = {
@@ -11,11 +11,13 @@ type Archive = {
   status: "loading" | "ready" | "pending" | "failed" | "legacy";
 };
 export const HISTORY_LIMIT = 1000;
-export const statuses = ["pending", "approved", "rejected", "fired", "failed", "undone", "held"] as const;
+export const statuses = ["pending", "approved", "rejected", "fired", "failed", "not_run", "undone", "held"] as const;
 
 export function historyStatus(e: Entry): string {
   if (e.change === "paused" && e.reason_code === "ai-approval") return "pending";
   if (e.change === "updated" && ["approved", "rejected", "undone"].includes(e.reason_code ?? "")) return e.reason_code!;
+  // 접수된 '지금 보내기'를 실행하지 못한 기록 — 터미널이 끝나지 않고 대상에서 빠진 때에도 `target_done`으로 온다.
+  if (e.change === "target_done" && isNotRun(e.reason_code)) return "not_run";
   return e.change;
 }
 

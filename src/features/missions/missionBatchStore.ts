@@ -2,6 +2,7 @@ import { create } from "zustand";
 import type { Mission } from "../../generated/Mission";
 import { getMissionClient, getMissionClientVersion, subscribeMissionClient } from "./clientAccess";
 import { StaleActionError } from "./errors";
+import { inFlightLimit } from "./inFlightLimit";
 import { BATCH_KEY, newBatch, parseBatch, replaceSequence, type Parallel, type Sequence } from "./missionBatchJournal";
 import { missionReadGuard, observeMissionConnection, useMissionConnectionStore } from "./missionConnection";
 import { isFinishedMissionState } from "./missionStatus";
@@ -444,13 +445,18 @@ function watchParallelRecovery(sequence: Parallel, raw: string, checking: Recove
 
 export function startMissionBatch(missions: Mission[], mode: BatchMode): void {
   const { batch, recovery } = useMissionBatch.getState();
-  if (batch || recovery || new Set(missions.map(m => m.id)).size !== missions.length || missions.length < 2) return;
+  if (batch || recovery || new Set(missions.map(m => m.id)).size !== missions.length || !missions.length) return;
   runBatch(missions, newBatch(missions, mode), null);
 }
 
 export function matchesQueuedDraft(queued: Pick<Mission, "revision">, latest: Mission | undefined, missing = false): boolean {
   return !missing && latest?.state === "draft" && !latest.archived_at && latest.revision === queued.revision;
 }
+
+// 데몬은 한 연결의 작업 요청을 차례로 처리하고, 시작 한 건은 Git을 여러 번 부른다(변경이 많은 저장소에서 건당
+// 0.35초쯤). 병렬 시작을 한꺼번에 보내면 그 연결의 다른 작업 요청이(0.1.50까지의 데몬에서는 터미널 입력도) 전부 끝날
+// 때까지 밀리고, 16건쯤부터는 뒤의 응답이 요청 제한 5초를 넘긴다. 데몬이 차례로 처리하므로 나눠 보내도 전체 시간은 같다.
+const PARALLEL_STARTS_IN_FLIGHT = 3;
 
 function runBatch(
   missions: Mission[], sequence: Sequence | Parallel, raw: string | null,
@@ -550,6 +556,7 @@ function runBatch(
     publish();
   }
 
+  const sendStart = inFlightLimit(PARALLEL_STARTS_IN_FLIGHT);
   const start = async (index: number) => {
     if (!active || interrupted || entries[index].status !== "waiting") return;
     const { mission, missing } = entries[index];
@@ -568,8 +575,12 @@ function runBatch(
         if (!save(JSON.stringify(sequence))) return;
       }
       set("sending");
-      const result = await client.missionControl({
-        request_id: sequence.requests[index].requestId, mission_id: mission.id, expected_revision: mission.revision, action: "start",
+      const result = await sendStart(() => {
+        // 차례를 기다리는 사이 연결이 끊기거나 묶음이 물러났으면 보내지 않는다(아래 catch가 조용히 끝낸다).
+        if (!active || interrupted) throw new StaleActionError();
+        return client.missionControl({
+          request_id: sequence.requests[index].requestId, mission_id: mission.id, expected_revision: mission.revision, action: "start",
+        });
       });
       if (!active || interrupted) return;
       set("sent");

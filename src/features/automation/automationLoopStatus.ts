@@ -6,7 +6,8 @@
  * 데몬이 한 줄 설명을 남긴 AI 실패(끝난 대상·지금 작성 중인 대상은 제외).
  */
 import type { AutomationRuleSnapshot } from "../../generated/AutomationRuleSnapshot";
-import { scheduledQuotaRetryAt, targetFailure } from "./automationSpec";
+import { translate } from "../../i18n";
+import { credentialFailureText, credentialStoreFailureInMessage, scheduledQuotaRetryAt, targetFailure } from "./automationSpec";
 
 /**
  * 규칙 실패(대상의 detail)로 오는 원인. 모르는 문구는 원문 그대로 보여 줄 수 있게 unknown.
@@ -17,6 +18,8 @@ import { scheduledQuotaRetryAt, targetFailure } from "./automationSpec";
  *   걸렀을 때, 사용자를 기다리자는 답, 전송 승인 증명.
  * - 취소("request cancelled"·"the automation target changed")는 `Failure::interrupted()`가 되고, 로컬
  *   한도로 미룬 호출은 detail 없는 미룸, 빈 답은 detail 없는 `ai-empty-reply`로 남는다.
+ * - 지시를 쓰기 전에 저장된 키를 키체인에서 못 읽으면 `key_read_failed`의 문장이 그대로 온다 — 끝에
+ *   `(credential_denied -25293)` 같은 꼬리표가 붙는다.
  * 연결 확인·모델 목록의 문장은 `providerFailureText.ts`가 따로 읽는다.
  */
 export type AutomationFailureCause =
@@ -36,6 +39,7 @@ export type AutomationFailureCause =
   | "invalid-instruction"
   | "hold"
   | "local-resources"
+  | "key-store"
   | "unknown";
 
 const CAUSES: Readonly<Record<string, AutomationFailureCause>> = {
@@ -77,11 +81,12 @@ const PATTERNS: ReadonlyArray<{ pattern: RegExp; cause: AutomationFailureCause; 
 export function automationFailureCause(detail: string | null | undefined): AutomationFailureCause {
   if (detail == null) return "unknown";
   const sentence = detail.trim();
-  return CAUSES[sentence] ?? PATTERNS.find(({ pattern }) => pattern.test(sentence))?.cause ?? "unknown";
+  return CAUSES[sentence] ?? PATTERNS.find(({ pattern }) => pattern.test(sentence))?.cause
+    ?? (credentialStoreFailureInMessage(sentence) ? "key-store" : "unknown");
 }
 
 /** 원인별 문구 — 상단 바 단추와 pane 배지가 같은 말을 쓴다. */
-const CAUSE_TEXT: Record<Exclude<AutomationFailureCause, "unknown">, { ko: string; en: string }> = {
+const CAUSE_TEXT: Record<Exclude<AutomationFailureCause, "unknown" | "key-store">, { ko: string; en: string }> = {
   timeout: { ko: "AI 응답 시간이 초과됐습니다", en: "The AI request timed out" },
   credentials: { ko: "AI 공급자 인증 정보를 확인하세요", en: "Check the AI provider credentials" },
   "rate-limit": { ko: "AI 공급자 호출 한도에 걸렸습니다", en: "The AI provider rate limit was reached" },
@@ -105,7 +110,9 @@ const CAUSE_TEXT: Record<Exclude<AutomationFailureCause, "unknown">, { ko: strin
 
 /** 실패 원인 문구. unknown이면 null — 호출자가 데몬의 원문을 보인다. */
 export function automationFailureCauseText(cause: AutomationFailureCause, language: "ko" | "en"): string | null {
-  return cause === "unknown" ? null : CAUSE_TEXT[cause][language];
+  if (cause === "unknown") return null;
+  // 키체인 실패는 연결 확인 화면과 같은 사전 문장을 쓴다.
+  return cause === "key-store" ? translate(language, "automation.ai.storeError.read") : CAUSE_TEXT[cause][language];
 }
 
 /**
@@ -117,6 +124,9 @@ export function automationFailureText(detail: string | null | undefined, languag
   const text = automationFailureCauseText(cause, language);
   if (!text || !detail) return text;
   const sentence = detail.trim();
+  // 키체인이 거절한 방식마다 할 일이 다르다 — 연결 확인 화면처럼 원인·할 일·OS 상태 코드까지 싣는다.
+  const store = credentialStoreFailureInMessage(sentence);
+  if (store) return credentialFailureText("read", store, (key, params) => translate(language, key, params));
   for (const { pattern, cause: wanted, text: template } of PATTERNS) {
     if (wanted !== cause) continue;
     const match = pattern.exec(sentence);

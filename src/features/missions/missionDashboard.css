@@ -52,6 +52,28 @@
   align-items: stretch;
 }
 .fleet-metrics[data-simple] .mission-list-filter { flex: 1 1 6em; }
+/* 탭에서는 검색과 기본 집계를 한 줄에 두고 확장한 필터만 다음 줄을 쓴다. */
+.mission-fleet-page .mission-list-dialog[data-fleet] .fleet-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  min-width: 0;
+  gap: 4px;
+}
+.mission-fleet-page .fleet-metrics:not([data-simple]) { flex-basis: 100%; }
+.mission-fleet-page .mission-list-dialog[data-fleet] .fleet-metrics button {
+  flex: 0 1 auto;
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 9px;
+  min-height: 32px;
+  font-size: 12px;
+  border-radius: 6px;
+}
+.mission-fleet-page .fleet-metrics button .mission-list-count {
+  font-size: 14px;
+  line-height: 1.2;
+}
 .mission-list-dialog[data-fleet] .fleet-metrics .fleet-tools-toggle {
   justify-content: center;
   padding: 5px 10px;
@@ -107,6 +129,27 @@
 }
 .mission-map-layout { align-items: start; grid-template-columns: minmax(0, 1fr); }
 .mission-map-content { min-width: 0; }
+.mission-fleet-page .mission-list-dialog[data-fleet] .mission-map {
+  padding: 0;
+  background: none;
+  border: 0;
+}
+.mission-fleet-page .mission-map > header {
+  gap: 6px 10px;
+  margin-bottom: 4px;
+}
+.mission-fleet-page .mission-map > header > .muted {
+  flex: 1 1 0;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+@media (min-width: 900px) {
+  .mission-fleet-page .mission-map > .mission-map-layout :is(.fleet-spaces, .fleet-cards, .fleet-inspector) {
+    max-height: max(290px, calc(100vh - 250px));
+  }
+}
 .fleet-cards {
   grid-template-columns: repeat(auto-fill, minmax(min(100%, 249px), 1fr));
   gap: 10px;
@@ -428,6 +471,7 @@
   text-align: center;
 }
 .fleet-inspector-actions button { min-height: 36px; white-space: normal; }
+.fleet-inspector-actions [data-open-result] { grid-column: 1 / -1; }
 .fleet-continue { display: flex; flex-wrap: wrap; gap: 6px; }
 .fleet-continue button { flex: 1 1 auto; min-height: 36px; white-space: normal; overflow-wrap: anywhere; }
 .fleet-continue :is(small, [role="status"]) { flex-basis: 100%; line-height: 1.5; }
@@ -521,6 +565,8 @@
   color: var(--accent);
   border-color: var(--accent);
 }
+.fleet-control-note { flex: 1 0 100%; margin: 0; font-size: 12px; color: var(--fg-muted); }
+.fleet-control-note[data-failed] { padding-inline-start: 8px; border-inline-start: 3px solid var(--danger); color: var(--fg); }
 .fleet-report {
   flex: 1 0 100%;
   padding: 8px 12px;
@@ -880,6 +926,22 @@ button:focus-visible .fleet-now bdi { white-space: normal; }
 }
 .fleet-camera { margin: 0 0 8px; }
 .fleet-camera:empty { display: none; }
+.fleet-space-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  margin-bottom: 4px;
+}
+.fleet-space-tools > * { min-width: 0; max-width: 100%; }
+.fleet-space-tools .fleet-saved-views { margin: 0; }
+.fleet-space-tools .fleet-saved-views:has(.fleet-view-tabs) { flex: 1 1 26rem; }
+.fleet-space-tools .fleet-zones { flex: 1 1 24rem; padding-block: 0; }
+.fleet-space-tools .fleet-camera { margin: 0; margin-inline-start: auto; }
+.fleet-space-tools .fleet-saved-views:has(.fleet-view-editor, .fleet-view-finder),
+.fleet-space-tools .fleet-camera:has(.fleet-attention-list, .fleet-attention-steps, .fleet-attention-return) {
+  flex-basis: 100%;
+}
 .fleet-attention-return, .fleet-attention-steps {
   display: flex;
   flex-wrap: wrap;
@@ -1542,12 +1604,16 @@ button:focus-visible .fleet-now bdi { white-space: normal; }
 .fleet-receipt { flex-wrap: wrap; }
 .fleet-receipt button { font-size: 12px; min-height: 32px; }
 .fleet-spaces {
+  /* 숨긴 이름표가 이 스크롤 영역 밖 문서까지 늘리면 초점 이동 때 앱 전체가 밀린다. */
+  position: relative;
+  --room-width: calc(clamp(280px, 20vw, 330px) * var(--room-scale));
+  --room-height: calc(var(--room-width) * .66);
   max-height: 56vh;
   overflow: auto;
   padding: 2px;
   display: grid;
   gap: 12px;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, max(330px, var(--room-width))), 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, max(330px, var(--room-width) + 24px)), 1fr));
 }
 .fleet-spaces > :not(.fleet-zone), .fleet-zone:has(.fleet-room-card + .fleet-room-card) { grid-column: 1 / -1; }
 .fleet-zone {
@@ -1562,8 +1628,8 @@ button:focus-visible .fleet-now bdi { white-space: normal; }
   box-shadow: inset 0 -5px #101a2e;
 }
 .fleet-zone-sign {
-  min-height: 54px;
-  padding: 8px 12px;
+  min-height: 44px;
+  padding: 5px 12px;
   color: #f4f7ff;
   border-radius: 14px 14px 0 0;
   background: linear-gradient(90deg, #111a35f5, #18294bc9 50%, #17264138),
@@ -1586,7 +1652,8 @@ button:focus-visible .fleet-now bdi { white-space: normal; }
   padding: 12px 12px 16px;
   flex: 1;
   gap: 12px;
-  grid-template-columns: repeat(auto-fit, minmax(min(var(--room-width),100%),1fr));
+  /* 빈 열도 유지해 같은 배율의 모든 프로젝트에 같은 폭의 방을 배치한다. */
+  grid-template-columns: repeat(auto-fill, minmax(min(var(--room-width), 100%), 1fr));
 }
 .fleet-room-card {
   container-type: inline-size;
@@ -1634,7 +1701,20 @@ button:focus-visible .fleet-now bdi { white-space: normal; }
 .fleet-rooms button[data-tone="attention"] { --signal: #ffba91; }
 .fleet-rooms button[data-tone="running"] { --signal: #67efd0; }
 .fleet-rooms button[data-tone="completed"] { --signal: #b8df93; }
+.fleet-rooms [data-space-id] .fleet-room-summary {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 5px;
+  color: var(--fg);
+}
 .fleet-rooms [data-space-id] strong { font-size: 14px; }
+.fleet-rooms :where([data-space-id]:not([aria-expanded=true], :focus-visible)) :is(.fleet-room-summary > strong, .fleet-room-roles) {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
 .fleet-rooms [data-space-id] .fleet-room-status {
   display: flex;
   align-items: baseline;
@@ -1851,8 +1931,10 @@ button:focus-visible .fleet-now bdi { white-space: normal; }
 .fleet-rooms button small { color: var(--fg-muted); font-size: 11px; }
 .fleet-rooms button .fleet-room {
   display: block;
+  flex: none;
   width: 100%;
-  height: var(--room-height);
+  height: auto;
+  max-height: var(--room-height);
   color: var(--signal);
   background: radial-gradient(ellipse at 50% 75%, #627ab235, transparent 75%);
 }
@@ -1862,16 +1944,6 @@ button:focus-visible .fleet-now bdi { white-space: normal; }
   clip-path: inset(100%);
 }
 .fleet-spaces[data-compact] [data-space-id] { gap: 3px; padding: 7px; }
-@container (min-width: 500px) {
-  .fleet-rooms [data-space-id] {
-    display: grid;
-    grid-template-columns: minmax(0, 43%) minmax(0, 1fr);
-    column-gap: 14px;
-    align-content: center;
-  }
-  .fleet-rooms [data-space-id] > :not(.fleet-room) { grid-column: 2; }
-  .fleet-rooms button .fleet-room { grid-area: 1 / 1 / span 12 / 2; align-self: center; }
-}
 @media (prefers-reduced-motion: no-preference) {
   .fleet-room [data-typing] .office-head { animation: fleet-room-nod 2.8s steps(2, end) infinite; }
   .fleet-room [data-typing] .office-hands { animation: fleet-room-type .5s steps(2, jump-none) infinite alternate; }

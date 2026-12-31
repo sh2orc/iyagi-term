@@ -4,7 +4,7 @@ import type { Run } from "../../generated/Run";
 import type { Task } from "../../generated/Task";
 import { useI18n } from "../../i18n";
 import { roleLabel, runModelText, runStateLabel, runtimeNames } from "./labels";
-import { STALLED_MS, closedProcessAt, useLivenessNow } from "./lastOutput";
+import { STALLED_MS, closedProcessAt, resultSaveStatus, useLivenessNow } from "./lastOutput";
 import { officeAssignment } from "./officeAssignment";
 import { ownedExec, runHoldsExecutionSlot, runUserAttested } from "./runReconciliation";
 import { LIVE_RUN_STATES, runReportLabelKey, selectMissionRuns, selectPrimaryRun } from "./selectors";
@@ -14,16 +14,16 @@ export function ProcessStatus({ run, disconnected }: { run: Run; disconnected: b
   const { t } = useI18n();
   const exec = useMissionStore(s => ownedExec(s.execs, run));
   // 프로세스는 끝났는데 실행이 아직 "실행 중"인 구간: 1분이 넘으면 저장이 걸린 것이므로 달리 말한다.
-  const closing = exec?.state === "exited" && run.state === "running";
+  const closing = !disconnected && exec?.state === "exited" && run.state === "running";
   const now = useLivenessNow(closing);
-  const stalled = now - closedProcessAt(run, exec) >= STALLED_MS;
+  const saving = resultSaveStatus(closing ? closedProcessAt(run, exec) : null, now);
   if (runUserAttested(run)) return <span>{t("missions.attest.label")}</span>;
   if (disconnected && exec?.state !== "exited") return <span>{t("missions.disconnected")}</span>;
   return <span className="mission-process-status">
     {t(exec ? `missions.process.${exec.state}` : "missions.process.untracked")}
     {exec?.identity && ` · PID ${exec.identity.pid}`}
     {exec?.state === "exited" && exec.exit_code != null && ` · ${t("missions.process.exitCode", { code: exec.exit_code })}`}
-    {closing && ` · ${t(stalled ? "missions.process.resultStalled" : "missions.process.savingResult")}`}
+    {saving && ` · ${t(saving)}`}
   </span>;
 }
 

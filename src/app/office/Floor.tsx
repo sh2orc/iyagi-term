@@ -1,4 +1,4 @@
-import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode, type TouchEvent } from "react";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode, type TouchEvent } from "react";
 import { useI18n } from "../../i18n";
 import { matchesModelTerm, matchesTaskWords, matchingTaskPath, previewEditPaths } from "../../features/missions/labels";
 import { MoreEditPaths } from "../../features/missions/MoreEditPaths";
@@ -23,7 +23,8 @@ function touchPair({ touches, currentTarget }: TouchEvent<HTMLDivElement>) {
 }
 
 export function Floor({ seats, current, select, mission = false, following, conversation, prepareInstruction, chooseModel, request, openNotes, noteSender,
-  nextNote, notePreview, previewRecipient, nextDraft }: {
+  nextNote, notePreview, previewRecipient, nextDraft, quickHost }: {
+  quickHost?: (node: HTMLDivElement | null) => void;
   seats: Seat[]; current: string; select: (id: string) => void; mission?: boolean; following?: boolean;
   openNotes?: (taskId: string, runId: string) => void;
   noteSender?: VisibleNoteSender | null;
@@ -107,6 +108,8 @@ export function Floor({ seats, current, select, mission = false, following, conv
   // Balance short rows so six seats form two rows of three instead of four plus two.
   const columns = compact ? 1 : Math.ceil(seats.length / Math.ceil(seats.length / capacity));
   const size = Math.round(Math.min(264, Math.max(152, (width - 16) / columns)) * zoom / 100);
+  // 좌석과 이름표는 그대로 두고, 봇과 책상 그림만 기본 배율에서 최대 176px로 제한한다.
+  const figureWidth = Math.round(Math.min(size * .84, 176 * zoom / 100));
   const rows = Math.ceil(seats.length / columns);
   // Fit two complete rows below the skyline at default zoom. The skyline,
   // border and gutters use 97px. Shorter viewports can scroll past the fold.
@@ -307,7 +310,7 @@ export function Floor({ seats, current, select, mission = false, following, conv
     const x = (i: number) => (i % columns + .5) * size;
     const y = (i: number) => Math.floor(i / columns) * height + height * (note ? .31 : .38);
     const dx = Math.sign(x(to) - x(from)) || (to % columns === 0 ? -1 : 1);
-    const edge = size * .29;
+    const edge = figureWidth * .32;
     const start = x(from) + dx * edge;
     const end = x(to) - dx * edge;
     // Route longer connections through the aisles, clear of intervening labels.
@@ -486,7 +489,10 @@ export function Floor({ seats, current, select, mission = false, following, conv
           aria-describedby={helpId} onKeyDown={navigate}
           onFocusCapture={event => { focusedDesk.current = event.target; }}
           onBlurCapture={event => { if (event.relatedTarget) focusedDesk.current = null; }}
-          style={compact ? undefined : { width: columns * size, gridTemplateColumns: `repeat(${columns}, 1fr)`, gridAutoRows: height }}>
+          style={compact ? undefined : {
+            width: columns * size, gridTemplateColumns: `repeat(${columns}, 1fr)`, gridAutoRows: height,
+            "--office-figure-width": `${figureWidth}px`,
+          } as CSSProperties}>
           {!compact && <svg className="office-wires" width={columns * size} height={rows * height} aria-hidden="true">
             <defs>
               <marker id="office-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto">
@@ -518,6 +524,7 @@ export function Floor({ seats, current, select, mission = false, following, conv
     <span className="office-key-help" id={helpId}>{t("missions.office.keys")}</span>
     <span className="office-state-notice" role="status">{stateNotice}</span>
     <div className="office-camera">
+      {quickHost && <div ref={quickHost} className="office-quick-host" />}
       {!compact && <>
       <button type="button" aria-label={t("missions.office.out")} aria-disabled={zoom <= MIN_ZOOM}
         onClick={() => setZoom(value => Math.max(MIN_ZOOM, value - ZOOM_STEP))}>−</button>

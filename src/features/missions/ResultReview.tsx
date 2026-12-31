@@ -45,7 +45,7 @@ import {
   taskStatusDisplay,
   verificationStatusLabelKey,
 } from "./labels";
-import { newRequestId, useArtifactText } from "./viewUtils";
+import { isInternalIntegration, newRequestId, useArtifactText } from "./viewUtils";
 import { discardArtifactText } from "./bodyCache";
 import { ReviewReport, useReviewEvidence } from "./ReviewEvidence";
 import { UsageSummary } from "./UsageSummary";
@@ -200,6 +200,9 @@ export function ResultReview(props: ResultReviewProps): JSX.Element {
   const review = useReviewEvidence(mission, candidate, tasks, runs);
   const reviewed = review.match;
   const tasksById = useMemo(() => new Map(tasks.map((task) => [task.id, task])), [tasks]);
+  // 통합 할 일의 실행이 결과의 출처에 들어가는 것은 Integrator가 충돌을 해결했을 때뿐이다. 충돌 없는 통합은 구현 실행만 남긴다.
+  const conflictTask = useMemo(() => candidate && tasks.find(task => isInternalIntegration(task) &&
+    runs.some(run => run.task_id === task.id && candidate.source_run_ids.includes(run.id))), [candidate, tasks, runs]);
 
   // accept binding: 이 화면이 확인하기 시작한 candidate(05 §9).
   const boundCandidateIdRef = useRef<string | null>(candidateId);
@@ -322,6 +325,7 @@ export function ResultReview(props: ResultReviewProps): JSX.Element {
       case "observed_not_acknowledged":
         return t("missions.result.issue.observedUnacknowledged", { command: commandName(issue.commandId) });
       case "review_incomplete":
+        if (review.expired) return t("missions.error.code.contentExpired");
         if (review.status === "failed" || review.status === "loading" || review.status === "other") {
           return t(`missions.flow.reviewEvidence.${review.status}`);
         }
@@ -382,7 +386,7 @@ export function ResultReview(props: ResultReviewProps): JSX.Element {
         return { label: t("missions.result.showConfirmations"), run: () => reveal(`ack-verification:${issue.verificationId}`) };
       case "review_incomplete":
         if (review.status === "loading") return null;
-        if (review.status === "failed") return { label: t("missions.common.retry"), run: () => {
+        if (review.status === "failed" && !review.expired) return { label: t("missions.common.retry"), run: () => {
           checklistRef.current?.querySelector<HTMLElement>('[data-anchor="checklist:review"]')?.focus();
           review.retry();
         }};
@@ -694,6 +698,16 @@ export function ResultReview(props: ResultReviewProps): JSX.Element {
           <p className="mission-experimental-warning" data-testid="result-experimental-warning">
             <span aria-hidden="true">⚠ </span>
             {t("missions.experimentalRun.resultWarning")}
+          </p>
+        ) : null}
+
+        {conflictTask ? (
+          <p className="result-review-conflict" data-testid="result-conflict-resolved">
+            <span className="result-review-glyph" aria-hidden="true">✓</span>{" "}
+            {t("missions.integration.resolved")}
+            {props.onOpenTask ? <>{" "}<button type="button" className="link" onClick={() => props.onOpenTask?.(conflictTask.id)}>
+              {t("missions.result.openTask")}
+            </button></> : null}
           </p>
         ) : null}
 
@@ -1155,6 +1169,9 @@ function CandidateFileList(props: { candidate: Candidate; onRetry: () => void })
     </li>
   ), [changeLabel]);
   const commit = props.candidate.commit_oid.slice(0, 10);
+  if (manifest.expired) {
+    return <p className="muted" role="status" data-testid="result-diff-summary">{t("missions.error.code.contentExpired")}</p>;
+  }
   if (manifest.error || (manifest.text !== null && unreadable)) {
     return (
       <>
@@ -1205,9 +1222,10 @@ function VerificationItem(props: { verification: Verification; task: Task | null
   const [attempt, setAttempt] = useState(0);
   const snapshot = useArtifactText(task ? null : verification.command_snapshot_ref, attempt);
   const command = !task && snapshot.text !== null ? parseCommandSnapshot(snapshot.text) : null;
-  const nameError = !task && (snapshot.error || (snapshot.text !== null && !command));
+  const nameError = !task && !snapshot.expired && (snapshot.error || (snapshot.text !== null && !command));
   const name = task
     ? verifyCommandTitle(task.title)
+    : snapshot.expired ? <span role="status">{t("missions.error.code.contentExpired")}</span>
     : nameError ? <span role="alert">{t("missions.result.verificationNameError")}</span>
     : snapshot.text === null ? <span role="status">{t("missions.result.verificationNameLoading")}</span>
     : command?.title ?? t("missions.result.verificationUnnamed");
@@ -1258,7 +1276,8 @@ function VerificationLog(props: { logRef: ArtifactRef }): JSX.Element {
 
 function VerificationLogBody(props: { logRef: ArtifactRef; onRetry: () => void }): JSX.Element {
   const { t } = useI18n();
-  const { excerpt, error } = useArtifactExcerpt(props.logRef);
+  const { excerpt, error, expired } = useArtifactExcerpt(props.logRef);
+  if (expired) return <p className="muted" role="status">{t("missions.error.code.contentExpired")}</p>;
   if (error) return (
     <>
       <p className="mission-area-error" role="alert">{t("missions.result.logError")}</p>

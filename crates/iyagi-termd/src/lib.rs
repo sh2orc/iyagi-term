@@ -199,6 +199,7 @@ impl Daemon {
             term_platform::telemetry::physical_memory_total_bytes(),
         );
         let guard_policy_default = guard_policy.clone();
+        let (shutdown_tx, _) = tokio::sync::watch::channel(false);
         // O1 mission service: only while the feature gate advertises it
         // (O01). The gate off means no mission RPC state exists at all.
         let missions = config.missions_enabled.then(|| {
@@ -210,6 +211,7 @@ impl Daemon {
                         paths.missions_dir(),
                     ),
                 )
+                .with_shutdown(shutdown_tx.subscribe())
                 .with_daemon_id(
                     term_contracts::mission::types::Id::parse(&daemon_id).expect("daemon UUID"),
                 )
@@ -229,8 +231,6 @@ impl Daemon {
                 Err(error) => tracing::warn!(%error, "mission outbox recovery scan failed"),
             }
         }
-        let (shutdown_tx, _) = tokio::sync::watch::channel(false);
-
         // 관측 게이트웨이: 수신은 run()에서 시작하고 상태는 여기서 산다.
         // 바인드 실패는 기능 침묵(라우팅 불가)일 뿐 기동 실패가 아니다.
         let gateway = Arc::new(crate::gateway::Gateway::new(paths.root().to_path_buf()));

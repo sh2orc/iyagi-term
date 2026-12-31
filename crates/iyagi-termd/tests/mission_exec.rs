@@ -523,7 +523,6 @@ async fn e11_stale_fencing_token_late_events_are_counted_and_dropped() {
         adapter.interrupt(&run_id),
         iyagi_termd_lib::agent_runtime::CancelReceipt::Accepted
     ));
-    clock.advance_to(100);
 
     // Usage + Result still arrive from the engine carrying token 1: they
     // are counted and dropped; no state change is visible through the
@@ -535,6 +534,9 @@ async fn e11_stale_fencing_token_late_events_are_counted_and_dropped() {
         {
             break;
         }
+        // The engine reads the clock when it reaches its delay, which may be after
+        // the first step here: keep the time moving until it is through.
+        clock.advance_to(iyagi_termd_lib::agent_runtime::fake::FakeClock::now_ms(&*clock) + 100);
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert_eq!(

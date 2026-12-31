@@ -581,7 +581,9 @@ test("좁은 화면에서 합계 한도를 넘긴 수정 칸으로 돌아가 다
   const form = await openFields(page, true);
   const preview = form.getByRole("button", { name: "선택 검증" });
   const apply = form.getByRole("button", { name: /^선택 적용(?: ·|$)/ });
-  const first = "가".repeat(1000);
+  // 검토 본문 한도는 32KiB다(JSON 인코딩 바이트: UTF-8 + 따옴표 2 + 줄바꿈마다 1 더).
+  // 3 × (10588 + 334) + 4 = 32770으로 2바이트 넘기고, 한 글자(3바이트)를 빼면 32767로 한도 안이다.
+  const first = "가".repeat(10588);
   await form.getByLabel("1번 입력 처리").selectOption("edit");
   await form.getByLabel("1번 입력 수정").fill(first);
   await form.getByLabel("2번 입력 처리").selectOption("reject");
@@ -590,8 +592,8 @@ test("좁은 화면에서 합계 한도를 넘긴 수정 칸으로 돌아가 다
   await edit.fill("나".repeat(334));
   await preview.press("Enter");
   const jump = form.getByRole("button", { name: "3번 입력으로 이동" });
-  await expect(form.getByRole("alert")).toContainText("4003/4000바이트");
-  await expect(jump).toHaveAccessibleDescription(/3바이트 이상 줄이세요/);
+  await expect(form.getByRole("alert")).toContainText("32770/32768바이트");
+  await expect(jump).toHaveAccessibleDescription(/2바이트 이상 줄이세요/);
   await expect(apply).toBeDisabled();
   await jump.press("Enter");
   await expect(edit).toBeFocused();
@@ -600,7 +602,7 @@ test("좁은 화면에서 합계 한도를 넘긴 수정 칸으로 돌아가 다
   await expect(header).toBeInViewport({ ratio: 1 });
   expect(await edit.evaluate(el => el.getBoundingClientRect().top))
     .toBeGreaterThanOrEqual(await header.evaluate(el => el.getBoundingClientRect().bottom));
-  await expect(edit).toHaveAccessibleDescription(/4003\/4000바이트/);
+  await expect(edit).toHaveAccessibleDescription(/32770\/32768바이트/);
   await expect(edit).toHaveAttribute("aria-invalid", "true");
   await edit.fill("나".repeat(333));
   await expect(jump).toHaveCount(0);
@@ -635,7 +637,8 @@ test("민감값은 숨기고 형식·교차 규칙 오류는 검증 후 수정�
   await expect(reset).toHaveAccessibleDescription(/민감한 값/);
   await reset.press("Enter");
   await expect(input).toBeFocused();
-  for (const [text, hint] of [["a\nb", "줄바꿈"], ["finished", "중지 문구"], ["가".repeat(1334), "4,000바이트"]]) {
+  // 한 줄 한도도 32KiB다 — "가" 10,922자는 따옴표까지 꼭 32,768바이트이고 10,923자부터 넘는다.
+  for (const [text, hint] of [["a\nb", "줄바꿈"], ["finished", "중지 문구"], ["가".repeat(10923), "32KiB"]]) {
     await input.fill(text);
     await validate.press("Enter");
     await expect(form.getByRole("alert")).toContainText(hint);
@@ -847,6 +850,96 @@ test("검색으로 카드를 다시 열어도 적용과 복원 중에는 중복 
   const history = await page.evaluate(async () => (await window.__mockDaemon!.client.automationList()).history);
   expect(history.filter(event => event.reason_code?.startsWith("fields-")).map(event => event.reason_code))
     .toEqual(["fields-undone", "fields-applied"]);
+});
+
+// 적용 요청을 붙잡아 둔 채 카드를 검색으로 숨기고, 다시 보이기와 응답을 한 작업(task) 안에서 처리한다.
+// 개발 서버(StrictMode)에서 다시 마운트된 검토 칸은 편집 상태 갱신 하나를 다음 작업으로 미룬다. 카드는 입력
+// 이벤트 안에서 다시 그려지고 응답 처리는 마이크로태스크로 이어지므로, 응답이 늘 그 갱신보다 먼저 도착한다.
+async function answerRightAfterReshow(page: Page, replaced: boolean) {
+  const form = await openFields(page, false);
+  await form.getByLabel("1번 입력 처리").selectOption("edit");
+  await form.getByLabel("1번 입력 수정").fill("직접 수정");
+  await form.getByLabel("2번 입력 처리").selectOption("reject");
+  await form.getByRole("button", { name: "선택 검증" }).press("Enter");
+  await expect(form.locator("pre")).toHaveText("직접 수정\n수정할 지시");
+  const release = await page.evaluateHandle(async replaced => {
+    const client = window.__mockDaemon!.client as MockDaemonClient;
+    const send = client.automationFields.bind(client);
+    const { rules, history } = await client.automationList();
+    Object.assign(rules[0].targets[0], { pending_text: "교체된 지시", review_id: "replacement-review" });
+    let release!: () => void;
+    client.automationFields = async request => {
+      if (request.action !== "apply") return send(request);
+      await new Promise<void>(resolve => { release = resolve; });
+      if (!replaced) return send(request);
+      // 응답을 기다리는 사이 제안이 바뀌어 데몬이 적용을 거절한 경우다.
+      client.seedAutomationRules(rules, history);
+      throw new Error("replaced");
+    };
+    return () => release();
+  }, replaced);
+  const search = page.locator(".automation-side input[type=search]");
+  const badge = page.locator(".automation-review-status");
+  await form.getByRole("button", { name: /^선택 적용(?: ·|$)/ }).press("Enter");
+  await expect(badge).toHaveText("선택 적용 중…");
+  await search.fill("no such rule");
+  await expect(form).toHaveCount(0);
+  const shown = await search.evaluate((input, release) => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "");
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    const status = document.querySelector(".automation-review-status")?.textContent;
+    release();
+    return status;
+  }, release);
+  // 응답을 풀기 전에 카드가 이미 다시 그려져 있어야 이 순서가 된다.
+  expect(shown).toBe("선택 적용 중…");
+  return form;
+}
+
+test("적용 요청 중 숨겼다 다시 보인 카드에 밀린 갱신이 남아 있어도 자기 적용 결과를 편집 충돌로 알리지 않는다", async ({ page }) => {
+  await answerRightAfterReshow(page, false);
+  await expect(page.locator(".automation-review-status")).toHaveText("선택 적용됨 · 승인 대기");
+  await expect(page.locator(".automation-review-text")).toHaveText("직접 수정\n수정할 지시");
+  await expect(page.getByText(/편집 중에 제안이 바뀌어/)).toHaveCount(0);
+});
+
+test("같은 순서에서 제안이 바뀌어 적용이 거절되면 직접 고친 줄을 남기고 편집 충돌을 알린다", async ({ page }) => {
+  const form = await answerRightAfterReshow(page, true);
+  await expect(page.locator("[data-pending-review]")).toHaveText("교체된 지시");
+  await expect(page.getByRole("alert").filter({ hasText: "이전 변경 사항을 적용하지 않았습니다" })).toBeVisible();
+  await expect(form.getByLabel("1번 줄의 기존 입력")).toHaveValue("직접 수정");
+});
+
+// 되돌리기도 적용 표시를 잠깐 켠다. 그 표시를 끌 때 같은 검토본에 남은 복사용 수정까지 비우면 안 된다.
+test("다른 창이 적용한 결과를 되돌리는 동안에도 이 창에서 직접 고친 줄을 복사용으로 남긴다", async ({ page }) => {
+  const form = await openFields(page, false);
+  await form.getByLabel("1번 입력 처리").selectOption("edit");
+  await form.getByLabel("1번 입력 수정").fill("직접 수정");
+  const release = await page.evaluateHandle(async () => {
+    const client = window.__mockDaemon!.client as MockDaemonClient;
+    const path = "/src/features/automation/automationStore.ts";
+    const { useAutomationStore } = await import(path);
+    const send = client.automationFields.bind(client);
+    const { rules } = await client.automationList();
+    const target = rules[0].targets[0];
+    // 다른 창이 둘째 줄을 빼고 적용한 결과가 도착한다.
+    await send({ rule_id: rules[0].rule_id, session_id: target.session_id, review_id: target.review_id!, action: "apply",
+      choices: [{ kind: "accept" }, { kind: "reject" }, { kind: "accept" }], submit: false });
+    await useAutomationStore.getState().refresh(client);
+    let release!: () => void;
+    client.automationFields = async request => {
+      if (request.action === "undo") await new Promise<void>(resolve => { release = resolve; });
+      return send(request);
+    };
+    return () => release();
+  });
+  const kept = page.getByLabel("1번 줄의 기존 입력");
+  await expect(kept).toHaveValue("직접 수정");
+  await form.getByRole("button", { name: "선택 적용 되돌리기" }).press("Enter");
+  await expect(page.locator(".automation-review-status")).toHaveText("선택 적용 되돌리는 중…");
+  await expect(kept).toHaveValue("직접 수정");
+  await release.evaluate(release => release());
+  await expect(page.locator(".automation-review-text")).toHaveText("첫 지시\n빼야 할 지시\n수정할 지시");
 });
 
 test("적용 응답 유실 시 목록과 동기화하고 위험 확인을 새 승인에 넘기지 않는다", async ({ page }) => {

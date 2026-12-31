@@ -16,6 +16,7 @@ import type { Decision } from "../../generated/Decision";
 import type { Mission } from "../../generated/Mission";
 import { t } from "../../i18n";
 import { useWorkbenchStore } from "../../store/workbenchStore";
+import { autopilotOn } from "../missions/decisionAutopilot";
 import { decisionOptionLabel } from "../missions/labels";
 import { useMissionUiStore } from "../missions/uiStore";
 import type { MissionStoreState } from "../missions/store";
@@ -194,7 +195,12 @@ function answerDetail(decision: Decision): string {
   });
 }
 
-function notify(
+// 자동 진행을 켠 작업의 결정은 자동 진행이 먼저 답한다. 사람에게 남긴 결정만 그쪽에서 notifyMission으로 알린다.
+function notify(mission: Mission, event: MissionNotificationEvent, key: string | null, detail?: string | null): void {
+  if (event !== "decision" || !autopilotOn(mission.id)) notifyMission(mission, event, key, detail);
+}
+
+export function notifyMission(
   mission: Mission,
   event: MissionNotificationEvent,
   key: string | null,

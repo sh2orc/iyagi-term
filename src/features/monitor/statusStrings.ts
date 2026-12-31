@@ -130,6 +130,22 @@ export function panePhaseText(phase: PanePhase): string {
   return t(PANE_PHASE_KEY[phase]);
 }
 
+/**
+ * 단계만으로는 말할 수 없는 연결 상태의 문구. 없으면 null — 부르는 쪽이 panePhaseText를 쓴다.
+ * 창 머리글과 터미널 목록이 같은 말을 쓰도록 한 곳에 둔다.
+ */
+export function paneConnectionText(pane: {
+  phase: PanePhase; error?: string | null; recoveringTransport?: boolean; reconnecting?: boolean;
+}): string | null {
+  // 원격 호스트를 다시 잇는 동안 단계는 실행 중이나 화면 복원 중으로 남는다. 실패로 확정되면 실패가 먼저다.
+  if ((pane.phase === "replaying" && pane.recoveringTransport) ||
+      ((pane.phase === "replaying" || pane.phase === "live") && pane.reconnecting)) {
+    return t("terminal.overlay.reconnecting");
+  }
+  // 상태 조회만 실패한 창은 연결 해제로 단정하지 않고 그 사유를 적는다.
+  return pane.phase === "detached" && pane.error ? pane.error : null;
+}
+
 export interface ExitInfoLike {
   code: number | null;
   reason: string;

@@ -407,7 +407,10 @@ export function taskDecisions(tasks: ReadonlyMap<string, Task>, decisions: reado
   const pending = new Map<string, Decision>();
   for (const decision of decisions) {
     if (decision.state !== "open") continue;
-    for (const id of decision.affected_task_ids) {
+    // 통합 충돌의 결정은 충돌한 구현 할 일만 가리킨다. 멈춘 통합 할 일에서도 같은 결정을 열게 한다.
+    const stopped = decision.kind === "conflict" ? [...tasks.values()].filter(task =>
+      task.state === "failed" && task.blocked_code === "integration_conflict").map(task => task.id) : [];
+    for (const id of [...decision.affected_task_ids, ...stopped]) {
       const task = tasks.get(id);
       if (!task || task.mission_id !== decision.mission_id) continue;
       if (decision.kind === "approval" && !matchesTaskInput(task, decision)) continue;
@@ -629,14 +632,19 @@ export function taskActionGuardHolds(state: MissionStoreState, guard: TaskAction
 
 /**
  * 선택이 비었을 때 자동으로 고를 할 일(05 §5 빈 상태): 실행 중인 Lead(계획 담당)를
- * 먼저, 없으면 plan 순서상 첫 실행 중 할 일. 실행 중인 것이 없으면 null.
+ * 먼저, 없으면 plan 순서상 첫 실행 중 할 일. 실행 중인 것이 없으면 결정 배너가 가리키는
+ * 할 일을 골라 멈춘 이유와 다시 시작할 방법을 바로 보인다. 그것도 없으면 null.
  */
 export function selectAutoSelectTaskId(state: MissionStoreState, missionId: string): string | null {
-  const running = selectTaskList(state, missionId).filter(
+  const tasks = selectTaskList(state, missionId);
+  const running = tasks.filter(
     (task) => task.state === "running" || task.state === "awaiting_input",
   );
   const lead = running.find((task) => task.role === "lead" || task.kind === "plan");
-  return (lead ?? running[0])?.id ?? null;
+  if (running.length) return (lead ?? running[0]).id;
+  const open = selectOpenDecisions(state, missionId);
+  const affected = (open.find((decision) => decision.blocking) ?? open[0])?.affected_task_ids;
+  return tasks.find((task) => affected?.includes(task.id))?.id ?? null;
 }
 
 // 결정 목록이 교체될 때만 색인을 다시 만들고 모든 시스템 메시지가 공유한다.

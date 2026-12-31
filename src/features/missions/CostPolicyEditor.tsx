@@ -20,6 +20,7 @@ import { useMissionStore } from "./store";
 import { useMissionUiStore } from "./uiStore";
 import { dollarsToMicros } from "./configuration";
 import { microsToDollars, summarizeUsage } from "./costs";
+import { ALL_MISSIONS, setAutopilot, useAutopilotOn } from "./decisionAutopilot";
 import { MissionErrorNotice, missionError, type MissionUiError } from "./errors";
 import { mutateWithResync } from "./mutation";
 import { selectLiveRunCount, selectMissionRuns, selectTaskList } from "./selectors";
@@ -55,6 +56,9 @@ export function PolicyLimitsEditor(props: { mission: Mission; onClose?: () => vo
   const { t } = useI18n();
   const titleId = useId();
   const delegationId = useId();
+  const autopilotId = useId();
+  const autopilot = useAutopilotOn(props.mission.id);
+  const autopilotAll = useAutopilotOn(ALL_MISSIONS);
   const stored = useMissionStore((s) => s.missions[props.mission.id]);
   const mission = stored ?? props.mission;
   const policy = mission.policy;
@@ -306,6 +310,20 @@ export function PolicyLimitsEditor(props: { mission: Mission; onClose?: () => vo
         {t("missions.create.fullAccess")}
       </label>
       <p className="muted" id={delegationId}>{t("missions.limits.fullAccessHint")}</p>
+      {/* 정책이 아니라 이 기기의 설정이라 ‘한도 저장’을 거치지 않고 바로 적용한다. */}
+      <label className="mission-create-check">
+        <input type="checkbox" checked={autopilot} disabled={!editable || autopilotAll}
+          data-testid="limits-autopilot" aria-describedby={autopilotId}
+          onChange={(event) => setAutopilot(mission.id, event.target.checked)} />
+        {t("missions.autopilot.label")}
+      </label>
+      <label className="mission-create-check">
+        <input type="checkbox" checked={autopilotAll}
+          data-testid="limits-autopilot-all" aria-describedby={autopilotId}
+          onChange={(event) => setAutopilot(ALL_MISSIONS, event.target.checked)} />
+        {t("missions.autopilot.all")}
+      </label>
+      <p className="muted" id={autopilotId}>{t("missions.autopilot.hint", { max: CEILING.max_repair_cycles })}</p>
       {countRow("repair", t("missions.limits.repairCycles"), repairText, setRepairText, 0, CEILING.max_repair_cycles,
         t("missions.limits.usage", { used: maxRepairCycle, limit: policy.max_repair_cycles }))}
       {countRow("parallel", t("missions.limits.parallel"), parallelText, setParallelText, 1, CEILING.max_parallel_runs,

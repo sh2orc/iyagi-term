@@ -1,8 +1,8 @@
 import { type KeyboardEvent, type Ref, memo, useCallback, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { Mission } from "../../generated/Mission";
 import { useI18n } from "../../i18n";
-import { missionStateLabelKey, missionTitleIds, phaseLabelKey, primaryCliNames } from "./labels";
-import { ambiguousRepositoryNames, fleetAttention, isFinishedMissionState, repositoryName } from "./missionStatus";
+import { missionStateLabelKey, missionTitleIds, phaseLabelKey, primaryCliNames, withHeldState } from "./labels";
+import { ambiguousRepositoryNames, fleetAttention, isFinishedMissionState, isRunningMissionState, repositoryName } from "./missionStatus";
 import { type GroupSaveError, type MissionGroup, useMissionGroups } from "./groupStorage";
 import { openMissionFleet } from "./entryPoints";
 import { useMissionStore } from "./store";
@@ -1163,7 +1163,7 @@ function MissionClusters({ clusters, pins, cliByBinding, onOpen, edit, drafts, f
         let attention = 0;
         for (const item of items) {
           if (item.path !== path) path = undefined;
-          if (item.state === "running") active++;
+          if (!item.attention && isRunningMissionState(item.mission.state)) active++;
           if (item.attention) attention++;
         }
         const shown = onCreate ? items : items.slice(0, 2);
@@ -1184,8 +1184,8 @@ function MissionClusters({ clusters, pins, cliByBinding, onOpen, edit, drafts, f
           </div>
           <div className="mission-group-tree">
             {shown.map(({ mission: m, state, path, repository }, index) => {
-              const summary = state === "decision" ? t("missions.team.decisionCount", { count: m.open_decision_count })
-                : state === "running" || state === "acceptance" ? t(phaseLabelKey(m.phase)) : t(missionStateLabelKey(m.state));
+              const summary = state === "decision" ? withHeldState(t, t("missions.team.decisionCount", { count: m.open_decision_count }), m)
+                : state === "running" || state === "acceptance" ? withHeldState(t, t(phaseLabelKey(m.phase)), m) : t(missionStateLabelKey(m.state));
               const cli = primaryCliNames(m, cliByBinding);
               const title = m.title || fallback;
               const titleId = titleIds?.get(m.id);

@@ -17,7 +17,8 @@ const DIALOGS = [
   { name: "shell-select (checkbox last)", open: `s.openModal({ kind: "shell-select" })`, box: ".shell-select-save input" },
 ];
 // Option+Tab is how WebKit reaches buttons from the keyboard; plain Tab is what a default Safari setup sends.
-const KEYS = ["Tab", "Shift+Tab", "Alt+Tab", "Alt+Shift+Tab"];
+// Elsewhere Alt+Tab belongs to the window manager and moves no focus.
+const KEYS = ["Tab", "Shift+Tab", ...(process.platform === "darwin" ? ["Alt+Tab", "Alt+Shift+Tab"] : [])];
 
 const store = (page: Page, expr: string) =>
   page.evaluate(`import("/src/store/workbenchStore.ts").then((m) => { const s = m.useWorkbenchStore.getState(); return ${expr}; })`);

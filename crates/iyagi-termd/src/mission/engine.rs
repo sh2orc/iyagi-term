@@ -422,6 +422,9 @@ impl MissionService {
         &self,
         mut host: Option<&mut HostAdmission>,
     ) -> Result<usize, MissionRpcError> {
+        if self.shutting_down() {
+            return Ok(0);
+        }
         self.checkpoint_time()?;
         self.reconcile_unknown_runs()?;
         self.reconcile_cost_blocks()?;
@@ -599,6 +602,9 @@ impl MissionService {
         });
         let dispatched =
             scheduler::try_dispatch_with(&mut slices, CapLimits::default(), |choice, skip| {
+                if self.shutting_down() {
+                    return Ok(DispatchOutcome::Deferred);
+                }
                 let result = match skip {
                     None => self.commit_dispatch(choice, gate.as_mut()),
                     Some(SkipReason::MissingBinding) => self
@@ -846,6 +852,11 @@ impl MissionService {
             rate_limit: None,
             retry_evidence: None,
         };
+        // Admission can block. Drop an unused reservation without spending
+        // an attempt or creating an outbox entry if shutdown won the race.
+        if self.shutting_down() {
+            return Ok(DispatchOutcome::Deferred);
+        }
         self.apply_timed_transition(ApplyMissionTransition {
             request_id: Id::generate(),
             method: "engine.dispatch".into(),
@@ -1441,8 +1452,12 @@ impl MissionService {
                     .iter()
                     .find(|r| Some(&r.id) == task.active_run_id.as_ref())
                 {
-                    let (run, intent) =
-                        super::outbox::prepare_cancel(run, &term_storage::time::now_iso8601());
+                    let (run, released, intent) = super::outbox::prepare_cancel(
+                        run,
+                        &snapshot.workspaces,
+                        &term_storage::time::now_iso8601(),
+                    );
+                    transition.upserts.extend(released);
                     if run.state == RunState::Cancelled {
                         next.active_run_id = None;
                     }
@@ -1848,7 +1863,9 @@ impl MissionService {
                     ));
                 }
                 if let Some(run) = &live_run {
-                    let (next, intent) = super::outbox::prepare_cancel(run, &self.now_iso());
+                    let (next, released, intent) =
+                        super::outbox::prepare_cancel(run, &snapshot.workspaces, &self.now_iso());
+                    run_upserts.extend(released);
                     if !next.holds_execution_slot() {
                         task.active_run_id = None;
                     }

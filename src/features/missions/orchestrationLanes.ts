@@ -119,6 +119,7 @@ export function automaticWaitKey(task: Task) {
   switch (task.blocked_code) {
     case "provider_rate_limited": return "missions.blocked.providerRateLimited" as const;
     case "transient_retry": return "missions.blocked.transientRetry" as const;
+    case "cli_exit_retry": return "missions.blocked.exitRetry" as const;
     case "plan_format_repair": return "missions.blocked.planFormatRepair" as const;
     default: return null;
   }

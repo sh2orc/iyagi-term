@@ -79,6 +79,7 @@ import {
 import { paneProjectKey, planRegroup, projectTitle, uniqueTitle, type RegroupPlan } from "./regroup";
 import type { LayoutDropAction, LayoutPlacement } from "./layoutDrag";
 import { isTerminalModeReport, isTerminalReport } from "./broadcast";
+import { broadcastDropNotice, inputHeld, withholdInput } from "./broadcastDrop";
 import { paneLimitText, splitNoSpaceText } from "../monitor/statusStrings";
 import { inspectPaste, preparePaste, bracketedPaste, bracketedPasteEnabled, PASTE_MAX_BYTES } from "../security/paste";
 import { acceptReportedCwd } from "./osc";
@@ -100,10 +101,12 @@ import {
   restoredUnreadReports,
   useNotificationStore,
 } from "../notifications/notificationStore";
+import { linkedTerminal, noticeTerminal, placedTerminal } from "../notifications/terminalNames";
 import { workloadStateText } from "../monitor/statusStrings";
 import { workloadListTitle } from "../workloads/workloadTitle";
 import { paneAutomationSummary } from "../automation/automationSpec";
 import { pauseAllActiveRules, refreshReviewIfCurrent, useAutomationStore } from "../automation/automationStore";
+import { unsavedAutomationDraft } from "../automation/draftLoss";
 import { resourceHistory } from "../monitor/graphRing";
 import { clampFontSize, zoomFontSize, type ZoomStep } from "./zoom";
 import {
@@ -122,6 +125,7 @@ import {
   type ResumableAgent,
 } from "../agentSessions/types";
 import { rememberClaudeProvider, rememberedClaudeProvider } from "../agentSessions/claudeProviderMemory";
+import { isRunConversation } from "../agentSessions/runConversations";
 import { autonomyArgv, autonomySetting } from "../workloads/autonomy";
 import type { ClaudeProvider } from "../../generated/ClaudeProvider";
 import type { CliKind } from "../profiles/types";
@@ -130,6 +134,7 @@ import {
   claudeProviderErrorMessage,
   claudeProviderFor,
 } from "../workloads/claudeProvider";
+import { formatLaunchError } from "../workloads/managedRunErrors";
 import { hoveredLink } from "./linkHover";
 import { dropPayload, quoteDropPath } from "./dropPaste";
 import { PASTE_IMAGE_MAX_BYTES, pickImageType, type PasteImageSource } from "./clipboardImage";
@@ -142,6 +147,10 @@ import { agentDisplayName } from "./agentNames";
 import { requestNewMission } from "../missions/entryPoints";
 import { publishTransportStatus } from "../daemon/transportFeed";
 import { AgentStartPool, type AgentStartJob } from "./agentStartPool";
+import { failedItemsText, type FailedItem } from "./failedItemsText";
+import { MissedNotices } from "./missedNotices";
+import { holdsConversation, resumeSentBeforeReload } from "./resumeSentBeforeReload";
+import { LateShells } from "./lateShells";
 import { formatGiB } from "../monitor/format";
 import { heavyTasks } from "../monitor/heavyTasks";
 import {
@@ -630,6 +639,8 @@ export class SessionController {
   /** 데몬 재시작으로 끝난 세션 — 저널을 다시 재생해 종료로 돌아가도 그 사유를 남긴다. */
   private readonly daemonRestartedSessions = new Set<string>();
   private detachedPendingLaunches = new Set<string>();
+  /** 시작 요청을 보내고 정리가 끝나지 않은 자리 → 호스트. 그사이 창을 닫아도 데몬에서는 자리를 쥐고 있다(hasSessionCapacity). */
+  private readonly launchesInFlight = new Map<string, string>();
   // 세션 생성에 실패한 창에서만 일회성 셸 선택을 다시 사용한다.
   private readonly retryShellByView = new Map<string, { shell: ShellSpec; client: DaemonClient; request?: LaunchRequest }>();
   /** 세션별 마지막으로 저장(또는 복원)한 스냅샷 seq·시각 — 바뀐 화면만 다시 뜬다. */
@@ -1162,6 +1173,10 @@ export class SessionController {
   }
 
   private historyOwner: symbol | null = null;
+  /** 연결이 끊긴 사이 통지를 놓친 개입 알림을 다시 붙은 뒤 찾는다. */
+  private readonly missedNotices = new MissedNotices();
+  /** 화면이 뜰 때 아직 뜨지 않았던 셸과 그 셸에 내준 "시작 중" 자리. */
+  private readonly lateShells = new LateShells();
 
   async restoreInterventionHistory(): Promise<void> {
     const { history } = useNotificationStore.getState();
@@ -1178,6 +1193,7 @@ export class SessionController {
       const unread = restoredUnreadReports();
       notifications.finishHistory(owner, [...notices].reverse().map(notice => {
         const text = this.interventionText(notice);
+        const sessionId = this.interventionSession(notice);
         return {
           id: notice.report_id,
           kind: "intervention",
@@ -1185,7 +1201,8 @@ export class SessionController {
           detail: text.detail,
           at: notice.reported_at,
           hostId: "local",
-          sessionId: this.interventionSession(notice),
+          sessionId,
+          terminal: linkedTerminal("local", sessionId),
           interventionKind: notice.kind,
           notificationType: notice.notification_type ?? null,
           restored: true,
@@ -1418,6 +1435,15 @@ export class SessionController {
         continue;
       }
       if ((!pane.sessionId || !pane.workloadId) && !pane.resume) continue;
+      // 새로고침 전에 이 자리에서 보낸 "이어서 열기"(응답 전에 저장돼 세션이 없다): 떴으면 그 실행을 이 자리에 붙이고,
+      // 뜨는 중이면 같은 대화를 또 띄우지 않는다 — 버튼으로 남긴다.
+      const sent = resumeSentBeforeReload(pane, useWorkbenchStore.getState());
+      if (sent === "starting") continue;
+      if (sent) {
+        useWorkbenchStore.getState().paneSessionAssigned(pane.leafId, sent.sessionId, sent.workloadId);
+        attach.push({ leafId: pane.leafId, ...sent });
+        continue;
+      }
       const workload = pane.workloadId ? byWorkload.get(JSON.stringify([normalizeHostId(pane.hostId), pane.workloadId])) : null;
       if (!workload || (workload.session_id && workload.session_id !== pane.sessionId)) {
         // A hidden ordinary journal can discover its resume record on exit
@@ -1470,6 +1496,15 @@ export class SessionController {
     const state = useWorkbenchStore.getState();
     const known = new Set(Object.values(state.panes).map(p => JSON.stringify([normalizeHostId(p.hostId), p.sessionId])));
     const sessionKey = (w: WorkloadSummary) => JSON.stringify([workloadHostId(w), w.session_id]);
+    // 아직 뜨지 않은 자리 없는 셸(새로고침 직전에 보낸 새 터미널)에는 "시작 중" 자리를 먼저 준다 — 준비 전 세션은 데몬이
+    // 연결을 거절하므로 떴다는 통지에 붙인다. 자리가 있어야 빈 화면으로 보고 첫 터미널을 하나 더 열지 않는다.
+    for (const w of LateShells.notStarted(snapshot.workloads)) {
+      if (w.session_id && known.has(sessionKey(w))) continue;
+      known.add(sessionKey(w));
+      this.lateShells.wait(w, () => this.openStartingTab(w));
+    }
+    // 복원하는 사이 이미 떴다는 통지가 왔을 수 있다.
+    this.settleLateShells(useWorkbenchStore.getState().workloads);
     // 저장된 배치에 없는 살아 있는 세션(04-ui §4): 세션마다 탭 하나가 아니라
     // 작업 cwd별로 한 탭에 모은다(04-ui §2-5). 복원 시점에는 git 최상위를
     // 아직 조회하지 않았으므로 cwd가 유일한 프로젝트 근거다.
@@ -1769,7 +1804,7 @@ export class SessionController {
     const host = normalizeHostId(hostId);
     const workload = state.workloads.find(w => w.workload_id !== ignoredWorkloadId && !isFinishedWorkload(w.state) &&
       normalizeHostId((w as { hostId?: string }).hostId ?? this.workloadHosts.get(w.workload_id)) === host &&
-      w.agent?.agent === info.agent && w.agent.session_id === info.agentSessionId);
+      holdsConversation(w, info.agent, info.agentSessionId));
     if (workload) return { workloadId: workload.workload_id, sessionId: workload.session_id ?? null, leafId: null };
     const pane = Object.values(state.panes).find(p => normalizeHostId(p.hostId) === host && (p.phase === "starting" ||
       (p.phase !== "exited" && p.phase !== "failed" && p.sessionId && this.liveSessions.has(p.sessionId))) &&
@@ -2034,6 +2069,7 @@ export class SessionController {
     this.paneSizes.clear();
     this.liveSessions.clear();
     this.detachedPendingLaunches.clear();
+    this.launchesInFlight.clear();
     this.retryShellByView.clear();
     this.pendingShellRecoveries.clear();
     this.recoveryOrigins.clear();
@@ -2110,6 +2146,9 @@ export class SessionController {
         void this.refreshJournalMount();
         await this.recoverAttachedPanes();
         this.transportRecoveryPending = false;
+        // 끊긴 사이의 개입 알림은 통지가 다시 오지 않는다 — 목록에서 찾아 방금 온 통지처럼 알린다.
+        void this.missedNotices.replay(() => this.deps.client.interventionList(),
+          (notice) => this.handleEventForHost({ kind: "intervention.reported", payload: notice } as DaemonEvent, "local"));
       } else {
         this.transportGeneration = status.generation;
         // 상태 조회만 실패했다. 같은 연결의 입력 큐를 버리는 재부착 없이 표시만 복원한다.
@@ -2184,7 +2223,8 @@ export class SessionController {
       if (retryHostId && hostId !== retryHostId) continue;
       const panes = Object.values(useWorkbenchStore.getState().panes).filter((pane) =>
         normalizeHostId(pane.hostId) === hostId && pane.sessionId && pane.phase !== "exited");
-      if (panes.length === 0) continue;
+      // 창이 없어도 창만 닫아 남긴 세션이 있으면 점검한다 — 끊긴 동안 끝난 세션은 상태를 다시 읽어야 상한 집계에서 빠진다.
+      if (panes.length === 0 && ![...this.liveSessions].some(id => this.sessionHosts.get(id) === hostId)) continue;
       const registration = hosts.registrationToken?.(hostId);
       let health = this.remoteHealth.get(hostId);
       if (!health || health.registration !== registration) {
@@ -2281,6 +2321,7 @@ export class SessionController {
       hosts.registrationToken?.(hostId) === registration && hosts.get(hostId) === client;
     this.setHostQueue(hostId, snapshot.queue);
     useWorkbenchStore.getState().setQueue([...this.hostQueues.values()].flat());
+    this.dropFinishedSessions(snapshot.workloads, hostId);
     for (const workload of snapshot.workloads) {
       this.workloadHosts.set(workload.workload_id, hostId);
       if (workload.session_id) this.rememberObservedSessionHost(workload.session_id, hostId);
@@ -2385,7 +2426,8 @@ export class SessionController {
           continue;
         }
       }
-      if (!quiet) store.panePhase(leafId, "failed", message);
+      // 끊긴 것은 연결이고 복구는 계속된다 — 세션이 끝난 실패와 구분되게 표시를 남긴다(탭 배지, 자동 입력 대상).
+      if (!quiet) store.panePhase(leafId, "failed", message, "recoveringTransport");
       // 붙어 있던 창만 "다시 붙는 중"으로 보인다(시작 중·떼어 둔 창의 단계는 건드리지 않는다).
       else if (pane.phase === "live") store.panePhase(leafId, "replaying", null, "recoveringTransport");
     }
@@ -2409,6 +2451,8 @@ export class SessionController {
     if (this.disposed) return false;
     const pane = useWorkbenchStore.getState().panes[leafId];
     if (!pane?.sessionId) return false;
+    // 다시 붙기가 거절되면 pipeline은 live로 남는다 — live로 버틴 시간 재기를 접어, 그 만료가 이 예약을 지우지 않게 한다.
+    this.cancelHealthyTimer(leafId);
     let state = this.attachRetries.get(leafId);
     if (!state) {
       state = { attempts: 0, timer: null };
@@ -2417,7 +2461,8 @@ export class SessionController {
     if (state.attempts < ATTACH_RETRY_QUIET_ATTEMPTS) {
       useWorkbenchStore.getState().panePhase(leafId, "replaying");
     } else {
-      useWorkbenchStore.getState().panePhase(leafId, "failed", message);
+      // 사유는 보이되 다시 붙기는 계속된다 — 세션이 끝난 실패와 구분되게 표시를 남긴다(탭 배지, 자동 입력 대상).
+      useWorkbenchStore.getState().panePhase(leafId, "failed", message, "recoveringTransport");
     }
     if (state.timer !== null) return true;
     const delay = Math.min(ATTACH_RETRY_MAX_MS, ATTACH_RETRY_BASE_MS * 2 ** Math.min(state.attempts, 10));
@@ -2516,6 +2561,9 @@ export class SessionController {
   private recoverFromInputFailure(viewId: string, sessionId: string, error: Error): void {
     if (this.disposed) return;
     const rejection = classifyInputRejection(error);
+    // 동시 입력 중 이 창만 거절됐다 — live로 남아 뒤 입력(Enter 포함)을 받지 않게 멈추고 창 이름으로 알린다.
+    const dropped = rejection !== "unknown" && broadcastDropNotice(viewId, sessionId);
+    if (dropped) this.toast(dropped);
     if (rejection === "unknown") {
       const route = this.sessionIndex.get(sessionId);
       if (route?.viewId !== viewId) return;
@@ -2895,6 +2943,7 @@ export class SessionController {
         // 데스크톱 알림은 "창이 숨겨져 있을 때 + 승인/질문 또는 quota
         // 자동 재개 포기(stale — Enter 대기)"만.
         const notice = event.payload;
+        if (hostId === "local") this.missedNotices.received(notice.report_id);
         const sessionId = this.interventionSession(notice);
         // Claude의 훅은 승인·질문 창이 뜬 지 약 6초 뒤에 온다 — 에이전트 상태로 이미 알린 기다림이면 두 번 알리지 않는다.
         if ((notice.kind === "permission" || notice.kind === "question") && isAwaitingAnswer(sessionId)) break;
@@ -2912,6 +2961,8 @@ export class SessionController {
           at: notice.reported_at,
           hostId,
           sessionId,
+          // 제목은 CLI·데몬의 글이라 어느 터미널의 일인지 없다 — 알림 센터가 터미널 이름을 앞에 붙인다.
+          terminal: linkedTerminal(hostId, sessionId),
           interventionKind: notice.kind,
           notificationType: notice.notification_type ?? null,
           acknowledged: false,
@@ -2956,6 +3007,45 @@ export class SessionController {
     this.refreshPaneAgents();
     this.noticeGuardTransitions(changed);
     this.startPool.pump();
+    this.settleLateShells(changed);
+  }
+
+  /** 아직 뜨지 않은 셸의 자리: 새 탭의 "시작 중" 창. 세션은 뜬 뒤에 넣는다 — 그 전에는 붙일 수 없다. 보던 탭은 그대로 둔다. */
+  private openStartingTab(workload: WorkloadSummary): string {
+    const leafId = this.uuid(), viewId = this.uuid(), tabId = this.uuid();
+    const hostId = workloadHostId(workload);
+    const pane = { ...this.makePaneMeta(leafId, viewId, null, null, workload.title, workload.cwd, hostId), phase: "starting" as const };
+    useWorkbenchStore.setState((s) => ({
+      tabs: [...s.tabs, { kind: "terminal" as const, id: tabId, title: workload.title, root: makeLeaf(leafId, viewId, null, hostId) }],
+      panes: { ...s.panes, [leafId]: pane },
+      activeTabId: s.activeTabId ?? tabId,
+      focusedLeafId: s.activeTabId === null ? leafId : s.focusedLeafId,
+    }));
+    return leafId;
+  }
+
+  /** 자리를 내준 셸이 떴으면 실행 응답을 받은 것처럼 붙이고, 뜨지 못하고 끝났으면 그 자리를 실패로 남긴다. */
+  private settleLateShells(changed: readonly WorkloadSummary[]): void {
+    for (const { workload, leafId, started } of this.lateShells.settled(changed)) {
+      const store = useWorkbenchStore.getState();
+      const pane = store.panes[leafId];
+      const waiting = pane?.phase === "starting" && !pane.sessionId;
+      if (!started) {
+        this.detachedPendingLaunches.delete(leafId);
+        if (waiting) store.panePhase(leafId, "failed", t("terminal.session.notCreated"));
+        continue;
+      }
+      const sessionId = workload.session_id!;
+      this.workloadSession.set(workload.workload_id, sessionId);
+      this.liveSessions.add(sessionId);
+      if (waiting) {
+        store.paneSessionAssigned(leafId, sessionId, workload.workload_id);
+        void this.attachPane(leafId, sessionId, workload.workload_id, workloadHostId(workload) !== "local");
+      } else if (!this.detachedPendingLaunches.delete(leafId)) {
+        // 뜨는 동안 닫은 자리: 실행 응답과 같이, 창만 닫은 게 아니면 방금 뜬 세션도 끝낸다(닫힌 터미널의 작업을 남기지 않는다).
+        void this.terminateWorkload(workload.workload_id, sessionId);
+      }
+    }
   }
 
   /**
@@ -2999,9 +3089,21 @@ export class SessionController {
   }
 
   /** A local refresh must not discard data owned by other daemon connections. */
+  /**
+   * 세션은 종료 통지로 상한 집계에서 빠지는데, 연결이 끊긴 동안 끝난 창 없는 세션은 통지가 오지 않는다 — 그 호스트에서
+   * 다시 읽은 상태가 끝났다고 알려 준 세션을 뺀다. 목록에 없는 세션은 그대로 둔다(방금 시작해 아직 목록에 없을 수 있다).
+   */
+  private dropFinishedSessions(workloads: readonly WorkloadSummary[], hostId: string): void {
+    for (const workload of workloads) {
+      const id = workload.session_id;
+      if (id && isFinishedWorkload(workload.state) && normalizeHostId(this.sessionHosts.get(id)) === hostId) this.liveSessions.delete(id);
+    }
+  }
+
   private applyLocalSnapshot(snapshot: Snapshot): void {
     const state = useWorkbenchStore.getState();
     if (snapshot.revision < state.revision) return;
+    this.dropFinishedSessions(snapshot.workloads, "local");
     const remoteWorkloads = state.workloads.filter((workload) =>
       workloadHostId(workload) !== "local");
     this.setHostQueue("local", snapshot.queue);
@@ -3049,8 +3151,11 @@ export class SessionController {
       if (!known && !this.guardBaselineSet) continue;
       if (guard?.kind !== "SUSPENDED" || guard.manual || mark === previous) continue;
       const pane = Object.values(useWorkbenchStore.getState().panes).find((p) => p.workloadId === workload.workload_id && normalizeHostId(p.hostId) === hostId);
-      const name = terminalDisplayTitle(pane?.terminalTitle ?? pane?.title ?? workload.title);
-      const title = t("notifications.resource.suspended", { title: name });
+      const sessionId = workload.session_id ?? pane?.sessionId ?? null;
+      // 창만 닫아 탭에서 빠진 터미널의 작업도 어느 터미널이었는지(빠지기 직전의 이름으로) 알린다.
+      const named = pane ? this.noticeName(pane)
+        : (sessionId === null ? null : noticeTerminal(hostId, sessionId)) ?? { name: terminalDisplayTitle(workload.title) };
+      const title = t("notifications.resource.suspended", { title: named.name });
       const detail = t(`queue.guard.reason.${guard.reason}`);
       const added = useNotificationStore.getState().push({
         id: hostId === "local" ? `guard:${workload.workload_id}:${guard.since_ms}` : `guard:remote:${JSON.stringify([hostId, workload.workload_id, guard.since_ms])}`,
@@ -3058,7 +3163,8 @@ export class SessionController {
         title,
         detail,
         at: new Date().toISOString(),
-        sessionId: workload.session_id ?? pane?.sessionId ?? null,
+        sessionId,
+        terminal: named.terminal,
         workloadId: workload.workload_id,
         hostId,
         acknowledged: false,
@@ -3084,7 +3190,8 @@ export class SessionController {
     if (paneAutomationSummary(useAutomationStore.getState().rules, sessionId).count > 0) return;
     const notifications = useNotificationStore.getState();
     if (notifications.items.some((item) => item.interventionKind === "stop" && item.sessionId === sessionId && item.awaitingVisit)) return;
-    const title = `${agentDisplayName(agent.agent, agent.model, agent.provider)} · ${terminalDisplayTitle(pane.terminalTitle ?? pane.title)}`;
+    const named = this.noticeName(pane);
+    const title = `${agentDisplayName(agent.agent, agent.model, agent.provider)} · ${named.name}`;
     const added = notifications.push({
       id: `stop:${sessionId}:${Date.now()}:${(responseNoticeSeq += 1)}`,
       kind: "intervention",
@@ -3093,6 +3200,7 @@ export class SessionController {
       detail: null,
       at: new Date().toISOString(),
       sessionId,
+      terminal: named.terminal,
       acknowledged: false,
       awaitingVisit: true,
     });
@@ -3112,7 +3220,8 @@ export class SessionController {
     const notifications = useNotificationStore.getState();
     // 훅이 먼저 알린 요청을 아직 와 보지 않았으면 더 쌓지 않는다. 응답 종료·벨은 다른 일이라 질문을 막지 않는다.
     if (notifications.items.some((item) => item.sessionId === sessionId && item.awaitingVisit && (item.interventionKind === "permission" || item.interventionKind === "question"))) return;
-    const title = `${agentDisplayName(agent.agent, agent.model, agent.provider)} · ${terminalDisplayTitle(pane.terminalTitle ?? pane.title)}`;
+    const named = this.noticeName(pane);
+    const title = `${agentDisplayName(agent.agent, agent.model, agent.provider)} · ${named.name}`;
     const added = notifications.push({
       id: `waiting:${sessionId}:${Date.now()}:${(responseNoticeSeq += 1)}`,
       kind: "intervention",
@@ -3121,11 +3230,21 @@ export class SessionController {
       detail: null,
       at: new Date().toISOString(),
       sessionId,
+      terminal: named.terminal,
       acknowledged: false,
       awaitingVisit: true,
       awaitingAnswer: true,
     });
     if (added) maybeDesktopNotify(t(interventionKindKey(kind)), title);
+  }
+
+  /**
+   * 알림에 적을 이 터미널의 이름 — 자동 입력 알림과 같은 이름이다(같은 탭·같은 제목이 여럿이면 탭과 순번까지).
+   * 제목만 적던 때에는 같은 제목의 두 터미널이 낸 알림이 똑같이 읽혔다. 탭에 놓이지 않은 pane은 제목으로 부른다.
+   */
+  private noticeName(pane: PaneMeta): NonNullable<ReturnType<typeof noticeTerminal>> {
+    return (pane.sessionId == null ? null : placedTerminal(pane.hostId, pane.sessionId))
+      ?? { name: terminalDisplayTitle(pane.terminalTitle ?? pane.title) };
   }
 
   /** 지금 보고 있는 pane인가 — 창이 앞에 있고, 터미널 화면의 활성 탭이며, 최대화한 다른 pane에 가려지지 않았다. */
@@ -3149,7 +3268,8 @@ export class SessionController {
     if (!pane || pane.sessionId !== sessionId || this.lookingAt(leafId)) return;
     const notifications = useNotificationStore.getState();
     if (notifications.items.some((item) => item.kind === "intervention" && item.sessionId === sessionId && item.awaitingVisit)) return;
-    const title = terminalDisplayTitle(pane.terminalTitle ?? pane.title);
+    const named = this.noticeName(pane);
+    const title = named.name;
     const detail = message ?? t("terminal.bell.detail");
     const added = notifications.push({
       id: `bell:${sessionId}:${Date.now()}:${(responseNoticeSeq += 1)}`,
@@ -3159,6 +3279,7 @@ export class SessionController {
       detail,
       at: new Date().toISOString(),
       sessionId,
+      terminal: named.terminal,
       acknowledged: false,
       awaitingVisit: true,
     });
@@ -3259,13 +3380,16 @@ export class SessionController {
     const inActiveTab =
       tab?.kind === "terminal" && tab.root ? listLeaves(tab.root).some((leaf) => leaf.id === pane.leafId) : false;
     if (inActiveTab) return;
+    // 작업을 실행할 때의 제목만 적으면 같은 제목의 두 터미널이 똑같이 읽히고, 닫은 뒤에는 어느 것이었는지 남지 않는다.
+    const named = this.noticeName(pane);
     useNotificationStore.getState().push({
       id: hostId === "local" ? `finished:${workload.workload_id}:${workload.state}` : `finished:remote:${JSON.stringify([hostId, workload.workload_id, workload.state])}`,
       kind: "workload-finished",
-      title: `${terminalDisplayTitle(workload.title)} — ${workloadStateText(workload.state as never)}`,
+      title: `${named.name} — ${workloadStateText(workload.state as never)}`,
       detail: pane.exit ? null : null,
       at: new Date().toISOString(),
       sessionId: pane.sessionId,
+      terminal: named.terminal,
       hostId,
       acknowledged: false,
     });
@@ -3917,10 +4041,26 @@ export class SessionController {
     return tabId;
   }
 
-  /** Use the same observed-session limit for first panes and splits. */
-  private hasSessionCapacity(): boolean {
-    if (this.liveSessions.size < SESSIONS_LIMIT) return true;
-    this.toast(t("terminal.session.limit", { count: SESSIONS_LIMIT }));
+  /**
+   * Use the same observed-session limit for first panes and splits. Each host's daemon has its own limit,
+   * so only the sessions of the host the new terminal starts on count.
+   */
+  private hasSessionCapacity(hostId: string | undefined): boolean {
+    const host = normalizeHostId(hostId);
+    let live = 0;
+    for (const id of this.liveSessions) if (normalizeHostId(this.sessionHosts.get(id)) === host) live += 1;
+    // 아직 시작 중인 자리도 센다(데몬도 그렇게 센다) — 세지 않으면 잇달아 연 터미널이 모두 통과해 초과분을 데몬이 거절한다.
+    const panes = useWorkbenchStore.getState().panes;
+    for (const pane of Object.values(panes)) {
+      if (pane.phase === "starting" && !pane.sessionId && normalizeHostId(pane.hostId) === host) live += 1;
+    }
+    // 시작 중에 닫은 창의 요청은 취소되지 않는다 — 응답이 와서 세션을 끝내거나 남길 때까지 그 호스트의 자리다.
+    for (const [leafId, launchHost] of this.launchesInFlight) if (launchHost === host && !panes[leafId]) live += 1;
+    if (live < SESSIONS_LIMIT) return true;
+    const text = t("terminal.session.limit", { count: SESSIONS_LIMIT });
+    // 상한은 호스트마다 센다 — 다른 호스트의 상한이면 그 이름을 붙인다(이름이 없으면 이 컴퓨터의 일로 읽힌다).
+    const name = host === "local" ? null : this.deps.hosts?.hosts().find((item) => item.host_id === host)?.name ?? host.slice(0, 8);
+    this.toast(name === null ? text : `${name} · ${text}`);
     return false;
   }
 
@@ -3934,11 +4074,11 @@ export class SessionController {
     if (options.cpuSlots !== undefined && (!options.reserved || !validPlacementCpuSlots(options.cpuSlots))) return false;
     if (options.memoryBytes !== undefined && (!options.reserved || !validPlacementMemoryBytes(options.memoryBytes))) return false;
     if (options.diskBytes !== undefined && (!options.reserved || !validPlacementMemoryBytes(options.diskBytes))) return false;
-    if (!this.hasSessionCapacity()) return false;
-    const leafId = this.uuid();
-    const viewId = this.uuid();
     const focusedHost = useWorkbenchStore.getState().focusedLeafId;
     const hostId = options.hostId ?? useWorkbenchStore.getState().panes[focusedHost ?? ""]?.hostId ?? "local";
+    if (!this.hasSessionCapacity(hostId)) return false;
+    const leafId = this.uuid();
+    const viewId = this.uuid();
     const root = makeLeaf(leafId, viewId, null, hostId);
     useWorkbenchStore.setState((s) => ({
       tabs: s.tabs.map((t) => (t.id === tabId && t.kind === "terminal" ? { ...t, root } : t)),
@@ -4048,7 +4188,7 @@ export class SessionController {
     // mission 탭 활성 중 분할은 새 terminal 탭의 첫 pane이 된다(05 §2).
     if (!tab || tab.kind !== "terminal" || !tab.root) {
       // Check before creating a new tab so a rejected launch leaves no orphan tab.
-      if (!this.hasSessionCapacity()) return false;
+      if (!this.hasSessionCapacity(options.hostId ?? store.panes[store.focusedLeafId ?? ""]?.hostId)) return false;
       return this.createFirstPane(tab?.kind === "terminal" ? tab.id : this.createTab(), cwdOverride, options);
     }
     const focusedLeafId = store.focusedLeafId && store.panes[store.focusedLeafId] ? store.focusedLeafId : null;
@@ -4057,7 +4197,7 @@ export class SessionController {
       this.toast(paneLimitText(MAX_PANES_PER_TAB));
       return false;
     }
-    if (!this.hasSessionCapacity()) return false;
+    if (!this.hasSessionCapacity(options.hostId ?? store.panes[focusedLeafId].hostId)) return false;
     const size = this.paneSizes.get(store.panes[focusedLeafId].viewId) ?? { width: 1e6, height: 1e6 };
     const check = canSplit(size, axis);
     if (!check.ok) {
@@ -4286,6 +4426,7 @@ export class SessionController {
       }
     }
     const target: ShellLaunchTarget = { client: shellClient, isCurrent: launchClientCurrent, canReplay: canReplayReservedLaunch };
+    this.launchesInFlight.set(leafId, normalizeHostId(pane.hostId));
     try {
       const launched = await this.launchWithFallbacks(request, shells, fallbackCwds, pane.hostId, platform, reserved, architecture, gpu, pane.reservedDiskBytes, target, options.transportGeneration).catch(async (error) => {
         // A Windows installer can move a previously recorded native executable during an upgrade.
@@ -4341,12 +4482,24 @@ export class SessionController {
         if (this.detachedPendingLaunches.delete(leafId)) {
           this.workloadSession.set(outcome.workload_id, outcome.session_id);
           this.liveSessions.add(outcome.session_id);
+          this.launchesInFlight.delete(leafId);
           return;
         }
         // 시작하는 동안 pane이 닫혔다 — 방금 생긴 session도 같이 끝낸다
         // (닫힌 터미널의 작업을 daemon에 남기지 않는다).
         // 다른 호스트에 같은 작업 ID가 있어도 방금 실행한 클라이언트는 확인돼 있다.
-        await this.terminateWorkload(outcome.workload_id, outcome.session_id, false, shellClient);
+        // 끝내는 동안에도 세션은 데몬에 있다 — 창만 닫은 것처럼 먼저 적어 둔다. 받아들여진 종료 요청과 종료 통지(session.exited)가
+        // 지우고, 요청이 실패해 세션이 남으면 그 호스트의 자리로 계속 세며 다시 붙이거나 끝낼 수 있다. 실패한 뒤에 적으면
+        // 통지가 실패 응답보다 먼저 온 세션이 뒤늦게 적혀 자리가 돌아오지 않는다.
+        this.workloadSession.set(outcome.workload_id, outcome.session_id);
+        this.liveSessions.add(outcome.session_id);
+        this.launchesInFlight.delete(leafId);
+        const ended = await this.terminateWorkload(outcome.workload_id, outcome.session_id, false, shellClient);
+        // 통지 없이 끝난 것으로만 알려진 작업도 자리를 쥐지 않는다.
+        if (!ended && useWorkbenchStore.getState().workloads.some(w => w.workload_id === outcome.workload_id && isFinishedWorkload(w.state))) {
+          this.workloadSession.delete(outcome.workload_id);
+          this.liveSessions.delete(outcome.session_id);
+        }
         return;
       }
       useWorkbenchStore.getState().paneSessionAssigned(leafId, outcome.session_id, outcome.workload_id);
@@ -4390,9 +4543,11 @@ export class SessionController {
       if (notices.length > 0) this.toast(notices.join(" · "));
       this.workloadSession.set(outcome.workload_id, outcome.session_id);
       this.liveSessions.add(outcome.session_id);
+      this.launchesInFlight.delete(leafId);
       await this.attachPane(leafId, outcome.session_id);
     } catch (error) {
       this.detachedPendingLaunches.delete(leafId);
+      this.launchesInFlight.delete(leafId);
       // 로컬 셸의 응답만 유실됐을 수 있다. 대체 셸·경로까지 실제 전송한 요청 그대로 재시도해야
       // 데몬이 같은 request_id로 이미 생성한 세션을 돌려준다.
       const retry = !remote && error instanceof RpcClientError &&
@@ -4586,7 +4741,7 @@ export class SessionController {
         if (this.hostForWorkload(workloadId) !== hostId) throw new Error("Workload host changed");
         if (target.kind === "running") {
           if (!target.live) {
-            this.toast(t("terminal.resume.alreadyRunning"));
+            this.refuseResume(t("terminal.resume.alreadyRunning"));
             return false;
           }
           this.focusLiveConversation(target.live);
@@ -4597,8 +4752,14 @@ export class SessionController {
         }
         if (target.kind === "resume") {
           const panes = useWorkbenchStore.getState().panes;
-          const existing = Object.values(panes).find(p => p.workloadId === workloadId);
-          await this.resumeAgentSession(target.info, existing ? { leafId: existing.leafId } : { newPane: true });
+          // 앞선 재개가 시작에 실패해 남은 창은 작업 연결이 지워져 작업 id로는 찾지 못한다 — 그 대화를 쥔 채 실패로 남아
+          // 있으면 새 창을 더 열지 않고 그 자리에서 다시 시도한다.
+          const failed = recoveredLeaf ? panes[recoveredLeaf] : undefined;
+          const existing = Object.values(panes).find(p => p.workloadId === workloadId) ??
+            (failed?.phase === "failed" && normalizeHostId(failed.hostId) === hostId && failed.resume?.agent === target.info.agent &&
+              failed.resume.agentSessionId === target.info.agentSessionId ? failed : undefined);
+          // 새 창은 이 작업의 호스트에 연다 — 정하지 않으면 초점 터미널의 호스트를 따라가 다른 컴퓨터에서 시작한다.
+          await this.resumeAgentSession(target.info, existing ? { leafId: existing.leafId } : { newPane: true, hostId });
           const state = useWorkbenchStore.getState();
           const leafId = existing?.leafId ?? Object.keys(state.panes).find(id => !panes[id]);
           if (leafId) {
@@ -4632,6 +4793,17 @@ export class SessionController {
     }
   }
 
+  /**
+   * 이어서 열기를 거절하며 띄운 안내. 일괄 재개의 요약이 그 터미널 이름 옆에 사유로 적는다(요약이 이 안내를 덮는다).
+   * shortcut: 값 하나다(일괄 재개 도중 다른 이어서 열기가 거절되면 그 사유가 섞인다), 사유를 반환값으로 넘기게 되면 없앤다.
+   */
+  private resumeRefusal: string | null = null;
+
+  private refuseResume(message: string): void {
+    this.resumeRefusal = message;
+    this.toast(message);
+  }
+
   /** 일괄 재개가 도는 중인가 — 버튼 연타로 같은 대화를 두 번 띄우지 않는다. */
   private resumingAgents = false;
 
@@ -4650,10 +4822,11 @@ export class SessionController {
     }
     this.resumingAgents = true;
     let resumed = 0;
-    const failedTitles: string[] = [];
+    const failedItems: FailedItem[] = [];
     try {
       for (const workloadId of workloadIds) {
         if (this.disposed) return;
+        this.resumeRefusal = null;
         await this.attachWorkloadTerminal(workloadId, { agentOnly: true });
         if (this.disposed) return;
         if (this.agentWorkloadRevived(workloadId)) {
@@ -4661,19 +4834,24 @@ export class SessionController {
         } else {
           const state = useWorkbenchStore.getState();
           const workload = state.workloads.find((candidate) => candidate.workload_id === workloadId);
-          failedTitles.push(workload ? workloadListTitle(workload, state.panes, state.workloadMemory) : workloadId);
+          // 사유: 이 항목을 거절하며 띄운 안내, 없으면 시작에 실패한 그 창에 남은 오류.
+          const leafId = this.recoveredWorkloadPanes.get(workloadId);
+          const pane = leafId ? state.panes[leafId] : undefined;
+          failedItems.push({
+            title: workload ? workloadListTitle(workload, state.panes, state.workloadMemory) : workloadId,
+            reason: this.resumeRefusal ?? (pane?.phase === "failed" ? pane.error : null),
+          });
         }
       }
     } finally {
       this.resumingAgents = false;
     }
-    // 개별 실패 문구는 한 자리(toast)를 공유하므로 마지막에 대상 이름과 함께 요약한다.
-    const failed = failedTitles.length;
-    const names = failedTitles.slice(0, 2).join(", ");
-    const extra = failed > 2 ? t("queue.resumeAll.more", { count: failed - 2 }) : "";
+    // 개별 실패 문구는 한 자리(toast)를 공유하므로 마지막에 대상 이름·사유와 함께 요약한다.
+    const failed = failedItems.length;
+    const names = failedItemsText(failedItems, (count) => t("queue.resumeAll.more", { count }));
     this.toast(
       failed > 0
-        ? t("queue.resumeAll.partialWithNames", { n: resumed, failed, names, extra })
+        ? t("queue.resumeAll.partialWithNames", { n: resumed, failed, names, extra: "" })
         : t("queue.resumeAll.done", { n: resumed }),
     );
   }
@@ -4924,7 +5102,7 @@ export class SessionController {
     return true;
   }
 
-  attachSessionToNewPane(sessionId: string, workloadId: string | null, explicitHostId?: string): void {
+  attachSessionToNewPane(sessionId: string, workloadId: string | null, explicitHostId?: string, title = t("terminal.reattach")): void {
     const store = useWorkbenchStore.getState();
     const hostId = normalizeHostId(explicitHostId ?? this.sessionHosts.get(sessionId)
       ?? (workloadId ? this.workloadHosts.get(workloadId) : undefined)
@@ -4948,10 +5126,10 @@ export class SessionController {
       // mission·agent-view 탭을 보던 중이면 직접 옮겨야 한다 — 안 그러면 다시 불린
       // 이 함수가 또 탭을 만들며 끝없이 되풀이한다.
       const tabId = this.uuid();
-      store.addTab(tabId, t("terminal.reattach"));
+      store.addTab(tabId, title);
       store.setActiveTab(tabId);
       if (useWorkbenchStore.getState().activeTabId !== tabId) return;
-      this.attachSessionToNewPane(sessionId, workloadId, hostId);
+      this.attachSessionToNewPane(sessionId, workloadId, hostId, title);
       return;
     }
     const cwdSource = store.workloads.find(w => w.workload_id === workloadId)?.cwd ?? null;
@@ -4965,7 +5143,7 @@ export class SessionController {
         tabs: s.tabs.map((t) => (t.id === tab.id && t.kind === "terminal" ? { ...t, root } : t)),
         panes: {
           ...s.panes,
-          [leafId]: this.makePaneMeta(leafId, viewId, sessionId, workloadId, t("terminal.reattach"), cwd, hostId),
+          [leafId]: this.makePaneMeta(leafId, viewId, sessionId, workloadId, title, cwd, hostId),
         },
         focusedLeafId: leafId,
       }));
@@ -4986,7 +5164,7 @@ export class SessionController {
     const ok = useWorkbenchStore.getState().applySplit(
       tab.id,
       focusedLeafId,
-      { leafId, viewId, hostId, sessionId, title: t("terminal.reattach"), cwd },
+      { leafId, viewId, hostId, sessionId, title, cwd },
       this.uuid(),
       "row",
     );
@@ -5223,6 +5401,7 @@ export class SessionController {
           useWorkbenchStore.getState().panePhase(leafId, "exited");
         },
         captureLocalInput: (data) => this.captureBroadcastToSiblings(leafId, data),
+        withholdInput: (data) => withholdInput(pane.viewId, sessionId, (message) => this.toast(message), data),
         onOutputText: (text) => this.handleOutputText(leafId, sessionId, text),
         // 재생에서도 상태줄은 읽는다 — 앱을 다시 켠 뒤 idle인 mcode pane의 타이틀이
         // 다음 프레임까지 비어 있지 않게(스냅샷에 실린 값은 그 뒤 레코드가 갱신한다).
@@ -5650,6 +5829,7 @@ export class SessionController {
       } else {
         this.setHostQueue(hostId, snapshot.queue);
         useWorkbenchStore.getState().setQueue([...this.hostQueues.values()].flat());
+        this.dropFinishedSessions(snapshot.workloads, hostId);
         for (const workload of snapshot.workloads) {
           this.registerWorkloadHost(workload.workload_id, workload.session_id ?? null, hostId);
           const remoteWorkload = { ...workload, hostId };
@@ -5851,7 +6031,7 @@ export class SessionController {
     if (active) {
       this.focusLiveConversation(active);
       // 옮겨 간 것만으로는 '이어서 열기'가 눌린 줄 모른다 — 조용히 끝나지 않게 알린다.
-      this.toast(t("terminal.resume.alreadyRunning"));
+      this.refuseResume(t("terminal.resume.alreadyRunning"));
       return;
     }
     this.preparingAgentResumes.add(key);
@@ -5987,6 +6167,7 @@ export class SessionController {
       info.agent,
       info.agentSessionId,
       autonomySetting(info.agent, usePreferences.getState()),
+      isRunConversation(info.agentSessionId) ? info.cwd : undefined,
     );
     if (!argv) {
       this.toast(t("terminal.resume.launchFailed"));
@@ -6007,7 +6188,7 @@ export class SessionController {
           this.hostPlatforms.set(normalizeHostId(hostId), platform);
         }
       } catch {
-        this.toast(t("terminal.resume.noProgram", { name: agentDisplayName(info.agent) }));
+        this.refuseResume(t("terminal.resume.noProgram", { name: agentDisplayName(info.agent) }));
         return null;
       }
     }
@@ -6021,7 +6202,7 @@ export class SessionController {
       : await this.deps.resolveAgentCommand?.(info.agent, saved).catch(() => null);
     if (this.disposed) return null;
     if (!command) {
-      this.toast(t("terminal.resume.noProgram", { name: agentDisplayName(info.agent) }));
+      this.refuseResume(t("terminal.resume.noProgram", { name: agentDisplayName(info.agent) }));
       return null;
     }
     return { program: command.program, argv: [...command.argv, ...argv], label: agentDisplayName(info.agent), agent: info.agent };
@@ -6035,13 +6216,16 @@ export class SessionController {
    */
   private createAgentPane(info: AgentResumeInfo, hostId: string): { leafId: string; viewId: string } | null {
     const before = useWorkbenchStore.getState().panes;
-    const toastBefore = useWorkbenchStore.getState().toast;
+    const { toast: toastBefore, toastCount: countBefore } = useWorkbenchStore.getState();
     const created = this.newTerminalAt(info.cwd, { deferLaunch: true, hostId });
     const pane = created
       ? Object.values(useWorkbenchStore.getState().panes).find((candidate) => !before[candidate.leafId])
       : undefined;
     if (!pane) {
-      if (useWorkbenchStore.getState().toast === toastBefore) this.toast(t("terminal.resume.launchFailed"));
+      // 같은 안내가 거듭 뜨면 글은 그대로고 횟수만 는다 — 그것도 새로 뜬 안내다(구체적인 사유를 일반 문구로 덮지 않는다).
+      const said = useWorkbenchStore.getState();
+      if (said.toast === toastBefore && said.toastCount === countBefore) this.toast(t("terminal.resume.launchFailed"));
+      else this.resumeRefusal = said.toast;
       return null;
     }
     useWorkbenchStore.getState().paneResume(pane.leafId, info);
@@ -6341,17 +6525,35 @@ export class SessionController {
       void this.deps.quit?.reveal();
       return;
     }
+    // 저장하지 않은 자동 입력 초안은 앱을 끝내면 사라진다. 터미널이 없거나 종료 방식을 기억해 둔 경우에도 먼저 알린다.
+    if (unsavedAutomationDraft()) {
+      useWorkbenchStore.getState().openModal({ kind: "quit", sessions: 0, draftLoss: true });
+      void this.deps.quit?.reveal();
+      return;
+    }
+    void this.decideQuit();
+  }
+
+  /**
+   * 초안 손실 경고에서 종료를 골랐다. 터미널은 경고가 없을 때와 똑같이 정한다: 바로 끝내면 그 진행을 돌려주고,
+   * 터미널을 어떻게 할지 물어야 하면 그 대화상자로 바꾸고 null을 돌려준다.
+   */
+  continueQuit(): Promise<void> | null {
+    if (this.disposed) return null;
+    return this.quitInFlight ?? this.decideQuit();
+  }
+
+  private decideQuit(): Promise<void> | null {
     const active = this.activeWorkloadIds();
     const behavior = usePreferences.getState().quitBehavior;
     if (active.length === 0 || behavior === "keep") {
-      void this.confirmQuit(false);
-      return;
+      return this.confirmQuit(false);
     }
     if (behavior === "terminate") {
-      void this.confirmQuit(true);
-      return;
+      return this.confirmQuit(true);
     }
     this.showQuitDialog(active.length);
+    return null;
   }
 
   private showQuitDialog(sessions: number): void {
@@ -6390,7 +6592,9 @@ export class SessionController {
       if (store.modal?.kind === "quit") store.closeModal();
     })().catch((error) => {
       // 자동 종료가 실패하면 저장한 선택을 바꾸지 않고 이번만 앱을 닫을 수 있게 한다.
-      if (terminate && !this.disposed && useWorkbenchStore.getState().modal?.kind !== "quit") {
+      // 초안 손실 경고에서 바로 끝내려다 실패했을 때도 터미널 선택 창으로 바꾼다.
+      const modal = useWorkbenchStore.getState().modal;
+      if (terminate && !this.disposed && (modal?.kind !== "quit" || modal.draftLoss)) {
         this.showQuitDialog(this.activeWorkloadIds().length);
       }
       this.toast(errorMessage(error, t("quit.failed")));
@@ -6737,11 +6941,18 @@ export class SessionController {
     const results = await Promise.allSettled(
       suspended.map(async (workload) => this.queueWorkloadTransition(workload.workload_id, "resume", workloadHostId(workload))),
     );
-    const failed = results.filter((result) => result.status === "rejected").length;
+    // 실패한 터미널의 이름과 사유도 적는다 — 개수만으로는 어느 줄을 왜 다시 눌러야 하는지 알 수 없다.
+    const state = useWorkbenchStore.getState();
+    const failedItems = results.flatMap((result, index): FailedItem[] => result.status === "rejected" ? [{
+      title: workloadListTitle(suspended[index], state.panes, state.workloadMemory),
+      reason: errorMessage(result.reason, t("terminal.workload.resumeFailed")),
+    }] : []);
+    const failed = failedItems.length;
     const resumed = suspended.length - failed;
     this.toast(
       failed > 0
-        ? t("terminal.workload.resumeAllPartial", { n: resumed, failed })
+        // shortcut: 쌍점으로 잇는다(두 언어 모두 같은 부호를 쓴다), 다른 부호를 쓰는 언어를 더하면 사전의 문구로 옮긴다.
+        ? `${t("terminal.workload.resumeAllPartial", { n: resumed, failed })}: ${failedItemsText(failedItems, (count) => t("queue.resumeAll.more", { count }))}`
         : t("terminal.workload.resumeAllDone", { n: resumed }),
       );
     } finally {
@@ -6788,8 +6999,10 @@ export class SessionController {
     /** Claude 제공자 선택자(claudeProviderFor 결과). 없거나 null이면 라우팅하지 않는다. */
     claudeProvider?: ClaudeProvider | null;
     hostId?: string;
+    /** 시작하면 곧바로 터미널 창으로 연다. 자리를 기다리거나 열 수 없으면 대기열에서 보여 준다. */
+    attach?: boolean;
   }): Promise<boolean> {
-    const focused = useWorkbenchStore.getState().focusedLeafId;
+    const { focusedLeafId: focused, activeTabId: origin } = useWorkbenchStore.getState();
     const hostId = input.hostId ?? (focused ? useWorkbenchStore.getState().panes[focused]?.hostId : undefined) ?? "local";
     const request: LaunchRequest = {
       request_id: this.uuid(),
@@ -6810,11 +7023,18 @@ export class SessionController {
       const outcome = await this.clientForHost(hostId).workloadLaunch(request);
       this.workloadHosts.set(outcome.workload_id, hostId);
       if (outcome.session_id) this.sessionHosts.set(outcome.session_id, hostId);
+      // 데몬은 대기열에 넣은 실행에도 session_id를 준다. 응답을 기다리는 사이 다른 탭으로 갔으면 그 탭의 화면을 나누지 않는다.
+      if (input.attach && outcome.session_id && outcome.state !== "QUEUED" && useWorkbenchStore.getState().activeTabId === origin) {
+        this.attachSessionToNewPane(outcome.session_id, outcome.workload_id, hostId, input.title);
+        if (Object.values(useWorkbenchStore.getState().panes).some(pane => pane.sessionId === outcome.session_id)) return true;
+      }
       useWorkbenchStore.getState().toggleQueueDrawer(true);
       return true;
     } catch (error) {
       const fallback = t("terminal.workload.managedFailed");
-      const message = errorMessage(error, fallback);
+      // 직접 적은 폴더가 틀렸을 때는 데몬의 영어 원문 대신 무엇을 고칠지 알린다.
+      const message = error instanceof RpcClientError && error.code === "CWD_UNAVAILABLE"
+        ? formatLaunchError(error) : errorMessage(error, fallback);
       this.toast(message.trim() ? message : fallback);
       return false;
     }
@@ -7244,6 +7464,7 @@ export class SessionController {
       this.toast(t("terminal.paste.readOnly"));
       return;
     }
+    if (pane && withholdInput(pane.viewId, pane.sessionId, (message) => this.toast(message))) return;
     // xterm의 paste()와 같은 규칙: 개행은 CR로, 괄호는 이 pane의 셸이 DECSET 2004를
     // 켰을 때만(cmd·PowerShell 5는 마커를 문자 그대로 받는다).
     const body = preparePaste(text, false);
@@ -7305,7 +7526,8 @@ export class SessionController {
     for (const leaf of listLeaves(tab.root)) {
       if (leaf.id === originLeafId) continue;
       const pane = store.panes[leaf.id];
-      if (!pane) continue;
+      // 입력이 거절돼 멈춘 창은 사람이 확인할 때까지 배분에서 뺀다(broadcastDrop.ts).
+      if (!pane || inputHeld(pane.viewId, pane.sessionId)) continue;
       views.push({ leafId: leaf.id, viewId: pane.viewId, terminal: this.deps.registry.get(pane.viewId)?.terminal });
     }
     return views;

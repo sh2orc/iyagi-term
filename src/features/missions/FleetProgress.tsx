@@ -1,11 +1,15 @@
 import { type KeyboardEvent, useCallback, useId, useLayoutEffect, useMemo, useRef, useSyncExternalStore } from "react";
+import { useShallow } from "zustand/react/shallow";
 import type { Mission } from "../../generated/Mission";
 import { useI18n } from "../../i18n";
 import type { MissionProgress } from "../daemon/client";
 import { createVisibleTicker } from "../visibleTicker";
-import { activePhaseLabelKey, missionStateLabelKey, primaryCliNames, type LabelTranslate } from "./labels";
-import { ambiguousRepositoryNames, fleetAttention, repositoryName } from "./missionStatus";
+import { activePhaseLabelKey, missionStateLabelKey, primaryCliNames, withHeldState, type LabelTranslate } from "./labels";
+import { ambiguousRepositoryNames, fleetAttention, isRunningMissionState, repositoryName } from "./missionStatus";
+import { requestOrder, selectOpenDecisions } from "./selectors";
+import { useMissionStore, type MissionStoreState } from "./store";
 import { useFleetProgress } from "./useFleetProgress";
+import { STALLED_MS } from "./lastOutput";
 
 export const subscribeFleetMinute = createVisibleTicker(60000);
 const quietAfterMs = 15 * 60000;
@@ -21,6 +25,19 @@ function repositoryInfo(mission: Mission) {
   return item;
 }
 
+/**
+ * 작업 상세가 먼저 여는 요청의 종류와 할 일. `awaiting_request`를 보내지 않는 이전 데몬에서만 쓴다.
+ * 이미 동기화한 작업만 알 수 있고, 카드를 위해 작업 전체를 조회하지 않는다.
+ */
+function knownRequest(state: MissionStoreState, m: Mission): string | undefined {
+  const sync = state.sync[m.id];
+  if (!m.open_decision_count || !sync?.hasSnapshot || BigInt(sync.revision) < BigInt(m.semantic_revision ?? m.revision)) return;
+  const request = [...selectOpenDecisions(state, m.id)].sort(requestOrder)[0];
+  if (!request) return;
+  const task = request.affected_task_ids.length === 1 ? state.tasks[request.affected_task_ids[0]]?.title : "";
+  return request.kind + "\n" + (task ?? "");
+}
+
 export function useFleetStatus(t: LabelTranslate, visible: Mission[], refreshKey: string,
   cliByBinding: ReadonlyMap<string, string> | null) {
   const updates = useFleetProgress(visible, refreshKey);
@@ -30,11 +47,15 @@ export function useFleetStatus(t: LabelTranslate, visible: Mission[], refreshKey
     const result = new Map<Mission, number>();
     if (disconnected) return result;
     for (const m of visible) {
-      if (m.state === "running" && !fleetAttention(m)) result.set(m, Date.parse(m.updated_at) + quietAfterMs);
+      if (!isRunningMissionState(m.state)) continue;
+      const row = updates.progress(m);
+      if (row?.finalizing && row.finalizing_since) {
+        result.set(m, Date.parse(row.finalizing_since) + STALLED_MS);
+      } else if (!fleetAttention(m)) result.set(m, Date.parse(m.updated_at) + quietAfterMs);
     }
     return result;
-  }, [visible, disconnected]);
-  // 매분 전체 카드를 다시 그리지 않고 새로 15분을 넘긴 작업이 있을 때만 갱신한다.
+  }, [visible, disconnected, updates]);
+  // Only refresh when a save or inactivity threshold passes. No new RPC.
   const quietThrough = useSyncExternalStore(subscribeFleetMinute, () => {
     const now = Date.now();
     let latest = -Infinity;
@@ -44,19 +65,25 @@ export function useFleetStatus(t: LabelTranslate, visible: Mission[], refreshKey
     return latest;
   }, () => -Infinity);
 
+  const requests: Record<string, string | undefined> = useMissionStore(useShallow(state =>
+    Object.fromEntries(visible.map(m => [m.id, knownRequest(state, m)]))));
+
   const status = useCallback((m: Mission) => {
     const attention = fleetAttention(m);
     const row = updates.progress(m);
     // 연결이 끊기면 마지막 완료 수만 남기고 실행 작업·CLI·자동 재시도는 새 응답을 기다린다.
     const liveRow = disconnected ? undefined : row;
     const check = updates.retryState(m);
-    const awaitingOnly = m.state === "running" && liveRow?.running === 0 && (liveRow.awaiting_input ?? 0) > 0;
+    const idle = m.state === "running" && liveRow?.running === 0 && !liveRow.starting && !liveRow.stopping;
+    const awaitingOnly = idle && (liveRow.awaiting_input ?? 0) > 0;
+    const savingOnly = idle && !!liveRow.finalizing && !awaitingOnly;
     const waiting = !attention && !awaitingOnly && m.state === "running" ? liveRow?.automatic_wait ?? 0 : 0;
-    const stateLabel = attention === "decision" ? t("missions.team.decisionCount", { count: m.open_decision_count })
-      : attention === "acceptance" ? t("missions.map.review")
-      : awaitingOnly ? t("missions.taskStatus.awaitingInput") : t(missionStateLabelKey(m.state));
+    const stateLabel = attention === "decision" ? withHeldState(t, t("missions.team.decisionCount", { count: m.open_decision_count }), m)
+      : attention === "acceptance" ? withHeldState(t, t("missions.map.review"), m)
+      : awaitingOnly ? t("missions.taskStatus.awaitingInput")
+      : savingOnly ? t("missions.process.exited") : t(missionStateLabelKey(m.state));
     const state = disconnected ? t("missions.fleet.lastKnownState", { state: stateLabel }) : stateLabel;
-    const phaseKey = !disconnected && !awaitingOnly && attention !== "acceptance" ? activePhaseLabelKey(m) : null;
+    const phaseKey = !disconnected && !awaitingOnly && !savingOnly && attention !== "acceptance" ? activePhaseLabelKey(m) : null;
     const phase = phaseKey ? t(phaseKey) : null;
     const note = check === "unavailable" || (check === "retrying" && disconnected) ? t("missions.fleet.progressMissing")
       : check === "retrying" ? t("missions.fleet.progressRetrying")
@@ -64,14 +91,24 @@ export function useFleetStatus(t: LabelTranslate, visible: Mission[], refreshKey
       : awaitingOnly ? ""
       : waiting ? t("missions.fleet.recovering", { count: waiting })
       : liveRow?.repair_cycle ? t("missions.flow.replanning", { count: liveRow.repair_cycle })
-      : (deadlines.get(m) ?? Infinity) <= quietThrough ? t("missions.fleet.quiet") : "";
+      : !liveRow?.finalizing && (deadlines.get(m) ?? Infinity) <= quietThrough ? t("missions.fleet.quiet") : "";
+    // 개수만으로는 할 일을 알 수 없다. 카드와 방은 작업 상세를 열므로 그곳을 안내한다.
+    const nextStep = attention === "decision" && !disconnected && m.state !== "stopping"
+      ? fleetNextStep(t, row?.awaiting_request ? row.awaiting_request.kind + "\n" + (row.awaiting_request.task ?? "") : requests[m.id]) : null;
     const fraction = row?.total ? t("missions.fleet.fraction", { done: row.done, total: row.total }) : "";
     const cli = fleetCliLabel(t, m, liveRow, cliByBinding);
-    const activity = m.state === "running" ? fleetActivity(t, liveRow) : null;
+    // 대기 수는 데몬이 센 값만 쓴다. 수를 보내지 않는 이전 데몬에서는 멈춘 다른 이유가 없을 때만 수 없이 대기라고 알린다.
+    const queued = !idle || attention || awaitingOnly || savingOnly ? ""
+      : liveRow.waiting != null ? liveRow.waiting > 0 && t("missions.board.waiting") + " " + liveRow.waiting
+      : !waiting && liveRow.starting === 0 && !liveRow.repair_cycle && !liveRow.repair_pending &&
+        liveRow.total > liveRow.done && t("missions.board.waiting");
+    const activity = queued ? { label: queued, content: <span className="fleet-now">{queued}</span> }
+      : isRunningMissionState(m.state) ? fleetActivity(t, liveRow,
+        !!liveRow?.finalizing_since && (deadlines.get(m) ?? Infinity) <= quietThrough) : null;
     const { repository, path } = repositoryInfo(m);
     const repoLabel = ambiguous.has(repository) ? path : repository;
-    return { attention, state, phase, awaitingOnly, row, liveRow, check, note, auto: waiting > 0 || (check === "retrying" && !disconnected), fraction, cli, activity, path, repoLabel };
-  }, [updates, t, disconnected, deadlines, quietThrough, cliByBinding, ambiguous]);
+    return { attention, state, phase, awaitingOnly, savingOnly, row, liveRow, check, note, nextStep, auto: waiting > 0 || (check === "retrying" && !disconnected), fraction, cli, activity, path, repoLabel };
+  }, [updates, t, disconnected, deadlines, quietThrough, cliByBinding, ambiguous, requests]);
   return { failed, retrying, recovered, retry, status, disconnected };
 }
 
@@ -188,19 +225,38 @@ export function ProgressNotice({ failed, retrying, recovered, retry, cursor }: {
 
 // The progress response names only the first running task. Keep the total
 // outside its truncated title and use the same text for the button hint.
-export function fleetActivity(t: LabelTranslate, row: MissionProgress | undefined) {
+function fleetNextStep(t: LabelTranslate, request?: string) {
+  const [kind, task] = request?.split("\n") ?? [];
+  const next = t("missions.fleet.answerInDetail");
+  const title = kind && t(`missions.banner.kind.${kind}`);
+  return {
+    label: [title, task, next].filter(Boolean).join(" · "),
+    content: <>
+      {title && <span className="fleet-now"><b data-waiting>{title}</b>{task && <bdi>{task}</bdi>}</span>}
+      <small>{next}</small>
+    </>,
+  };
+}
+
+export function fleetActivity(t: LabelTranslate, row: MissionProgress | undefined, stalled = false) {
   if (!row) return null;
   const waiting = row.awaiting_input ?? 0;
-  if (row.running <= 0 && !waiting) return null;
+  const saving = row.finalizing
+    ? t(stalled ? "missions.process.resultStalled" : "missions.process.savingResult") + " " + row.finalizing : "";
+  const moving = [row.starting && t("missions.taskStatus.starting") + " " + row.starting,
+    row.stopping && t("missions.runState.stopping") + " " + row.stopping].filter(Boolean).join(" · ");
+  if (row.running <= 0 && !waiting && !saving && !moving) return null;
   const task = row.running > 0 ? row.current_task?.trim() : undefined;
-  const count = waiting ? (row.running > 0 ? t("missions.flow.runningTasks", { count: row.running }) : "")
+  const count = waiting || saving || moving ? (row.running > 0 ? t("missions.flow.runningTasks", { count: row.running }) : "")
     : row.running > 1 || !task ? t("missions.fleet.runningTasks", { count: row.running }) : "";
   const input = waiting ? t("missions.flow.waitingTasks", { count: waiting }) : "";
   return {
-    label: [count, input, task].filter(Boolean).join(" · "),
+    label: [count, moving, input, saving, task].filter(Boolean).join(" · "),
     content: <span className="fleet-now">
       {count && <b>{count}</b>}
+      {moving && <b>{moving}</b>}
       {input && <b data-waiting>{input}</b>}
+      {saving && <b data-waiting={stalled || undefined}>{saving}</b>}
       {task && <bdi>{task}</bdi>}
     </span>,
   };
@@ -215,7 +271,7 @@ export function FleetMeter({ row }: { row?: MissionProgress }) {
 
 export function fleetCliLabel(t: LabelTranslate, mission: Mission, row: MissionProgress | undefined,
   cliByBinding: ReadonlyMap<string, string> | null) {
-  if (mission.state !== "running" || !row || row.running <= 0) {
+  if (!isRunningMissionState(mission.state) || !row || row.running <= 0) {
     const names = primaryCliNames(mission, cliByBinding);
     return names ? t("missions.list.primaryCli", { names }) : "";
   }

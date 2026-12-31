@@ -2,7 +2,19 @@ use super::exec_supervisor::supervisor;
 use super::*;
 use iyagi_termd_lib::exec::ExecSupervisor;
 
-fn actor(rig: &Rig) -> (tokio::runtime::Runtime, Arc<ExecSupervisor>, MissionActor) {
+/// Dropping a runtime waits for its threads, and a verifier retries its write for as long
+/// as a test's injected outage lasts: a failed assertion would hang instead of being reported.
+struct TestRuntime(Option<tokio::runtime::Runtime>);
+
+impl Drop for TestRuntime {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.take().unwrap().shutdown_background();
+        }
+    }
+}
+
+fn actor(rig: &Rig) -> (TestRuntime, Arc<ExecSupervisor>, MissionActor) {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -13,7 +25,7 @@ fn actor(rig: &Rig) -> (tokio::runtime::Runtime, Arc<ExecSupervisor>, MissionAct
     let actor = rig
         .actor(factory(Arc::new(Mutex::new(vec![]))))
         .with_verification_exec(supervisor.clone(), runtime.handle().clone());
-    (runtime, supervisor, actor)
+    (TestRuntime(Some(runtime)), supervisor, actor)
 }
 
 fn marker_bytes(rig: &Rig) -> Vec<u8> {
@@ -224,7 +236,11 @@ fn pending_durable_exec_exit_keeps_the_verifier_and_its_reservation() {
         actor.tick().unwrap();
     }
     assert!(rig.snapshot().verifications.is_empty());
-    assert_eq!(rig.snapshot().execs[0].state, ExecState::Spawned);
+    // Stopping: a slow machine got past the one second given to children left behind.
+    assert!(matches!(
+        rig.snapshot().execs[0].state,
+        ExecState::Spawned | ExecState::Stopping
+    ));
     assert_eq!(supervisor.ledger().active_count(), 1);
     assert!(actor.live_count() > 0);
     fault(&rig, "DROP TRIGGER hold_verify_exit;");

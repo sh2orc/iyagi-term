@@ -24,6 +24,7 @@ import { FleetDecisionReview, reviewableRequest } from "./FleetDecisionReview";
 import { replyIssues, savedReplyLabel } from "./ReplyIssues";
 import { liveRecipient } from "./messageSubmission";
 import { fleetShell } from "./fleetShell";
+import { useKeptScroll } from "./keepScroll";
 import {
   deliveryReviewLabel, fleetChatPosition, fleetInboxes, instructionReceipt, newerNote, pendingNotes, rememberNote,
   type FleetChatPosition, type NoteCursor, type NoteStamp, type NoteVisit,
@@ -32,10 +33,14 @@ import { cliName, compactBlockedReason, deliveryLabelKey, failureAttemptLabel, i
 import { assignmentKey, officeExecution } from "./officeAssignment";
 import { repairLinks } from "./useRepairLinks";
 import { missionReadGuard, syncRetryDelayMs, useMissionConnectionStore } from "./missionConnection";
-import { fleetAttention, isFinishedMissionState, missionListGroup, repositoryName } from "./missionStatus";
+import { fleetAttention, isFinishedMissionState, isRunningMissionState, missionListGroup, repositoryName } from "./missionStatus";
 import { canOpenModelChoice, earlierWait, laneFor, lanes, modelChoiceTarget, needsModelChoice, sameModelHold, waitsForDependency, type ModelChoiceTarget } from "./orchestrationLanes";
 import { AutomaticWaitSummary, automaticWaitText } from "./RateLimitNotice";
 import { StalledMark } from "./RunLiveness";
+import { closedProcessAt, STALLED_MS } from "./lastOutput";
+import { ownedExec } from "./runReconciliation";
+import { subscribeFleetMinute } from "./FleetProgress";
+import type { ExecRecord } from "../../generated/ExecRecord";
 import { currentRequestsForMission, displayRun, hasRepeatedInternalFailure, isCurrentRequest, isReconciledDecision,
   isReturnedQuestion, isTaskFailureDecision, LIVE_RUN_STATES, matchesTaskInput, planningSetupFailureKey, requestOrder,
   selectOpenDecisions, selectPriorAuthFailure, selectPrimaryRun, selectRepairOwners, taskDecisions } from "./selectors";
@@ -53,10 +58,12 @@ function summarize(pages: SnapshotPage[], mission: Mission, inspector: boolean) 
   const answers = new Map<string, Decision>();
   const receipts: Message[] = [];
   const activeRuns: Run[] = [];
+  const execs: Record<string, ExecRecord> = Object.create(null);
   const pastRuns: Run[] = [];
   let latest: Run | null = null;
   for (const page of pages) {
     for (const entity of page.entities) {
+      if (entity.kind === "exec" && entity.value.mission_id === missionId) execs[entity.value.id] = entity.value;
       if (inspector && entity.kind === "message" && entity.value.target_task_id) {
         if (entity.value.role !== "system") messages.push(entity.value);
         else if (entity.value.delivery === "unknown" || entity.value.delivery === "rejected") receipts.push(entity.value);
@@ -73,11 +80,6 @@ function summarize(pages: SnapshotPage[], mission: Mission, inspector: boolean) 
           continue;
         }
         activeRuns.push(run);
-        // 활동 기록이 있는 실행을 우선하고, 모두 출력 전일 때만 시작 시각을 비교한다.
-        if (!latest || (run.last_activity_at ?? "") > (latest.last_activity_at ?? "") ||
-            (!run.last_activity_at && !latest.last_activity_at && (run.started_at ?? "") > (latest.started_at ?? ""))) {
-          latest = run;
-        }
       }
       if (entity.kind === "decision" && entity.value.state === "open") {
         const decision = entity.value;
@@ -117,6 +119,7 @@ function summarize(pages: SnapshotPage[], mission: Mission, inspector: boolean) 
   const counts = { attention: 0, running: 0, waiting: 0, finished: 0 };
   const runningIds = new Set<string>();
   const waitingRuns = new Set<string>();
+  const saving = new Map<string, number>();
   const inputTasks = new Set<string>();
   for (const run of activeRuns) {
     const task = byId.get(run.task_id);
@@ -126,7 +129,19 @@ function summarize(pages: SnapshotPage[], mission: Mission, inspector: boolean) 
         (inputs.has(run.id) || task.state === "awaiting_input"))) {
       waitingRuns.add(run.id);
       inputTasks.add(run.task_id);
-    } else if (run.state === "running") runningIds.add(run.task_id);
+    } else if (run.state === "running") {
+      const ended = closedProcessAt(run, ownedExec(execs, run));
+      if (task?.active_run_id === run.id && Number.isFinite(ended)) saving.set(run.id, ended);
+      else runningIds.add(run.task_id);
+    }
+    // Prefer a process that can still produce output. A closed process can
+    // have the newest timestamp when a parallel sibling is still working.
+    if (!latest || saving.has(latest.id) !== saving.has(run.id)) {
+      if (!latest || !saving.has(run.id)) latest = run;
+    } else if ((run.last_activity_at ?? "") > (latest.last_activity_at ?? "") ||
+        (!run.last_activity_at && !latest.last_activity_at && (run.started_at ?? "") > (latest.started_at ?? ""))) {
+      latest = run;
+    }
   }
   let dependency: { task: string; parentId: string } | undefined;
   let done = 0;
@@ -182,7 +197,9 @@ function summarize(pages: SnapshotPage[], mission: Mission, inspector: boolean) 
     // A returned question can outlive the provider process.
     if (task.state === "awaiting_input" && !task.active_run_id) inputTasks.add(task.id);
     const waitingForInput = inputTasks.has(task.id);
-    const lane = waitingForInput ? "attention" : task.id === planId && execution && !needsDecision
+    const lane = waitingForInput ? "attention"
+      : !needsDecision && task.active_run_id && saving.has(task.active_run_id) ? "waiting"
+      : task.id === planId && execution && !needsDecision
       ? execution.lane : laneFor(task, needsDecision);
     counts[lane]++;
     const dependencyWait = waitsForDependency(task);
@@ -258,7 +275,7 @@ function summarize(pages: SnapshotPage[], mission: Mission, inspector: boolean) 
       };
     }),
     hasTasks: tasks.length > 0, live: activeRuns.length, latestId: latest?.id,
-    executing: runningIds.size, inputCount: inputTasks.size,
+    executing: runningIds.size, inputCount: inputTasks.size, saving,
     awaitingOnly: inputTasks.size > 0 && waitingRuns.size === activeRuns.length,
     readyTask, waitingTask: dependency?.task ?? plannedTask,
     runningParent: dependency && byId.get(dependency.parentId)?.title,
@@ -735,7 +752,10 @@ function useFleetSnapshot(mission: Mission, showOutput: boolean, selectedRunId: 
   // 시간·활동만 바뀌면 집계는 그대로다. 여러 실행 중 최신 출력을 고를 때만 활동 시각도 필요하다.
   const selected = selectedRunId ? snapshot?.summary?.activityRows.find(run => run.id === selectedRunId) : undefined;
   const multipleRuns = (snapshot?.summary?.live ?? 0) > 1;
-  const trackLatest = showOutput && !selected && multipleRuns;
+  // A checkpoint cannot change the automatic source when at most one
+  // process remains. Keep the other logs available for manual selection.
+  const trackLatest = showOutput && !selected && !!snapshot?.summary &&
+    snapshot.summary.live - snapshot.summary.saving.size > 1;
   // 시간·활동 알림이 자동 재시도 한도를 우회하지 않도록 최종 실패도 같은 상태로 유지한다.
   const sameTasks = snapshot?.revision === revision || !!(snapshot &&
     snapshot.semantic === semantic && BigInt(snapshot.revision) < BigInt(revision));
@@ -1021,6 +1041,19 @@ function ExecutionCounts({
     useFleetSnapshot(mission, showOutput && !waitForChat, source ?? "", !!onChat);
   // 연결 전의 완료 수와 기록은 보존하고, 실행·대기·조치 안내는 연결된 동안만 표시한다.
   const summary = disconnected ? undefined : snapshot;
+  // The fleet may only have paged RPC results, with no open task tab.
+  // Refresh this card when an exit crosses the delay threshold, not per tick.
+  const stalledThrough = useSyncExternalStore(subscribeFleetMinute, () => {
+    let through = -Infinity;
+    if (summary?.saving.size) {
+      const cutoff = Date.now() - STALLED_MS;
+      for (const ended of summary.saving.values()) {
+        if (ended <= cutoff) through = Math.max(through, ended);
+      }
+    }
+    return through;
+  }, () => -Infinity);
+  const saveLabel = t(stalledThrough > -Infinity ? "missions.process.resultStalled" : "missions.process.savingResult");
   // 처음 연 시점의 최신 메모만 기준으로 남긴다. 새로고침과 로그 변경은 읽음 처리하지 않는다.
   useLayoutEffect(() => {
     if (!onInitialNotes || initialNotes || !summary) return;
@@ -1043,6 +1076,7 @@ function ExecutionCounts({
     item !== request && item.review && item.kind === "product" && replyDrafts.has(item.id)) : undefined;
   const rest = requests.filter(item => item !== request && item !== draft);
   const statusRef = useRef<HTMLSpanElement>(null);
+  useKeptScroll(statusRef, ".fleet-inspector", !!summary);
   useLayoutEffect(() => {
     if (!summary || !returnReview?.current) return;
     const destination = returnReview.current;
@@ -1103,14 +1137,14 @@ function ExecutionCounts({
     if (!pendingChat || !summary || !onRestoreChat) return;
     const run = summary.activityRows.find(row => row.id === pendingChat.runId);
     const task = run?.task;
-    onRestoreChat(run && task && task.id === pendingChat.taskId && liveRecipient(mission, task, run)
+    onRestoreChat(run && !summary.saving.has(run.id) && task && task.id === pendingChat.taskId && liveRecipient(mission, task, run)
       ? { task, runId: run.id, cli: run.cli, label: runLabels?.get(run.id), restored: true,
           noteCursor: pendingChat.noteCursor, returnNote: pendingChat.returnNote, returnChat: pendingChat.returnChat } : null);
   }, [pendingChat, summary, mission, onRestoreChat, runLabels]);
-  const activeCli = summary?.activityRows.find(run => run.cli)?.cli;
+  const activeCli = summary && summary.activityRows.find(run => run.cli && !summary.saving.has(run.id))?.cli;
   // The inspector already has a snapshot. Wait until chat opens to load a full conversation.
-  const replacement = missedChat && summary?.activityRows.find(row => row.task && row.task.id === missedChat.taskId &&
-    row.id !== missedChat.runId && liveRecipient(mission, row.task, row));
+  const replacement = missedChat && summary && summary.activityRows.find(row => row.task && row.task.id === missedChat.taskId &&
+    row.id !== missedChat.runId && !summary.saving.has(row.id) && liveRecipient(mission, row.task, row));
   const currentConnection = missedChat && missionReadGuard(client);
   const pickerRef = useInspectorOutputRef();
   const pinRef = useInspectorOutputRef();
@@ -1144,7 +1178,7 @@ function ExecutionCounts({
     let next: { note: NoteStamp; target: FleetRecipient } | undefined;
     for (const run of summary.activityRows) {
       const task = run.task;
-      if (!run.peers.length || run.id === chatRun || !task || !liveRecipient(mission, task, run)) continue;
+      if (!run.peers.length || run.id === chatRun || !task || summary.saving.has(run.id) || !liveRecipient(mission, task, run)) continue;
       const pending = pendingNotes(run.peers, bookmarks.get(run.id), initialNotes.get(run.id));
       if (!pending) continue;
       counts.set(run.id, pending);
@@ -1235,7 +1269,10 @@ function ExecutionCounts({
     </button>;
   };
   const showInput = mission.state === "running" && !!summary?.inputCount;
-  const missionStatus = <FleetMissionStatus mission={statusMission} awaitingOnly={showInput && summary?.awaitingOnly} />;
+  const savingOnly = summary?.saving.size && summary.saving.size === summary.live && !decisionCount && mission.state === "running";
+  const missionStatus = <FleetMissionStatus mission={statusMission} awaitingOnly={showInput && summary?.awaitingOnly}
+    // 작업 상세에는 결과를 바로 여는 단추가 있다.
+    saving={savingOnly ? saveLabel : undefined} resultHint={!onChat} />;
   const stats = snapshot && <>
     {snapshot.pastClis && <span>{t("missions.list.cliHistory", { names: snapshot.pastClis })}</span>}
     {!registerWaiting && <span className="fleet-usage">
@@ -1281,7 +1318,10 @@ function ExecutionCounts({
     <span ref={statusRef} data-execution-status aria-atomic="true" aria-live={registerFailure ? undefined : "polite"}
       className={errorText ? "mission-list-decisions" : !summary ? "muted" : undefined}>
       {errorText ?? (retrying ? t("missions.fleet.retrying") : !summary ? t("missions.fleet.loading") :
-        <strong>{showInput ? <>
+        <strong>{summary.saving.size ? <>
+          {t("missions.team.liveCount", { count: summary.executing })} · {saveLabel} {summary.saving.size}
+          {showInput && <> · {t("missions.flow.waitingTasks", { count: summary.inputCount })}</>}
+        </> : showInput ? <>
           {summary.executing > 0 && <>{t("missions.flow.runningTasks", { count: summary.executing })} · </>}
           <span className="mission-list-decisions">{t("missions.flow.waitingTasks", { count: summary.inputCount })}</span>
         </> : t("missions.team.liveCount", { count: summary.live })} · {completed}</strong>)}
@@ -1295,8 +1335,8 @@ function ExecutionCounts({
       </span>
     )}
     {missedChat && onChat && <ResumeAgentChat task={replacement?.task}
-      model={replacement && [replacement.cli, replacement.observedModel || replacement.requestedModel || replacement.assignedModel,
-        replacement.effort && "Effort " + replacement.effort].filter(Boolean).join(" · ")}
+      model={replacement ? [replacement.cli, replacement.observedModel || replacement.requestedModel || replacement.assignedModel,
+        replacement.effort && "Effort " + replacement.effort].filter(Boolean).join(" · ") : undefined}
       open={() => {
         if (!replacement?.task || !currentConnection?.()) return;
         const store = useMissionStore.getState();
@@ -1458,11 +1498,13 @@ function ExecutionCounts({
           : run.requestedModel ? "missions.office.requestedModel" : "missions.office.assignedModel";
         const model = <>{modelName && ` · ${t(modelLabel)} · ${modelName}`}{run.effort && " · Effort " + run.effort}</>;
         const { input, waitingForInput } = run;
-        const state = waitingForInput && input && input.count > 1 ? t("missions.tabBadge.decision", { count: input.count })
+        const ended = summary.saving.get(run.id);
+        const state = ended !== undefined ? t(ended <= stalledThrough ? "missions.process.resultStalled" : "missions.process.savingResult")
+          : waitingForInput && input && input.count > 1 ? t("missions.tabBadge.decision", { count: input.count })
           : runStateLabel(t, waitingForInput ? "awaiting_input" : run.state);
-        if (!onChat || !task || !liveRecipient(mission, task, run)) {
+        if (ended !== undefined || !onChat || !task || !liveRecipient(mission, task, run)) {
           return <span key={run.id} data-fleet-run={run.id} className={parallel ? "mission-fleet-run" : undefined}>
-            {sourceTag}{cli}{state}<StalledMark runId={run.id} />{taskLabel}{model}
+            {sourceTag}{cli}{state}{ended === undefined && <StalledMark runId={run.id} />}{taskLabel}{model}
           </span>;
         }
         const role = roleLabel(t, task.role);
@@ -1522,7 +1564,9 @@ function ExecutionCounts({
   </>;
 }
 
-export function FleetMissionStatus({ mission, awaitingOnly }: { mission: Mission; awaitingOnly?: boolean }) {
+export function FleetMissionStatus({ mission, awaitingOnly, saving, resultHint = true }: {
+  mission: Mission; awaitingOnly?: boolean; saving?: string; resultHint?: boolean;
+}) {
   const { t } = useI18n();
   const disconnected = useMissionConnectionStore(state => state.status === "disconnected");
   const state = t(missionStateLabelKey(mission.state));
@@ -1530,12 +1574,12 @@ export function FleetMissionStatus({ mission, awaitingOnly }: { mission: Mission
   return <>
     <span className="mission-fleet-state" data-attention={attention ?? undefined}>
       {attention === "decision" && !awaitingOnly && <strong>{t("missions.list.group.decision")} · </strong>}
-      {disconnected ? t("missions.fleet.lastKnownState", { state }) : awaitingOnly ? t("missions.taskStatus.awaitingInput") : state}
+      {disconnected ? t("missions.fleet.lastKnownState", { state }) : awaitingOnly ? t("missions.taskStatus.awaitingInput") : saving ?? state}
       {mission.state === "draft"
         ? ` · ${t("missions.fleet.startDraft", { start: t("missions.draft.start") })}`
         : !awaitingOnly && !isFinishedMissionState(mission.state) && ` · ${t(phaseLabelKey(mission.phase))}`}
     </span>
-    {attention === "acceptance" && (
+    {attention === "acceptance" && resultHint && (
       <span className="mission-list-decisions">
         {t("missions.fleet.reviewResult", { result: t("missions.result.title") })}
       </span>
@@ -1614,7 +1658,7 @@ export function MissionFleet({ missions, page, onPage, onOpen, cliByBinding, sho
   const [activated, setActivated] = useState(false);
   useLayoutEffect(() => {
     if (activated || !grid.current) return;
-    const dialog = grid.current.closest('[role="dialog"]');
+    const dialog = grid.current.closest('.mission-fleet-page, [role="dialog"]');
     const bottom = dialog?.getBoundingClientRect().bottom || window.innerHeight;
     if (typeof IntersectionObserver === "undefined" || grid.current.getBoundingClientRect().top < bottom) {
       setActivated(true);
@@ -1648,7 +1692,7 @@ export function MissionFleet({ missions, page, onPage, onOpen, cliByBinding, sho
     </nav>}
     {waitingCount > 0 && <div role="status" data-testid="fleet-page-summary">
       {t("missions.fleet.pageSummary", {
-        running: visible.filter(m => m.state === "running").length,
+        running: visible.filter(m => isRunningMissionState(m.state)).length,
         waiting: waitingCount,
         failed: visible.filter(m => m.state === "failed").length,
       })}

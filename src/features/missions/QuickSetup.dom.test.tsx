@@ -16,7 +16,7 @@ import type { Role } from "../../generated/Role";
 import type { TeamTemplate } from "../../generated/TeamTemplate";
 import type { TemplateSaveParams } from "../../generated/TemplateSaveParams";
 import { t, useI18nStore } from "../../i18n";
-import { useWorkbenchStore } from "../../store/workbenchStore";
+import { selectActiveTab, useWorkbenchStore } from "../../store/workbenchStore";
 import * as links from "../security/linkOpener";
 import { RpcClientError } from "../daemon/client";
 import { TeamSessionError } from "./codexSession";
@@ -483,6 +483,7 @@ it.each(["ko", "en"] as const)("%s 공식 설치 안내는 누락된 CLI만 열�
       ["Codex", "https://developers.openai.com/codex/cli/"],
       ["Claude Code", "https://code.claude.com/docs/en/quickstart"],
       ["Gemini CLI", "https://geminicli.com/docs/get-started/installation/"],
+      ["Kimi", "https://moonshotai.github.io/kimi-code/"],
       ["OpenCode", "https://opencode.ai/docs/"],
     ]) {
       click(guide(name)!);
@@ -3213,7 +3214,7 @@ it("관제에서 팀만 먼저 만들면 선택한 팀과 기존 목표로 돌�
     expect(document.activeElement).toBe(goal());
     expect(create).not.toHaveBeenCalled();
     pressKey(goal()!, "Escape");
-    expect(useWorkbenchStore.getState().modal?.kind).toBe("mission-list");
+    expect(selectActiveTab(useWorkbenchStore.getState())?.kind).toBe("fleet");
     expect(missionListReturn(useWorkbenchStore.getState())).toMatchObject(scope);
   } finally {
     ui.unmount();
@@ -4135,7 +4136,7 @@ it("팀만 저장하면 관제로 돌아가고 사용자가 원할 때 새 작�
     expect(create).not.toHaveBeenCalled();
     const state = useWorkbenchStore.getState();
     expect(state.missionCreate).toBeNull();
-    expect(state.modal?.kind).toBe("mission-list");
+    expect(selectActiveTab(state)?.kind).toBe("fleet");
     const origin = missionListReturn(state);
     expect(origin).toMatchObject(scope);
     const team = save.mock.calls[0][0].template;

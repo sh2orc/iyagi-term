@@ -1,0 +1,15 @@
+.fleet-cli-launch {
+  padding: 10px 14px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--bg-panel);
+}
+.fleet-cli-launch > summary { cursor: pointer; font-weight: 600; }
+.fleet-cli-launch > div { display: grid; grid-template-columns: minmax(0, 1fr); justify-items: start; gap: 10px; margin-top: 10px; }
+.fleet-cli-launch label { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; max-width: 100%; }
+.fleet-cli-launch :is(select, input) { min-width: 0; max-width: 100%; min-height: 32px; }
+.fleet-cli-launch input { width: 30rem; }
+.fleet-cli-launch .empty-quickstart { margin: 0; align-items: flex-start; text-align: start; }
+.fleet-cli-launch .empty-cli-list { justify-content: flex-start; }
+/* 첫 화면에서는 위에 있는 새 작업·팀 카드와 폭을 맞춘다(missionList.css의 650px). */
+.mission-list-empty + .fleet-cli-launch { box-sizing: border-box; width: min(100%, 650px); align-self: center; }

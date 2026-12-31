@@ -755,6 +755,108 @@ describe("SessionController transport recovery", () => {
     }
   });
 
+  it("재접속이 오래 실패해 실패로 보이는 창에는 연결 복구 중임을 남기고, 다시 붙으면 지운다", async () => {
+    const options = { sessions: ["s-1", "s-2"], restarted: false, reconnectFails: new Error("offline") as Error | undefined };
+    const { controller, dropTransport } = await shellRestartHarness(options);
+    const panes = () => useWorkbenchStore.getState().panes;
+    try {
+      await dropTransport();
+      // 조용히 다시 시도하는 동안에는 화면 복원 단계의 "다시 연결 중"이다.
+      expect(panes()["leaf-s-1"]).toMatchObject({ phase: "replaying", recoveringTransport: true });
+      for (let i = 0; i < 40 && panes()["leaf-s-1"].phase !== "failed"; i++) {
+        await vi.advanceTimersByTimeAsync(2000);
+      }
+      // 실패로 보여도 끊긴 것은 연결이다 — 세션이 끝난 실패(탭의 "끝난 터미널", 자동 입력 대상 제외)와 구분된다.
+      for (const session of options.sessions) {
+        expect(panes()[`leaf-${session}`]).toMatchObject({ phase: "failed", recoveringTransport: true, sessionId: session });
+      }
+      options.reconnectFails = undefined;
+      controller.retryPane("leaf-s-1");
+      await flush(32);
+      for (const session of options.sessions) {
+        expect(panes()[`leaf-${session}`]).toMatchObject({ phase: "live", error: null, recoveringTransport: false, sessionId: session });
+      }
+    } finally {
+      controller.dispose();
+    }
+  });
+
+  it("연결은 돌아왔는데 다시 붙기만 계속 시간 초과하면 실패로 보여도 다시 붙는 중임을 남기고, 붙으면 지운다", async () => {
+    // 여덟 번까지는 조용히(1·2·4·8·15·15·15·15초), 아홉 번째 실패부터 사유를 보이되 15초마다 계속 붙는다.
+    const { controller, dropTransport } = await shellRestartHarness({ sessions: ["s-1"], restarted: false, attachTimeouts: 9 });
+    const pane = () => useWorkbenchStore.getState().panes["leaf-s-1"];
+    try {
+      // 창이 붙은 지 10초가 지난 평소 상태에서 시작한다.
+      await vi.advanceTimersByTimeAsync(12_000);
+      await dropTransport();
+      expect(pane().phase).toBe("replaying");
+      for (let second = 0; second < 100 && pane().phase !== "failed"; second++) await vi.advanceTimersByTimeAsync(1000);
+      // 연결은 살아 있다 — 끊긴 것은 이 창의 다시 붙기뿐이고, 세션이 끝났다는 답은 온 적이 없다.
+      expect(lastTransportStatus()).toMatchObject({ connected: true });
+      expect(pane()).toMatchObject({ phase: "failed", recoveringTransport: true, sessionId: "s-1" });
+      expect(pane().error).toContain("rpc timed out");
+      await vi.advanceTimersByTimeAsync(15_000);
+      await flush(32);
+      expect(pane()).toMatchObject({ phase: "live", error: null, recoveringTransport: false, sessionId: "s-1" });
+    } finally {
+      controller.dispose();
+    }
+  });
+
+  it("다시 붙기를 되풀이하다 세션이 없다는 답을 받으면 다시 붙는 중 표시 없이 실패로 끝난다", async () => {
+    const { controller, client, dropTransport } = await shellRestartHarness({ sessions: ["s-1"], restarted: false, attachTimeouts: 9 });
+    const pane = () => useWorkbenchStore.getState().panes["leaf-s-1"];
+    try {
+      await vi.advanceTimersByTimeAsync(12_000);
+      await dropTransport();
+      for (let second = 0; second < 100 && pane().phase !== "failed"; second++) await vi.advanceTimersByTimeAsync(1000);
+      expect(pane()).toMatchObject({ phase: "failed", recoveringTransport: true });
+      const attach = vi.spyOn(client, "sessionAttach").mockRejectedValue(new RpcClientError("INVALID_ARGUMENT", "unknown session", false));
+      await vi.advanceTimersByTimeAsync(15_000);
+      await flush(32);
+      expect(attach).toHaveBeenCalledOnce();
+      expect(pane()).toMatchObject({ phase: "failed", recoveringTransport: false });
+      expect(pane().error).toContain("unknown session");
+      // 끝난 실패는 스스로 다시 붙지 않는다.
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(attach).toHaveBeenCalledOnce();
+    } finally {
+      controller.dispose();
+    }
+  });
+
+  it("붙은 지 10초가 안 된 창의 다시 붙기가 지연돼도 재시도 예약을 지우지 않고 끝내 다시 붙는다", async () => {
+    // 복구 직후와 1·2·4초 뒤 네 번 시간 초과하고 다섯 번째(8초 뒤)에 붙는다. 창이 처음 붙은 지 10초째,
+    // "정상으로 10초를 버텼다"는 타이머가 그 사이에 만료된다 — 복구 중인 창의 다음 재시도를 지우면 창이 굳는다.
+    const { controller, client, dropTransport } = await shellRestartHarness({ sessions: ["s-1"], restarted: false, attachTimeouts: 4 });
+    const pane = () => useWorkbenchStore.getState().panes["leaf-s-1"];
+    try {
+      expect(pane().phase).toBe("live");
+      const attach = vi.spyOn(client, "sessionAttach");
+      await dropTransport(); // 4초째: 연결은 돌아왔고 첫 다시 붙기가 시간 초과했다.
+      expect(pane().phase).toBe("replaying");
+      expect(attach).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(8_000); // 12초째: 5·7·11초의 재시도가 모두 시간 초과했다.
+      expect(attach).toHaveBeenCalledTimes(4);
+      expect(pane().phase).toBe("replaying");
+      await vi.advanceTimersByTimeAsync(8_000); // 20초째: 19초의 재시도가 붙었다.
+      await flush(32);
+      expect(attach).toHaveBeenCalledTimes(5);
+      expect(pane()).toMatchObject({ phase: "live", error: null, sessionId: "s-1" });
+
+      // 정상으로 10초를 버틴 뒤에는 예전처럼 횟수를 지운다 — 다음 지연은 다시 1초 뒤에 붙는다(지우지 않았다면 15초 뒤).
+      await vi.advanceTimersByTimeAsync(11_000);
+      attach.mockRejectedValueOnce(new RpcClientError("BUSY", "rpc timed out", true));
+      await dropTransport();
+      await vi.advanceTimersByTimeAsync(1_000);
+      await flush(32);
+      expect(attach).toHaveBeenCalledTimes(7);
+      expect(pane().phase).toBe("live");
+    } finally {
+      controller.dispose();
+    }
+  });
+
   it("재접속이 실패해도 이미 끝난 창의 종료 오버레이는 실패로 덮지 않는다", async () => {
     const { controller, dropTransport, reconnectTransport } = await shellRestartHarness({
       sessions: ["s-1", "s-2"],

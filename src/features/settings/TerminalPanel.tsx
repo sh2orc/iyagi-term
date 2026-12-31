@@ -499,6 +499,9 @@ function CustomShells(props: { inputId: string; custom: ShellProfile[] }): JSX.E
   const labelRef = useRef<HTMLInputElement>(null);
   const programRef = useRef<HTMLInputElement>(null);
   const argvRef = useRef<HTMLInputElement>(null);
+  // 목록 단추를 누른 수단은 pointerdown에서 읽는다 — WebKit은 두드림의 클릭을 mouse로 알린다.
+  const listPointer = useRef("");
+  const listTapAt = useRef(-Infinity);
   const errorId = `${props.inputId}-error`;
   const labelInvalid = error === "invalid" ? !label.trim()
     : error === "duplicate" && props.custom.some(profile => profile.label === label.trim());
@@ -573,7 +576,23 @@ function CustomShells(props: { inputId: string; custom: ShellProfile[] }): JSX.E
       {props.custom.length === 0 ? (
         <p className="muted">{t("settings.customShell.empty")}</p>
       ) : (
-        <ul className="custom-shell-list">
+        <ul className="custom-shell-list" onKeyDown={event => {
+          // 삭제·취소·삭제 확인은 새로 누른 것만 받는다 — 길게 누른 Enter의 반복이 확인을 여닫지 않게 한다.
+          if (event.key === "Enter" && event.repeat) event.preventDefault();
+          // 삭제 확인 중의 Esc는 설정을 닫지 않고 확인만 취소한다 — 사라지는 확인 단추에 있던 초점은 그 줄의 삭제 단추로 옮긴다.
+          if (!pendingRemoval || event.key !== "Escape") return;
+          event.preventDefault();
+          (event.target as Element).closest("li")?.querySelector("button")?.focus();
+          setPendingRemoval(null);
+        }}
+          onPointerDownCapture={event => { listPointer.current = event.pointerType; }}
+          onClickCapture={event => {
+            // 더블클릭의 둘째 클릭도 같다 — 방금 연 확인을 도로 닫거나, 삭제로 그 자리에 올라온 다른 셸의 삭제를 누르지 않게 한다.
+            // shortcut: 터치는 둘째 두드림이 누름 횟수 1로 오기도 해(WebKit) 0.5초 안의 새 두드림도 받지 않는다, 횟수 2로 알리면 뺀다.
+            const tap = event.detail > 0 && listPointer.current === "touch";
+            if (event.detail > 1 || (tap && event.timeStamp - listTapAt.current < 500)) event.stopPropagation();
+            else listTapAt.current = tap ? event.timeStamp : -Infinity;
+          }}>
           {props.custom.map((profile) => (
             <li key={profile.id}>
               <span className="custom-shell-name">{profile.label}</span>
@@ -581,7 +600,13 @@ function CustomShells(props: { inputId: string; custom: ShellProfile[] }): JSX.E
               <button
                 type="button"
                 aria-label={pendingRemoval === profile ? undefined : t("settings.customShell.removeAria").replace("{label}", profile.label)}
-                onClick={() => setPendingRemoval(pendingRemoval === profile ? null : profile)}
+                // 목록 밖에서 누른 Esc는 설정 화면이 이 표시로 취소 단추를 찾아 누른다(SettingsPage).
+                aria-keyshortcuts={pendingRemoval === profile ? "Escape" : undefined}
+                onClick={event => {
+                  // WebKit에서도 마우스로 시작한 삭제 확인을 Esc로 취소할 수 있게 한다.
+                  if (pendingRemoval !== profile) event.currentTarget.focus({ preventScroll: true });
+                  setPendingRemoval(pendingRemoval === profile ? null : profile);
+                }}
               >
                 {pendingRemoval === profile ? t("settings.cancel") : t("settings.customShell.remove")}
               </button>

@@ -63,6 +63,12 @@ pub(crate) enum WriterCommand {
         created_at: String,
         reply: Sender<crate::mission::ops::SavedConfigResult>,
     },
+    MissionPendingPatch {
+        run_id: term_contracts::mission::types::Id,
+        token: u64,
+        document: String,
+        reply: Sender<crate::mission::types::MissionStoreResult<()>>,
+    },
     MissionArtifactUpload {
         op: crate::mission::artifacts::UploadOp,
         reply: Sender<crate::mission::types::MissionStoreResult<()>>,
@@ -322,6 +328,16 @@ fn writer_loop(mut conn: Connection, commands: Receiver<WriterCommand>) {
                         created_at: &created_at,
                     },
                     document,
+                ));
+            }
+            WriterCommand::MissionPendingPatch {
+                run_id,
+                token,
+                document,
+                reply,
+            } => {
+                let _ = reply.send(crate::mission::ops::remember_patch(
+                    &conn, &run_id, token, &document,
                 ));
             }
             WriterCommand::MissionArtifactUpload { op, reply } => {

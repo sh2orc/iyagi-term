@@ -116,6 +116,9 @@ export interface MissionUiState {
   };
   boardCompact: boolean;
   boardListOpen?: boolean;
+  boardOverview?: boolean;
+  /** 단계·결정으로 들어온 경우 오피스로 돌아갈 좌석과 별도로 기억한다. */
+  boardOverviewSeat?: string;
   /** current는 현재 단계를 따라가고, 단계 이름은 사용자가 펼쳐 둔 기록을 유지한다. */
   boardStage?: "current" | Exclude<Phase, "done">;
   /** 오피스에서 명시적으로 연 단계로 한 번만 이동한다. */
@@ -209,7 +212,7 @@ export function defaultMissionUi(): MissionUiState {
 
 const boardFilters: readonly BoardFilter[] = [
   "all", "missions.board.hideCompleted", "missions.team.editWait", "missions.runState.stopping", "missions.blocked.awaitingDependency",
-  "missions.blocked.providerRateLimited", "missions.blocked.transientRetry", "missions.blocked.planFormatRepair",
+  "missions.blocked.providerRateLimited", "missions.blocked.transientRetry", "missions.blocked.exitRetry", "missions.blocked.planFormatRepair",
   "missions.requiredRepair.assigned", "missions.requiredRepair.applyPending",
   "missions.taskStatus.planned", "missions.taskStatus.ready", "missions.taskStatus.starting",
   "missions.taskStatus.running", "missions.taskStatus.awaitingInput", "missions.taskStatus.awaitingReview",
@@ -362,7 +365,8 @@ export const useMissionUiStore = create<MissionUiStoreState>((set, get) => ({
 }));
 
 // 확정 대기 중인 작업도 외부에서 팀 관제를 명시적으로 열면 결과 탭으로 전환하지 않는다.
-export function showMissionBoard(mission: Pick<Mission, "id" | "phase">, { expandCurrentStage = false, stage, focusTaskId, chat, officeReturn, modelChoice }: {
+export function showMissionBoard(mission: Pick<Mission, "id" | "phase">, { expandCurrentStage = false, stage, focusTaskId, chat, officeReturn, modelChoice, overview = false }: {
+  overview?: boolean;
   expandCurrentStage?: boolean; stage?: Exclude<Phase, "done">; focusTaskId?: string; chat?: FleetChatPosition;
   officeReturn?: MissionUiState["officeReturn"];
   modelChoice?: ModelChoiceTarget;
@@ -371,8 +375,11 @@ export function showMissionBoard(mission: Pick<Mission, "id" | "phase">, { expan
   const chatNote = chat?.returnNote ?? (chat?.noteCursor && {
     taskId: chat.taskId, runId: chat.runId, cursor: chat.noteCursor,
   });
+  const boardOverview = overview && !stage && !chat && !modelChoice && !officeReturn?.source;
   useMissionUiStore.getState().patchUi(mission.id, {
     rightPane: "board", sheetOpen: false, selectedRunId: null,
+    boardOverview, boardOverviewSeat: undefined,
+    ...(boardOverview && { decisionPanelId: null }),
     officeReturn: officeReturn ?? (chat ? { taskId: chat.taskId, chat } : focusTaskId ? { taskId: focusTaskId } : undefined),
     boardOrigin: chat ? { taskId: chat.taskId, chatRunId: chat.runId, ...(chatNote && { chatNote }) }
       : focusTaskId ? { taskId: focusTaskId, ...(modelChoice && { modelChoice }) } : undefined,

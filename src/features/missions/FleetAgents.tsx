@@ -6,16 +6,20 @@ import { DeskFigure, DeskSymbols } from "../../app/office/Desk";
 import { confirmPageNavigation } from "../../app/pageRoutes";
 import { useI18n } from "../../i18n";
 import { useWorkbenchStore, type WorkbenchState } from "../../store/workbenchStore";
+import { spinnerFrame } from "../automation/quietPanes";
 import { panePhaseText } from "../monitor/statusStrings";
 import { activitySessionKey, useTerminalActivity } from "../terminal/activity";
 import { agentActivityFromStatus, paneAgentLabel, resolveAgentActivity, type AgentActivity } from "../terminal/agentNames";
 import { placedTerminals } from "../terminal/layoutRoster";
 import { findLeaf } from "../terminal/splitTree";
+import { FleetCliLaunch } from "./FleetCliLaunch";
 import { fleetShell } from "./fleetShell";
+import { TerminalLinks } from "./TerminalLinks";
 import { fleetSearchFilter, foldMissionSearch } from "./viewUtils";
 import "./fleetAgents.css";
 
-// Keep the squad still when only CPU and memory samples change.
+// Keep the squad still when only CPU and memory samples change, or a working CLI's title spinner advances:
+// one frame per agent per second redrew the whole list and dropped frames in WebKit.
 function rosterSelector() {
   let previous: Pick<WorkbenchState, "tabs" | "panes"> | undefined;
   return ({ tabs, panes }: WorkbenchState) => {
@@ -27,8 +31,9 @@ function rosterSelector() {
           return old === pane || (old && old.viewId === pane.viewId && old.sessionId === pane.sessionId &&
             old.phase === pane.phase && old.hostId === pane.hostId && old.readOnly === pane.readOnly &&
             old.ownerViewId === pane.ownerViewId &&
-            old.terminalTitle === pane.terminalTitle &&
-            old.reconnecting === pane.reconnecting && old.title === pane.title && old.cwd === pane.cwd &&
+            (old.terminalTitle === pane.terminalTitle || spinnerFrame(old.terminalTitle, pane.terminalTitle)) &&
+            old.reconnecting === pane.reconnecting && (old.title === pane.title || spinnerFrame(old.title, pane.title)) &&
+            old.cwd === pane.cwd &&
             old.agent === pane.agent && old.mcodeStatus === pane.mcodeStatus && old.mcodeActivity === pane.mcodeActivity);
         }))) return previous;
     }
@@ -444,6 +449,8 @@ export const FleetAgents = memo(function FleetAgents({ criteria, talkSession }: 
     {!talk && <PreviousChats session={talkSession} panes={agents.map(row => source.panes[row.item.leafId])}
       onPreviousFocus={(recipient, element) => { focused.current = { element, recipient }; }}
       onPreviousSettled={restoreLostFocus} />}
+    {!talk && <FleetCliLaunch empty={!agents.length} />}
+    {!talk && <TerminalLinks roster={roster} panes={source.panes} />}
     {talk ? <FleetTalk key={direct?.key ?? "all"} session={talk.channel} direct={direct} prefix={prefix} members={participants.map(({ item, recipient, slot, label, activity, estimated }) => ({
       pane: source.panes[item.leafId], slot, label, open: () => jump(item.tabId, item.leafId, recipient), activity, estimated,
     }))} /> : <>

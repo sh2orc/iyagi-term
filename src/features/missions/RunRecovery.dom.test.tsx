@@ -272,6 +272,7 @@ it.each([false, true])("계획 수정 대기 중 재배정해도 해당 시도�
 
 it.each([
   ["transient_retry", "missions.blocked.transientRetry"],
+  ["cli_exit_retry", "missions.blocked.exitRetry"],
   ["plan_format_repair", "missions.blocked.planFormatRepair"],
   ["provider_rate_limited", "missions.blocked.providerRateLimited"],
 ] as const)("%s 재배정 후 직전 실패 로그와 다음 모델을 구분한다", async (code, label) => {
@@ -324,6 +325,7 @@ it.each([
 it.each([
   ["transient_retry", false],
   ["transient_retry", true],
+  ["cli_exit_retry", true],
   ["plan_format_repair", true],
   ["provider_rate_limited", true],
 ] as const)(

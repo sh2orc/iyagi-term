@@ -11,6 +11,8 @@ import type { WorkloadSummary } from "../generated/WorkloadSummary";
 import { t, useI18nStore } from "../i18n";
 import { useWorkbenchStore as store, type PaneMeta } from "../store/workbenchStore";
 import { ControllerContext } from "./controllerContext";
+import { TerminalOverview } from "./TerminalOverview";
+import { activeOfficeTab } from "../features/missions/entryPoints";
 import { ModalHost } from "./Modals";
 
 const initial = store.getState();
@@ -55,10 +57,16 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+function OfficeTab() {
+  const office = store(activeOfficeTab);
+  return office && <TerminalOverview office={office} />;
+}
+
 function render(palette = false, restore: { restoring?: boolean; onRetryRestore?: () => void } = {}) {
   act(() => {
     store.getState().openModal(palette ? { kind: "palette" } : { kind: "terminal-overview" });
     root.render(<ControllerContext.Provider value={{ attachSessionAt } as unknown as SessionController}>
+      <OfficeTab />
       <ModalHost platform="darwin" {...restore} />
     </ControllerContext.Provider>);
   });
@@ -576,7 +584,9 @@ it("opens AI Office from overview and jumps to the selected remote pane", async 
     open!.click();
     await import("./office/AiOffice");
   });
-  expect(host.querySelector('[role="dialog"]')?.getAttribute("aria-labelledby")).toBe("ai-office-title");
+  expect(host.querySelector('[role="dialog"]')).toBeNull();
+  expect(activeOfficeTab(store.getState())).toBeDefined();
+  expect(host.querySelector("#ai-office-title")?.textContent).toBe(t("missions.office.title"));
   const desks = host.querySelectorAll<HTMLButtonElement>(".office-desk");
   expect(desks).toHaveLength(3);
   expect(desks[0].textContent).not.toContain(t("missions.office.output"));

@@ -12,7 +12,8 @@
  * 앱 단축키를 단 항목은 페이지가 흘려보낸 같은 조합의 되울림이면 실행하지 않는다(menuKeyEcho). 기본
  * Quit(`NSApp.terminate:`)은 Tauri의 ExitRequested를 건너뛰어 살아 있는 터미널을 어떻게 할지 물을
  * 틈이 없으므로, 같은 자리·같은 조합(Cmd+Q)의 앱 항목이 종료 확인 흐름(features/app/quit.ts)을
- * 부른다. 정보 항목은 넓은 앱 대화상자를 연다.
+ * 부른다. 정보 항목은 넓은 앱 대화상자를 연다. Dock의 종료와 로그아웃도 같은 `terminate:`인데 이
+ * 메뉴를 거치지 않는다: 설치할 때 그 종료 직전의 저장을 컨트롤러에 잇는다(installNativeMenu).
  */
 
 import { CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu } from "@tauri-apps/api/menu";
@@ -20,6 +21,8 @@ import { getVersion } from "@tauri-apps/api/app";
 import { version as bundledVersion } from "../../src-tauri/tauri.conf.json";
 import { resolveLanguage, subscribeLanguage, translate, useI18nStore, type Language } from "../i18n";
 import { oldestAwaitingSession, useNotificationStore } from "../features/notifications/notificationStore";
+import { saveBeforeSystemQuit } from "../features/app/quit";
+import type { SessionController } from "../features/terminal/sessionController";
 import { detectShellProfiles } from "../features/terminal/shellDeps";
 import { profileDisplayLabel, type ShellProfile } from "../features/terminal/shellProfiles";
 import { effectiveBinding, type Platform } from "../features/terminal/shortcuts";
@@ -535,6 +538,15 @@ const appMenu = createNativeMenu(tauriMenuApi);
  * 앱 메뉴(macOS 메뉴 막대, Windows 메뉴 모두)를 앱 기능 전체로 채우고 상태을 따라가게 한다.
  * 돌려준 함수는 구독만 푼다 — 메뉴는 남겨 두어 다음 설치(StrictMode·컨트롤러 교체)가 그대로 이어 쓴다.
  */
-export function installNativeMenu(options: NativeMenuOptions): () => void {
-  return appMenu.install(options);
+export function installNativeMenu(
+  options: NativeMenuOptions & { controller: Pick<SessionController, "confirmQuit"> },
+): () => void {
+  const uninstall = appMenu.install(options);
+  // macOS가 직접 끝내는 종료(Dock, 로그아웃)는 물을 틈이 없다: 터미널을 남기는 종료와 같이 화면 스냅샷과
+  // 보내지 않은 초안까지 저장한 뒤에 셸에 답한다.
+  const forget = saveBeforeSystemQuit(() => options.controller.confirmQuit(false));
+  return () => {
+    forget();
+    uninstall();
+  };
 }

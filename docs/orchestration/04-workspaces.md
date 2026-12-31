@@ -14,7 +14,7 @@ workspace 생성은 Git argv 배열로 `worktree add --detach <owned-path> <base
 
 workspace당 writer run은 하나다. DB lease 획득 → OS/adapter 권한 설정 → 실행 순서를 지킨다. 같은 workspace를 공유하는 두 writer는 WORKSPACE_BUSY다. read-only reviewer도 mutable worker workspace 대신 고정 candidate를 읽는다.
 
-lease token은 논리적 fencing이다. 예전 프로세스가 여전히 쓸 수 있다면 새 token만으로 안전하지 않다. process tree/remote state 종료 확인 후 lease를 해제한다. 불명 workspace는 quarantined, 새 시도는 읽기 검토 후 새 workspace에서 수행한다.
+lease token은 논리적 fencing이다. 예전 프로세스가 여전히 쓸 수 있다면 새 token만으로 안전하지 않다. process tree/remote state 종료 확인 후 lease를 해제한다. 불명 workspace는 quarantined, 새 시도는 읽기 검토 후 새 workspace에서 수행한다. 아직 보내지 않은 Run은 띄운 프로세스가 없으므로, 시작 실패나 취소를 기록하는 트랜잭션에서 준비한 workspace를 Retained로 바꾸고 lease를 푼다.
 
 worktree는 port/DB/캐시/secret 격리가 아니다. 실행 프로필은 임시 출력 경로와 필요한 service fixture를 명시한다. shared production DB 자격증명을 기본 주입하지 않는다. repository hooks/tool config 실행 권한도 실행 정책에 포함한다.
 
@@ -96,12 +96,28 @@ knowledge record의 fact/hypothesis/decision/question을 구분한다. 출처 �
 
 작업 완료 후 workspace는 retained다. O1은 사용자 worktree/branch를 자동 삭제하지 않는다. daemon 소유 workspace 정리는 ownership marker(worker)/canonical path/활성 참조/격리 상태/dirty status/보존 정책을 모두 검사한 별도 관리 동작이다. dirty workspace는 자동 정리에서 제외한다. UI 닫기/archive는 정리 요청이 아니다.
 
-정리는 사용자가 누를 때만 `workspace.cleanup`으로 실행한다(UI는 확정·보관 뒤 `workspace.usage`로 제안). 보존 정책:
+정리는 사용자가 누르면 `workspace.cleanup`으로 실행한다(UI는 확정·보관 뒤 `workspace.usage`로 제안). 마지막으로 바뀐 지 7일이 지나면 daemon이 같은 조건으로 자동 정리한다. 보존 정책:
 
 - 대상 미션: completed/cancelled/failed(보관 여부 무관). 실행 자리를 잡은 Run(live 또는 종료 증거 없는 unknown/interrupted)이나 Exited가 아닌 Exec가 있으면 미션 전체를 정리하지 않는다(`run_unreconciled`). 활성 미션은 `mission_active`.
 - 제거 조건(모두 충족): projection의 `owned_by_daemon` workspace이고, canonical 경로가 `<missions root>/<mission>/workspaces` 바로 아래의 daemon 발급 이름(`<uuid>` 또는 `integration-<uuid>`)이며, worker workspace는 sibling ownership marker(`<id>.owner.json`, 일반 파일)의 mission_id·workspace_id·repository_id가 이 미션·workspace·저장소와 일치하고(통합·검증 worktree는 marker를 만들지 않으므로 발급 이름·위치·projection·worktree 등록이 그 역할을 한다. 그 밖의 종류는 marker가 없으면 소유로 보지 않는다), 사용자 저장소 checkout 안이 아니고 저장소가 그 안에 있지도 않으며, writer lease·실행 자리를 잡은 Run이 참조하지 않고, Quarantined(불확실하거나 사용자 확인으로 정리한 실행의 격리 작업 공간)가 아니며, 미션 저장소의 `git worktree list`에 등록돼 있고, `git status`(untracked 포함)가 비어 있다. 하나라도 아니면 `kept`에 이유를 남기고 파일을 건드리지 않는다. 등록되지 않은 임의 경로는 §1 규칙대로 삭제하지 않는다. 저장소 경로를 canonicalize할 수 없거나 worktree 목록을 읽지 못하면 `repository_unavailable`, 격리 작업 공간은 `quarantined`다. Windows의 `\\?\` canonical 접두어는 Git이 보고하는 경로와 비교하기 전에 떼어 낸다. Git 2.36 미만처럼 `worktree list --porcelain -z`가 없으면 줄 단위 porcelain을 읽는다(그 형식으로 표현되지 않는 경로는 어떤 workspace와도 일치하지 않아 남는다).
 - 제거 방법: 항목마다 시작 전에 3초 예산을 확인하고, 넘기면 남은 항목은 `deferred`로 두고 재요청으로 이어간다. Git 조회(worktree 목록·status)는 남은 예산 안에서만 기다리며 넘기면 `deferred`다. 제거는 `--force` 없는 `git worktree remove`라서 status 확인 뒤 생긴 변경이 있으면 Git이 거절하고 경로가 남아 `remove_failed`가 된다(변경을 지우지 않는다). 경로가 사라졌는지 확인한 뒤 sibling ownership marker(`<id>.owner.json`)와 같은 workspaces 폴더 안의 검증 출력(`<id>.verification-output`)을 지운다. `git worktree prune`은 실행하지 않는다: 저장소 전체의 등록을 대상으로 하므로 잠시 연결이 끊긴 외장 디스크 등 사용자 worktree 등록까지 지울 수 있고, `worktree remove`가 제거한 항목의 등록은 이미 지운다.
-- Git ref: 확정 결과를 포함한 모든 candidate ref(`refs/iyagi/missions/<id>/candidates/*`)와 그 commit은 남긴다(사용자가 계속 가져오고 후속 작업 base로 쓸 수 있게). 미확정 미션의 후보 ref도 부분 결과의 유일한 사본일 수 있어 남긴다. 작업 입력 합성용 `refs/iyagi/missions/<id>/inputs/*`는 한 번의 `git update-ref --stdin` 트랜잭션으로, `input-indexes` 임시 폴더와 함께 항목 정리 전에(예산 안에서, 넘기면 `deferred`) 지운다. 남긴 worktree는 자기 HEAD로 입력 commit을 계속 참조한다. 사용자 branch·tag·HEAD·index는 목록 조회조차 하지 않는다.
+- Git ref: 확정 결과를 포함해 기록에 있는 모든 candidate ref(`refs/iyagi/missions/<id>/candidates/*`)와 그 commit은 남긴다(사용자가 계속 가져오고 후속 작업 base로 쓸 수 있게). 미확정 미션의 후보 ref도 부분 결과의 유일한 사본일 수 있어 남긴다. 기록되지 않은 중복 ref는 아래 자동 정리가 지운다. 작업 입력 합성용 `refs/iyagi/missions/<id>/inputs/*`는 한 번의 `git update-ref --stdin` 트랜잭션으로, `input-indexes` 임시 폴더와 함께 항목 정리 전에(예산 안에서, 넘기면 `deferred`) 지운다. 남긴 worktree는 자기 HEAD로 입력 commit을 계속 참조한다. 사용자 branch·tag·HEAD·index는 목록 조회조차 하지 않는다.
 - 기록: Workspace projection 행과 Run/Exec/artifact 증거는 이력으로 남긴다. 사용량은 디스크에 남은 경로만 센다. 크기는 1.5초·25만 항목 상한과 2분 캐시를 둔 추정치이며 상한에 걸리면 하한값이다. usage의 `cleanable`은 막힌 이유가 없고 위 제거 조건을 모두 통과하는 workspace가 하나 이상일 때만 true다(모두 남길 항목이면 false, `blocked_reason`은 null). Git 조회는 호출 전체 3초·조회당 0.75초 안에서만 기다리고, 답을 받지 못한 항목은 제거 가능으로 간주해 정리가 실제 이유를 보고한다. 이 상한으로 브리지 RPC 5초 안에 응답한다.
+
+**남은 사본의 자동 정리.** 저장 경합에서 졌거나 끝까지 기록되지 못한 저장은 아무도 열 수 없는 artifact 본문과 candidate ref를 남긴다. daemon은 1시간마다 미션 상태와 관계없이 다음을 모두 만족하는 것만 지운다.
+
+- 만든 지 7일이 지났다. 저장 중인 Run은 그보다 새 항목만 갖는다.
+- ID가 어디에도 없다: artifact 표를 뺀 모든 DB 표, 미션의 `pending/` 저장 대기 기록, 그리고 거기서 이름이 나온 artifact의 본문(결과 본문이 보고서를 가리키므로 연쇄로 읽는다). 읽지 못하는 본문이 있으면 이번 회차는 아무것도 지우지 않는다.
+- artifact는 pin되지 않았다. 파일을 지우고 행은 metadata·hash와 함께 `expired`로 남긴다.
+- ref는 같은 commit을 가리키는 다른 ref가 남는다. 기록에 없는 ref만 가리키는 commit이면 하나를 남기므로 Git이 회수할 수 있게 되는 commit은 없다. 지우기 직전에 가리키는 commit이 바뀐 ref가 있으면 Git이 그 묶음 전체를 거절한다. 이 daemon의 DB에 없는 미션의 ref와 사용자 branch·tag는 대상이 아니다.
+- 한 회차는 60초까지만 새 묶음을 시작하고 나머지는 다음 회차가 잇는다.
+
+**끝난 미션 본문의 만료.** 종료 후 30일(`defaults.json`의 `mission_content_retention_days`)이 지난 미션의 artifact 본문을 같은 시간별 정리에서 지운다. 행은 metadata·hash와 함께 `expired`로 남고 읽기는 CONTENT_EXPIRED로 답한다.
+
+- 기준 시각은 확정된 미션이면 `accepted_at`이다. 취소·실패는 종료 시각 기록이 없어 `updated_at`을 쓴다. 이 값은 보관처럼 나중에 바뀐 시각일 수 있어 더 오래 남을 수는 있어도 일찍 지우지는 않는다. 정확히 30일째는 아직 남긴다.
+- workspace 정리와 같은 조건으로, 실행 자리를 잡은 Run이나 Exited가 아닌 Exec가 있으면 미션 전체를 남긴다. 종료 뒤에 만든 본문은 만든 지 30일이 지나야 지운다.
+- pin한 본문은 남긴다. 미션 생성 때 함께 받은 목표가 pin된다. 사용자는 `mission.control` pin/unpin으로 미션 전체 본문을 pin한다. 시각은 `Mission.content_pinned_at`에 남고 본문별 pin은 바꾸지 않아, 해제해도 목표는 남고 pin 뒤에 생긴 본문도 지키며 미션 상태는 가리지 않는다. 만료 행을 기록하는 같은 쓰기에서 pin을 다시 확인한다. 해제하면 원래 기준 시각을 다시 적용한다(취소·실패는 `updated_at`이 바뀌어 해제부터 30일). 남은 본문 없이 이미 만료된 미션의 pin은 CONTENT_EXPIRED로 거절한다.
+- 행을 먼저 `expired`로 바꾸고 파일을 지운다. 기록이 가리키는 본문이 이유 없이 사라진 상태를 만들지 않기 위해서다. upload 행은 파일을 지운 뒤에 지우므로, 중간에 끊긴 정리는 다음 회차가 잇는다.
+- workspace, Git ref, 실행 기록(`activity/`)은 대상이 아니다.
 
 artifact 보존 상한 도달은 조용한 유실 대신 ARTIFACT_LIMIT로 새 작업 차단/진행 중 쓰기의 안전 종료를 요청한다. 필요한 증거가 유실되면 검증 unknown으로 기록하고 완료 판정을 보류한다.

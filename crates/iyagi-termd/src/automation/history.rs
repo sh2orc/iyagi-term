@@ -296,6 +296,12 @@ fn status(e: &AutomationChangedPayload) -> &str {
         (Held, _) => "held",
         (Created, _) => "created",
         (Deleted, _) => "deleted",
+        // 접수된 '지금 보내기'를 실행하지 못한 기록(not_run.rs) — 터미널이 살아 있는 채 대상에서 빠진 때에도
+        // `TargetDone`으로 남으므로 터미널 끝과 따로 거른다.
+        (
+            TargetDone,
+            Some(not_run::SESSION_EXITED | not_run::TARGET_EXCLUDED | not_run::TARGET_DONE),
+        ) => "not_run",
         (TargetDone, _) => "target_done",
         (Ended, _) => "ended",
     }
@@ -693,6 +699,55 @@ mod tests {
             assert_eq!(page.matched, 1, "prefix {prefix:?}");
             assert_eq!(page.history, [fired.clone()]);
         }
+    }
+
+    #[test]
+    fn a_reservation_that_never_ran_is_filtered_apart_from_a_terminal_that_ended() {
+        let record = |change, reason: &str| {
+            let mut e = event("make test");
+            e.change = change;
+            e.reason_code = Some(reason.into());
+            normalize(&mut e);
+            e
+        };
+        let never_ran = [
+            not_run::SESSION_EXITED,
+            not_run::TARGET_EXCLUDED,
+            not_run::TARGET_DONE,
+        ];
+        let mut events: VecDeque<_> = never_ran
+            .iter()
+            .map(|reason| record(AutomationChange::TargetDone, reason))
+            .collect();
+        events.push_back(record(AutomationChange::TargetDone, "session-exited"));
+        events.push_back(record(AutomationChange::TargetDone, AI_SESSION_ENDED));
+        // 쓰다가 결과를 모르게 된 전송은 실패로 남는다 — 미실행에 섞이지 않는다.
+        events.push_back(record(AutomationChange::Failed, "delivery-unconfirmed"));
+        let reasons = |status: Option<&str>, search: Option<&str>| {
+            let q = AutomationHistoryQuery {
+                status: status.map(str::to_owned),
+                search: search.map(str::to_owned),
+                ..Default::default()
+            };
+            let mut found: Vec<_> = query(&events, q, "a".into(), 30)
+                .unwrap()
+                .history
+                .into_iter()
+                .filter_map(|e| e.reason_code)
+                .collect();
+            found.sort();
+            found
+        };
+        let mut expected = never_ran.map(str::to_owned).to_vec();
+        expected.sort();
+        assert_eq!(reasons(Some("not_run"), None), expected);
+        assert_eq!(
+            reasons(Some("target_done"), None),
+            [AI_SESSION_ENDED, "session-exited"]
+        );
+        assert_eq!(reasons(Some("failed"), None), ["delivery-unconfirmed"]);
+        // 검색어도 같은 이름으로 찾는다.
+        assert_eq!(reasons(None, Some("not_run")), expected);
     }
 
     #[test]

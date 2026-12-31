@@ -1,7 +1,9 @@
 import { act, createRef } from "react";
 import { expect, it, vi } from "vitest";
 import { t } from "../../i18n";
+import { RpcClientError } from "../daemon/client";
 import { newBinding } from "./configuration";
+import { FleetNotePreview } from "./FleetAgentChat";
 import { instructionRecipient, restoreMessageDraft, setMessageDraft } from "./messageSubmission";
 import { InspectorExecutionCounts, type FleetInspectorPosition, type FleetInspectorReader } from "./MissionFleet";
 import { startMissionSync, upsertMissionSummaries, useMissionStore } from "./store";
@@ -1036,6 +1038,44 @@ it("관제에서 실행별 팀 메모를 구분하고 답장할 때 원래 대�
   } finally {
     ui.unmount();
     stop();
+    client.dispose();
+    resetAllMissionState();
+  }
+});
+
+it("보관 기간이 지난 메모는 만료를 안내하고 확인한 메모로 넘기며 일시 오류는 다시 읽게 한다", async () => {
+  resetAllMissionState();
+  const client = installMockClient({ resourceIntervalMs: 0 });
+  const mission = fakeMission();
+  const task = fakeTask(mission.id, "running", { title: "UI" });
+  const run = fakeRun(mission.id, task, "running");
+  const note = fakeMessage(mission.id, "agent", { target_task_id: task.id, run_id: run.id });
+  seedStore({ missions: [mission], tasks: [task], runs: [run], messages: [note] });
+  act(() => useMissionStore.setState({ sync: { [mission.id]: { atSeq: "5", revision: mission.revision,
+    hasSnapshot: true, loading: false, dirty: false, error: null, hintSeq: null } } }));
+  const read = vi.spyOn(client, "artifactRead").mockRejectedValueOnce(new RpcClientError("STORAGE_UNAVAILABLE", "busy", true))
+    .mockRejectedValue(new RpcClientError("CONTENT_EXPIRED", "expired"));
+  const seen = vi.fn();
+  const arrival = { id: note.id, latest: note.id };
+  const ui = renderUi(<FleetNotePreview mission={mission} target={{ task, runId: run.id, noteCursor: arrival }} arrival={arrival}
+    showOutput close={() => {}} onReply={() => {}} onCursor={seen} />);
+  try {
+    await flushAsync();
+    const panel = ui.container.querySelector<HTMLElement>(".fleet-note-preview")!;
+    const retry = panel.querySelector<HTMLButtonElement>(".fleet-note-retry")!;
+    expect(retry.textContent).toContain(t("missions.lead.bodyError"));
+    expect(seen).not.toHaveBeenCalled();
+    retry.focus();
+    click(retry);
+    await flushAsync();
+    expect(document.activeElement).toBe(panel);
+    expect([...panel.querySelectorAll("[role=status]")].map(node => node.textContent)).toContain(t("missions.error.code.contentExpired"));
+    expect(panel.querySelector(".fleet-note-retry")).toBeNull();
+    expect(panel.textContent).not.toContain(t("missions.lead.bodyError"));
+    expect(seen).toHaveBeenCalledWith(arrival);
+    expect(read).toHaveBeenCalledTimes(2);
+  } finally {
+    ui.unmount();
     client.dispose();
     resetAllMissionState();
   }

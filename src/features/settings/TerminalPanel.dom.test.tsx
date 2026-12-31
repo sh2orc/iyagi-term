@@ -203,6 +203,122 @@ it("사용자 셸 이름 충돌을 해소하면 중복 오류를 지우고 작�
   ]);
 });
 
+it("사용자 셸 삭제 단추는 새로 누른 것만 받는다 — 더블클릭·두 번 두드리기의 둘째 누름과 길게 누른 Enter의 반복은 확인을 여닫지도 다른 셸을 건드리지도 않는다", () => {
+  const [name, program] = host.querySelectorAll<HTMLInputElement>(".custom-shell-form input");
+  const add = host.querySelector<HTMLButtonElement>(".custom-shell-form button")!;
+  for (const label of ["Alpha", "Bravo"]) {
+    enter(name, label);
+    enter(program, "cmd.exe");
+    act(() => add.click());
+  }
+  const rows = () => [...host.querySelectorAll(".custom-shell-list li")];
+  // 줄의 첫 단추는 삭제·취소, 확인을 기다리는 줄에만 둘째 단추(삭제 확인)가 있다.
+  const buttons = (row: number) => [...rows()[row].querySelectorAll<HTMLButtonElement>("button")];
+  const pending = () => rows().map(row => row.querySelectorAll("button").length > 1);
+  const shells = () => useShellProfileStore.getState().custom.map(profile => profile.label);
+  // 누른 수단은 pointerdown에만 실린다 — 클릭은 누름 횟수와 시각만 가지고, 키보드로 누르면 pointerdown이 없다.
+  const press = (target: Element, pointerType: string, detail: number, at: number) => act(() => {
+    if (detail > 0) target.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, pointerType }));
+    const click = new MouseEvent("click", { bubbles: true, cancelable: true, detail });
+    Object.defineProperty(click, "timeStamp", { value: at });
+    target.dispatchEvent(click);
+  });
+  // 마우스 더블클릭: 둘째 클릭(누름 횟수 2)은 방금 연 확인을 닫지 않고, 취소에서는 다시 열지 않는다.
+  press(buttons(0)[0], "mouse", 1, 1000);
+  press(buttons(0)[0], "mouse", 2, 1100);
+  expect(pending()).toEqual([true, false]);
+  press(buttons(0)[0], "mouse", 1, 2000);
+  press(buttons(0)[0], "mouse", 2, 2100);
+  expect(pending()).toEqual([false, false]);
+  // 삭제 확인을 더블클릭하면 그 셸만 지운다 — 그 자리에 올라온 다른 셸의 삭제는 누르지 않는다.
+  press(buttons(0)[0], "mouse", 1, 3000);
+  press(buttons(0)[1], "mouse", 1, 3700);
+  expect(shells()).toEqual(["Bravo"]);
+  press(buttons(0)[0], "mouse", 2, 3800);
+  expect(pending()).toEqual([false]);
+  // 마우스로 새로 누른 것(누름 횟수 1)은 바로 듣는다.
+  press(buttons(0)[0], "mouse", 1, 3801);
+  expect(pending()).toEqual([true]);
+  press(buttons(0)[0], "mouse", 1, 3802);
+  expect(pending()).toEqual([false]);
+  // 길게 누른 Enter의 반복은 누름으로 이어지지 않고, 새로 누른 Enter는 그대로 간다.
+  const keydown = (repeat: boolean) => {
+    const event = new KeyboardEvent("keydown", { key: "Enter", repeat, bubbles: true, cancelable: true });
+    act(() => { buttons(0)[0].dispatchEvent(event); });
+    return event.defaultPrevented;
+  };
+  expect(keydown(true)).toBe(true);
+  expect(keydown(false)).toBe(false);
+  // 터치: 둘째 두드림이 누름 횟수 1로 와도 앞선 두드림에서 0.5초 안이면 듣지 않는다.
+  press(buttons(0)[0], "touch", 1, 5000);
+  press(buttons(0)[0], "touch", 1, 5499);
+  press(buttons(0)[1], "touch", 1, 5499);
+  expect(pending()).toEqual([true]);
+  expect(shells()).toEqual(["Bravo"]);
+  // 키보드(누름 횟수 0)는 기다리지 않는다.
+  press(buttons(0)[0], "keyboard", 0, 5499);
+  expect(pending()).toEqual([false]);
+  // 0.5초는 받은 두드림부터 센다 — 받지 않은 두드림이 기다림을 늘리지 않는다.
+  press(buttons(0)[0], "touch", 1, 9000);
+  press(buttons(0)[1], "touch", 1, 9499);
+  expect(shells()).toEqual(["Bravo"]);
+  press(buttons(0)[1], "touch", 1, 9500);
+  expect(shells()).toEqual([]);
+});
+
+it("사용자 셸 삭제 확인 중 Esc는 확인만 취소하고 초점을 그 줄의 삭제 단추에 둔다 — 확인이 없을 때와 목록 밖의 Esc는 가져가지 않는다", () => {
+  const [name, program] = host.querySelectorAll<HTMLInputElement>(".custom-shell-form input");
+  const add = host.querySelector<HTMLButtonElement>(".custom-shell-form button")!;
+  for (const label of ["Alpha", "Bravo"]) {
+    enter(name, label);
+    enter(program, "cmd.exe");
+    act(() => add.click());
+  }
+  const buttons = (row: number) =>
+    [...host.querySelectorAll(".custom-shell-list li")[row].querySelectorAll<HTMLButtonElement>("button")];
+  // 설정 화면은 아무도 처리하지 않은 Esc에만 터미널로 돌아간다 — 목록이 처리했는지를 돌려준다.
+  const escape = (target: Element, key = "Escape") => {
+    const event = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true });
+    act(() => { target.dispatchEvent(event); });
+    return event.defaultPrevented;
+  };
+  expect(escape(buttons(0)[0])).toBe(false);
+  // 클릭이 단추에 초점을 주지 않는 WebKit에서도 Esc가 목록에 닿도록, 확인을 열 때 삭제 단추에 초점을 둔다.
+  act(() => buttons(0)[0].click());
+  expect(document.activeElement).toBe(buttons(0)[0]);
+  expect(buttons(0)[0].getAttribute("aria-keyshortcuts")).toBe("Escape");
+  // 다른 키는 확인을 닫지 않는다.
+  expect(escape(buttons(0)[0], "Tab")).toBe(false);
+  expect(buttons(0)).toHaveLength(2);
+  expect(escape(buttons(0)[0])).toBe(true);
+  expect(buttons(0)).toHaveLength(1);
+  expect(document.activeElement).toBe(buttons(0)[0]);
+  expect(buttons(0)[0].hasAttribute("aria-keyshortcuts")).toBe(false);
+  // 삭제 확인 단추에서 누른 Esc: 사라지는 단추 대신 그 줄의 삭제 단추가 초점을 받는다.
+  act(() => buttons(0)[0].click());
+  buttons(0)[1].focus();
+  expect(escape(buttons(0)[1])).toBe(true);
+  expect(buttons(0)).toHaveLength(1);
+  expect(document.activeElement).toBe(buttons(0)[0]);
+  // 다른 줄에 초점이 있어도 목록 안의 Esc는 열린 확인을 닫고 그 초점은 그대로 둔다.
+  act(() => buttons(0)[0].click());
+  buttons(1)[0].focus();
+  expect(escape(buttons(1)[0])).toBe(true);
+  expect(buttons(0)).toHaveLength(1);
+  expect(document.activeElement).toBe(buttons(1)[0]);
+  // 셸은 지워지지 않고, 확인이 닫힌 뒤의 Esc는 다시 설정 화면의 것이다.
+  expect(useShellProfileStore.getState().custom.map(profile => profile.label)).toEqual(["Alpha", "Bravo"]);
+  expect(escape(buttons(1)[0])).toBe(false);
+  // 취소로 닫을 때는 초점을 옮기지 않고, 목록 밖(입력란)의 Esc는 확인이 열려 있어도 가져가지 않는다.
+  act(() => buttons(0)[0].click());
+  name.focus();
+  act(() => buttons(0)[0].click());
+  expect(document.activeElement).toBe(name);
+  act(() => buttons(0)[0].click());
+  expect(escape(name)).toBe(false);
+  expect(buttons(0)).toHaveLength(2);
+});
+
 it("잘못된 인자를 고친 뒤 공백이 있는 경로와 빈 인자를 각각 그대로 저장한다", () => {
   const [name, program, args] = host.querySelectorAll<HTMLInputElement>(".custom-shell-form input");
   const add = host.querySelector<HTMLButtonElement>(".custom-shell-form button")!;

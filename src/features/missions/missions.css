@@ -125,6 +125,12 @@
   gap: 6px;
 }
 
+/* 스크롤되는 상세 머리말 안에서는 띄운 확인 창이 잘려 제목과 단추가 보이지 않았다. */
+.mission-detail-header .mission-inline-confirm[role="alertdialog"] { position: static; flex-basis: 100%; max-width: 100%; box-sizing: border-box; }
+.mission-detail-header .mission-inline-confirm[role="alertdialog"] > :is(button, .mission-switch-target) { width: min(100%, 26rem); }
+.mission-switch-target { display: grid; gap: 4px; min-width: 0; }
+.mission-switch-target select { min-width: 0; max-width: 100%; min-height: 34px; }
+
 .mission-inline-confirm h4 {
   margin: 0;
   font-size: 12px;
@@ -728,6 +734,8 @@
 .mission-task-state-label.state-running {
   color: var(--ok);
 }
+.mission-task-state-label.state-saving,
+.mission-task-status.status-saving { color: var(--warn); }
 
 .mission-task-state-label.state-failed {
   color: var(--danger);
@@ -1021,9 +1029,12 @@
   align-self: flex-start;
   flex-shrink: 0;
   font-size: 12px;
+  /* 초점이 갈 때 스크롤 경계에 걸려 잘리지 않게 한다. */
+  scroll-margin-block: 4px;
 }
 
 .mission-task-composer {
+  overflow-wrap: anywhere;
   border: 1px solid var(--border);
   border-radius: 4px;
   background: var(--bg);
@@ -1189,6 +1200,7 @@
   width: min(560px, 92vw);
   max-height: 84vh;
   overflow-y: auto;
+  position: relative; /* 화면에 안 보이는 라벨이 이 상자 밖을 늘리지 않게 한다. */
 }
 
 .mission-create h2 {

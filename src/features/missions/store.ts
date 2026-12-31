@@ -27,10 +27,12 @@ import type { Verification } from "../../generated/Verification";
 import { t } from "../../i18n";
 import { useWorkbenchStore } from "../../store/workbenchStore";
 import { missionsAvailable } from "./capability";
-import { useMissionConnectionStore } from "./missionConnection";
+import { observeMissionConnection, useMissionConnectionStore } from "./missionConnection";
 import { getMissionClientVersion } from "./clientAccess";
 import { newerMission } from "./missionStatus";
+import { forgetListReads, trackListRead } from "./slowListRead";
 import { startMissionNotifications } from "../notifications/missionNotifications";
+import { startDecisionAutopilot } from "./decisionAutopilot";
 
 /** mission 동기화에 필요한 최소 client 표면(시험 seam). */
 export interface MissionSyncClient {
@@ -128,6 +130,7 @@ function invalidateSummaryRefresh(): void {
   summaryGeneration++;
   summaryInFlight = null;
   summaryAgain = false;
+  forgetListReads();
 }
 
 // 관제 목록과 백그라운드 요약은 별도로 조회한다. 같은 버전의 응답은 조회 시작 순서로 구분한다.
@@ -391,6 +394,7 @@ export const useMissionStore = create<MissionStoreState>((set, get) => ({
       try {
         do {
           summaryAgain = false;
+          const readEnded = trackListRead();
           try {
             const items = await collectListPages(client, false, current);
             if (!current()) return false;
@@ -400,6 +404,8 @@ export const useMissionStore = create<MissionStoreState>((set, get) => ({
             // 조회 중 도착한 후속 알림은 처리하되, 새 요청 없이 실패만으로 재시도하지 않는다.
             if (!current()) return false;
             ok = false;
+          } finally {
+            readEnded();
           }
         } while (current() && summaryAgain);
         return current() && ok;
@@ -612,11 +618,29 @@ export function startMissionSync(client: MissionSyncClient): () => void {
   const generation = ++syncGeneration;
   syncClient = client;
   invalidateSummaryRefresh();
+  let reconnected = false;
   const stopConnection = useMissionConnectionStore.subscribe((state, previous) => {
     if (syncGeneration !== generation) return;
     if (state.status === "disconnected" || state.reconnects !== previous.reconnects) invalidateSummaryRefresh();
+    if (state.reconnects === previous.reconnects) return;
+    // 끊긴 사이의 변경 알림은 다시 오지 않는다. 열린 화면이 목록을 다시 읽지 않으면 여기서 읽어 탭 배지와 알림이 따라잡게 한다.
+    reconnected = true;
+    const read = listSequence;
+    setTimeout(() => {
+      if (useMissionConnectionStore.getState() === state && listSequence === read) refreshWhenConnected(true);
+    }, SUMMARY_REFRESH_DELAY_MS);
+  });
+  const stopLists = subscribeActiveMissionLists(client, items => {
+    if (!reconnected) return;
+    reconnected = false;
+    // 상세를 읽어 둔 작업의 배지와 알림은 목록이 아니라 상세의 결정·실행에서 나온다.
+    const { sync, syncMission } = useMissionStore.getState();
+    for (const { id, revision } of items) {
+      if (sync[id] && BigInt(revision) > BigInt(sync[id].revision)) void syncMission(id);
+    }
   });
   const stopNotifications = startMissionNotifications(useMissionStore);
+  const stopAutopilot = startDecisionAutopilot();
   let stopped = false;
   let summaryTimer: ReturnType<typeof setTimeout> | null = null;
   // 요약 갱신 예약: 창 안의 여러 힌트는 한 번의 mission.list로 합친다.
@@ -639,9 +663,9 @@ export function startMissionSync(client: MissionSyncClient): () => void {
   };
   // 앱 시작(데몬 연결 후): 저장된 mission 탭은 snapshot을 뽑기 전이라 제목·배지가 비어 있다 —
   // 데몬이 mission 프로토콜을 선언하면(= 첫 snapshot이 도착하면) 목록 요약으로 채운다.
-  const refreshWhenConnected = (): void => {
+  const refreshWhenConnected = (changed = false): void => {
     if (missionsAvailable({ mission_protocol: useWorkbenchStore.getState().missionProtocol })) {
-      scheduleSummaryRefresh(0);
+      scheduleSummaryRefresh(0, changed);
     }
   };
   refreshWhenConnected();
@@ -661,14 +685,18 @@ export function startMissionSync(client: MissionSyncClient): () => void {
   });
   // 교체된 연결에서 진행 중이던 조회는 새 연결로 다시 시작한다.
   for (const missionId of pending) void useMissionStore.getState().syncMission(missionId);
+  const stopObserving = observeMissionConnection();
   return () => {
     stopped = true;
+    stopObserving();
+    stopLists();
     if (summaryTimer !== null) clearTimeout(summaryTimer);
     summaryTimer = null;
     subscription.dispose();
     stopConnection();
     stopWorkbench();
     stopNotifications();
+    stopAutopilot();
     if (syncGeneration === generation && syncClient === client) {
       for (const missionId of inFlight.keys()) retryOnConnect.add(missionId);
       inFlight.clear();

@@ -335,6 +335,9 @@ pub struct WorkloadEntry {
     pub kimi_handoff_effort: Option<String>,
     /// 세션 안에서 관찰 중인 AI 코딩 에이전트(에이전트 감시 루프 소유).
     pub agent: Option<term_contracts::snapshot::AgentStatus>,
+    /// 실행 명령만 보고 한 임시 식별 — 이어 받겠다고 적은 대화([`crate::agent_watch::stamp_shell_resume`]).
+    /// 요약에 `launch_stamp`로 따로 싣는다: 데몬도 화면도 AI 터미널인지는 감시가 확인한 `agent`만 본다.
+    pub launch_stamp: Option<term_contracts::snapshot::AgentStatus>,
     /// 이 셸에서 도는 무거운 빌드·시험(같은 루프가 [`crate::heavy_task`]로 정한다).
     pub heavy_task: Option<&'static str>,
     /// Set when the launch pipeline finished; guards a single terminal
@@ -1388,6 +1391,12 @@ impl DaemonState {
             connection: entry.connection,
             usage,
             agent: entry.agent.clone(),
+            // 확인 전의 임시 식별은 `agent`와 따로 알린다 — 화면이 AI 터미널로 다루지 않고 "확인 중"으로
+            // 표시하며, 새로고침한 화면이 제가 보낸 실행을 찾는다.
+            launch_stamp: entry
+                .launch_stamp
+                .clone()
+                .filter(|_| entry.agent.is_none() && !entry.state.is_terminal()),
             heavy_task: entry
                 .heavy_task
                 .filter(|_| !entry.state.is_terminal())

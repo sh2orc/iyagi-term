@@ -118,10 +118,12 @@ test("배치 자동 저장의 진행과 실패, 다음 편집의 저장 완료�
   const status = page.locator(".layout-editor-header").getByRole("status");
   await expect(status).toContainText("배치 저장 중");
   await probe.evaluate(p => p.release());
-  const warning = page.locator(".workspace-save-warning");
-  await expect(warning.getByRole("alert")).toContainText("저장본을 확인하세요");
-  await expect(warning.getByRole("button", { name: "프로젝트 워크스페이스" })).toBeEnabled();
-  await expect(status).toBeEmpty();
+  const warning = status.getByRole("button", { name: "배치 저장 확인" });
+  await expect(warning).toHaveAccessibleDescription(/저장본을 확인하세요/);
+  await warning.press("Enter");
+  await expect(page.getByRole("dialog", { name: "프로젝트 워크스페이스" })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(warning).toBeFocused();
   await rename("최종 검토");
   await expect(warning).toHaveCount(0);
   await expect(status).toContainText("배치 저장 완료");
@@ -138,7 +140,10 @@ for (const leave of [false, true]) {
     await page.locator(".layout-group-rename").click();
     const input = page.getByRole("textbox", { name: "그룹 이름" });
     await input.fill("이탈 직전 수정");
-    await page.evaluate(() => {
+    await page.evaluate(async () => {
+      // 밀려 있던 다른 저장이 대신 실패해 경고를 띄우지 않게 먼저 비운다.
+      const { flushWorkspaceSave } = await import("/src/store/workspaceStorage.ts");
+      flushWorkspaceSave();
       const write = Storage.prototype.setItem;
       Storage.prototype.setItem = function (key, value) {
         if (key === "iyagi.workspace.v3") throw new DOMException("full", "QuotaExceededError");

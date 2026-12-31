@@ -70,6 +70,7 @@ fn mission(id: &Id, revision: u64) -> Mission {
             role: Role::Lead,
             primary_binding_id: Id::generate(),
             fallback_binding_ids: Vec::new(),
+            pool_binding_ids: None,
         }],
         plan_revision: 1,
         candidate_id: None,
@@ -79,6 +80,7 @@ fn mission(id: &Id, revision: u64) -> Mission {
         created_at: now(),
         updated_at: now(),
         archived_at: None,
+        content_pinned_at: None,
         accepted_at: None,
         failure_code: None,
     }

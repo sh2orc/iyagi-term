@@ -16,6 +16,7 @@
 
 import type { PressureLevel } from "../../generated/PressureLevel";
 import { lineHeightForFont } from "./defaultFont";
+import { skipPausedSelectionPaints } from "./paintGate";
 import { readablePaletteFor } from "./terminalPalette";
 import { preserveViewport, type ViewportTerminal } from "./viewport";
 import { beginZoomPreview, cancelZoomPreview, observeHistoryRedraws, zoomPreviewFor } from "./zoomPreview";
@@ -1027,6 +1028,8 @@ export class TerminalRegistry {
       // Open once into an off-DOM container; mount() only appends that
       // container, so repeated mount/unmount never calls open() twice.
       terminal.open(dom);
+      // 숨은 탭의 출력이 보이지 않는 행을 다시 그리느라 보이는 터미널을 늦추지 않게 한다.
+      skipPausedSelectionPaints(terminal);
       let openCleanup: (() => void) | null = null;
       try {
         const returned = this.deps.onOpen?.(terminal, dom);

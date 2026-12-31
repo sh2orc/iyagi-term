@@ -99,7 +99,7 @@ export function teamAssignment(task: Task | undefined, primary: Run | null, assi
 }
 
 // A task can stay "running" while its run starts, waits for input or loses contact.
-export function officeExecution(state: MissionState, task: Task, run: Run | null) {
+export function officeExecution(state: MissionState, task: Task, run: Run | null, saving?: import("./lastOutput").ResultSaveStatus) {
   if (task.state !== "running") return null;
   if (!run) return { lane: "attention", labelKey: "missions.office.runUnconfirmed" } as const;
   switch (run.state) {
@@ -115,6 +115,7 @@ export function officeExecution(state: MissionState, task: Task, run: Run | null
     case "interrupted":
       return { lane: "attention", labelKey: "missions.runState.interrupted" } as const;
     case "running":
+      if (saving) return { lane: "waiting", labelKey: saving } as const;
       if (state === "running") return { lane: "running", labelKey: "missions.taskStatus.running" } as const;
       if (state === "paused" || state === "pausing" || state === "stopping") {
         return { lane: "waiting", labelKey: `missions.missionState.${state}` } as const;

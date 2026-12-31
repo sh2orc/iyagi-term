@@ -314,7 +314,7 @@ it("미확인 방 빠른 이동은 확인한 현재 방 다음부터 찾고 누�
     ui.rerender(spaces(items.filter(item => item.id !== "c")));
     dispatch(next, new MouseEvent("click", { bubbles: true, detail: 1 }));
     expect(find(".fleet-step-status").textContent).toContain(t("missions.space.attentionChanged"));
-    expect(document.activeElement?.getAttribute("data-space-id")).toBe("b");
+    expect(document.activeElement).toBe(find(".fleet-attention-toggle"));
     click(next);
     expect(document.activeElement?.getAttribute("data-space-id")).toBe("d");
     click(next);
@@ -656,6 +656,23 @@ it("3D 공간에서 방향키로 짧은 마지막 줄과 다음 저장소를 오
     pressKey(rooms[2], "Home");
     expect(document.activeElement).toBe(rooms[0]);
     expect(open).not.toHaveBeenCalled();
+  } finally { ui.unmount(); }
+});
+
+it("3D 공간에서 앞 프로젝트의 네 번째 열이 비어 있으면 위쪽 화살표로 세 번째 방에 이동한다", () => {
+  const missions = Array.from({ length: 7 }, (_, i) => fakeMission({ repository_path: i < 3 ? "/a" : "/b" }));
+  const ui = renderUi(<FleetSpaces missions={missions} groupNames={new Map()} cliByBinding={null} onOpen={vi.fn()} />);
+  try {
+    const grids = ui.container.querySelectorAll<HTMLElement>(".fleet-rooms");
+    expect([...grids].map(grid => grid.childElementCount)).toEqual([3, 4]);
+    // auto-fill은 비어 있는 열도 계산한 열 목록에 포함한다.
+    for (const grid of grids) grid.style.gridTemplateColumns = "390px 390px 390px 390px";
+    const rooms = ui.container.querySelectorAll<HTMLButtonElement>("[data-space-id]");
+    act(() => rooms[6].focus());
+    pressKey(rooms[6], "ArrowUp");
+    expect(document.activeElement).toBe(rooms[2]);
+    pressKey(rooms[2], "ArrowDown");
+    expect(document.activeElement).toBe(rooms[5]);
   } finally { ui.unmount(); }
 });
 

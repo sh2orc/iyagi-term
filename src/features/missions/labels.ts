@@ -191,7 +191,7 @@ export function missionTitleIds(missions: readonly Pick<Mission, "id" | "title">
 export function primaryCliNames(mission: Pick<Mission, "role_bindings">, cliByBinding: ReadonlyMap<string, string> | null): string {
   if (!cliByBinding) return "";
   return [...new Set(mission.role_bindings
-    .map(binding => cliByBinding.get(binding.primary_binding_id)).filter(Boolean))].join(", ");
+    .flatMap(binding => [binding.primary_binding_id, ...(binding.pool_binding_ids ?? [])]).map(id => cliByBinding.get(id)).filter(Boolean))].join(", ");
 }
 
 export function runCliNames(runs: readonly Run[], liveCount: number): string {
@@ -303,6 +303,11 @@ export function missionStateLabelKey(state: MissionState): string {
 export function activePhaseLabelKey(mission: Mission): string | null {
   if (mission.state !== "running" || (mission.phase === "reviewing" && !mission.policy.require_independent_review)) return null;
   return phaseLabelKey(mission.phase);
+}
+
+/** 결정·결과 확인 표시 뒤에 붙이는 작업 상태. 멈춘 작업은 답한 뒤에도 재개해야 이어진다. */
+export function withHeldState(t: LabelTranslate, label: string, { state }: Mission): string {
+  return state === "paused" || state === "pausing" || state === "stopping" ? `${label} · ${t(missionStateLabelKey(state))}` : label;
 }
 
 /** Mission phase → 표시 문구 키(05 §1 헤더). */
@@ -468,8 +473,10 @@ const BLOCKED_KEYS: Record<string, string> = {
   cost_unknown: "missions.blocked.costUnknown",
   provider_rate_limited: "missions.blocked.providerRateLimited",
   transient_retry: "missions.blocked.transientRetry",
+  cli_exit_retry: "missions.blocked.exitRetry",
   plan_format_repair: "missions.blocked.planFormatRepair",
   "provider_blocked:implementation_dead_end": "missions.blocked.technical",
+  "provider_blocked:task_split": "missions.blocked.split",
   binding_missing: "missions.blocked.bindingMissing",
   binding_unavailable: "missions.blocked.bindingUnavailable",
   binding_changed: "missions.blocked.bindingChanged",

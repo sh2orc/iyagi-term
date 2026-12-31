@@ -369,18 +369,24 @@ export function startSummarySync(client: DaemonClient, hosts?: HostClientManager
   };
 }
 
-/** The daemon's known summary errors in the app's language; any other error is shown as sent. */
+/**
+ * The daemon's known summary errors in the app's language; any other error is shown as sent.
+ * `retry: false` where the view has no "Summarize now" button (the mobile list): the notice then names the two retries
+ * that do exist, the daemon's next periodic round (summary.rs `run`) and that button in the desktop panel.
+ */
 // shortcut: matches summary.rs's English messages; move to a reason code on SummaryRecord if more need translating.
-export function summaryErrorText(error: string): string {
+export function summaryErrorText(error: string, retry = true): string {
+  const elsewhere = (key: string) =>
+    `${t(key)} ${t("summary.errorRetryElsewhere", { auto: t("summary.autoEnabled"), open: t("summary.open"), action: t("summary.runNow") })}`;
   if ([
     "summary response has no message content", "summary response is not valid JSON",
     "summary response must be an object", "summary response has an unknown status",
-    "summary text is missing", "summary text is too long",
+    "summary text is missing", "summary text is empty", "summary text is too long",
     "needs_attention must be boolean", "suggested_input is invalid",
-  ].includes(error)) return t("summary.errorInvalidResponse", { action: t("summary.runNow") });
+  ].includes(error)) return retry ? t("summary.errorInvalidResponse", { action: t("summary.runNow") }) : elsewhere("summary.errorInvalidResponseNoAction");
   if (error === "hourly summary call limit reached") return t("summary.errorLimit");
   if (error === "summary call budget is unavailable") return t("summary.errorBudget");
-  if (error.startsWith("summary storage failed")) return t("summary.errorStorage");
+  if (error.startsWith("summary storage failed")) return retry ? t("summary.errorStorage") : elsewhere("summary.errorStorageNoAction");
   if (error === "no AI connection is saved") return t("summary.errorNoConnection");
   return error;
 }

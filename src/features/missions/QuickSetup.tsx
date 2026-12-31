@@ -27,8 +27,9 @@ import {
   TeamSessionError, usesCodexLogin, withSessionEffort, type FailedSession, type RejectedEffort, type TeamCheckProgress,
 } from "./codexSession";
 import { TeamSessionCheck, type TeamCheckOptions } from "./TeamSessionCheck";
-import { missionError, prepareMissionError, StaleActionError } from "./errors";
+import { missionError, prepareMissionError, StaleActionError, type MissionTranslate } from "./errors";
 import { ProviderTabs, shownRoute, usePickedProvider } from "./ProviderTabs";
+import { CliSignIn } from "./CliSignIn";
 import { llmMix, llmOf, llmShortcuts, menuOptions, modelLabel } from "./llmChoices";
 import { focusRoleModel, focusTeamInput, RoleShortcuts } from "./RoleShortcuts";
 import { SavedTeamChooser } from "./SavedTeamChooser";
@@ -51,7 +52,7 @@ const installGuides = [
   ["opencode", "https://opencode.ai/docs/"],
 ] as const;
 
-function missingCli(cli: DetectedRuntime) {
+export function missingCli(cli: DetectedRuntime) {
   return cli.installation === "not_found" ||
     (cli.installation === "verified" && detectedGrade(cli) === "not_installed");
 }
@@ -74,7 +75,7 @@ const ZAI_PROVIDER_NAME="Z.ai Coding Plan";
  * only by a daemon that can run it. */
 export const MINIMAX_PROVIDER_ID="minimax-m-plan";
 /** Routes that launch on a key in the app's own store instead of a CLI sign-in. */
-type KeyStore="zai" | "minimax";
+export type KeyStore="zai" | "minimax";
 
 /** One card: a detected CLI on one of the provider routes it serves. */
 export interface SetupRoute {
@@ -138,6 +139,8 @@ interface MissionTeamProps {
   sessionCheck?: TeamCheckOptions;
   focusAssignment?: Ref<FocusAssignment>;
   onSessionSettings?: (bindingId: string, reason: string | null) => void;
+  /** A sign-in terminal opened and this form is about to close. */
+  onSignIn?: () => void;
   onReady?: (ready: boolean) => void;
   failedSession?: FailedSession;
   onModelSummary?: (summary: TeamModelSummary) => void;
@@ -146,8 +149,17 @@ interface MissionTeamProps {
   saving?: boolean;
 }
 
+/** What detection found, for a team editor that lives outside this file. */
+export interface TeamEnvironment {
+  routes: SetupRoute[];
+  keys: Record<KeyStore, boolean | null>;
+  checking: boolean;
+}
+
 export interface QuickSetupProps {
   missionTeam?: MissionTeamProps;
+  /** Replaces the role picker and the per-CLI cards. Detection and install help stay here. */
+  renderTeam?: (environment: TeamEnvironment) => ReactNode;
   client: DaemonClient;
   /** Embedded use (e.g. the new-mission dialog): cards only, no heading or intro. */
   compact?: boolean;
@@ -175,7 +187,7 @@ export interface QuickSetupProps {
   onOpenSettings?: () => void;
 }
 
-function defaultModel(route: SetupRoute): string {
+export function defaultModel(route: SetupRoute): string {
   // configured_model_id is what the user actually set in the CLI — that's the model they mean to
   // use. proven_model_id is only a sort/default hint (11 §8): picking another model needs no
   // consent. With neither, the first advertised model keeps the picker on a real choice instead
@@ -276,6 +288,13 @@ export function routeGrade(route: SetupRoute): CompatibilityGrade {
   return route.keyStore && grade!=="not_installed" ? "unverified" : grade;
 }
 
+/** Locally verified CLIs can have no shipped roles. The probe checks actual role support. */
+export function routeRoles(route: SetupRoute): Role[] {
+  const grade=routeGrade(route);
+  return isUnverifiedGrade(grade) ? experimentalRoles(route.detected)
+    : grade==="verified_locally" ? teamRoles : route.detected.verified_roles;
+}
+
 export interface QuickTeamShape {
   roles: Role[];
   /** false = quick mode: no reviewer, `require_independent_review=false` (contract B). */
@@ -303,7 +322,7 @@ function advertisedEfforts(route: SetupRoute, model: string) {
   return catalog?.find(item => item.id === model)?.efforts;
 }
 
-function effortLevels(route: SetupRoute, model: string) {
+export function effortLevels(route: SetupRoute, model: string) {
   return modelEfforts(route.detected.runtime, route.provider, model, advertisedEfforts(route, model));
 }
 
@@ -386,7 +405,7 @@ function matchesRoute(b: Binding, route: SetupRoute, model: string, effort: stri
     b.auth_route === "subscription" && b.credential_ref === null && b.endpoint_ref === null && b.enabled;
 }
 
-function routeBinding(bindings: Binding[], route: SetupRoute, model: string, effort: string | null) {
+export function routeBinding(bindings: Binding[], route: SetupRoute, model: string, effort: string | null) {
   const matches = bindings.filter(b => matchesRoute(b, route, model, effort));
   return preferredBinding(matches, `${route.label} · ${model}`);
 }
@@ -404,7 +423,7 @@ export async function prepareRouteBinding(client: DaemonClient, existing: Bindin
   return sameLaunchTarget(expected, binding) ? binding : undefined;
 }
 
-async function probeRoute(client: DaemonClient, route: SetupRoute, model: string, experimentalVersion: string | null,
+export async function probeRoute(client: DaemonClient, route: SetupRoute, model: string, experimentalVersion: string | null,
   effort: string | null, { report, onBindingSaved, reuse, isCurrent, checks }: {
     report: (tone: Tone, message: Message) => void;
     onBindingSaved?: QuickSetupProps["onBindingSaved"];
@@ -465,13 +484,22 @@ async function probeRoute(client: DaemonClient, route: SetupRoute, model: string
   return probe;
 }
 
+/** Why a connection could not be prepared, or undefined for a progress report. */
+export function probeFailure(t: MissionTranslate, message: Message): string | undefined {
+  if ("probeError" in message) return withSessionEffort(t, missionError(t, message.probeError), message.effort).message;
+  if ("probeStatus" in message) return t(`missions.settings.probeStatus.${message.probeStatus}`);
+  if ("key" in message && ["missions.teamPicker.probeChanged", "missions.team.repairConnection"].includes(message.key)) {
+    return t(message.key, message.params);
+  }
+}
+
 /**
  * One-click team setup: detect installed CLIs, save (or reuse) one subscription
  * connection, probe it, and create (or reuse) a team only for roles whose automated
  * execution is verified — or, for an unverified CLI version, explicitly accepted as
  * experimental by the user. Nothing unverified is presented as ready.
  */
-export function QuickSetup({client, missionTeam, compact=false, settingId, headingRef, onSetupStart, onTeamCreated, onBindingSaved, savedConnections, renderTaskRecovery, onDetected, onOpenCodeSetup, onOpenSettings}: QuickSetupProps): JSX.Element {
+export function QuickSetup({client, missionTeam, renderTeam, compact=false, settingId, headingRef, onSetupStart, onTeamCreated, onBindingSaved, savedConnections, renderTaskRecovery, onDetected, onOpenCodeSetup, onOpenSettings}: QuickSetupProps): JSX.Element {
   const {t}=useI18n();
   const [runtimes,setRuntimes]=useState<DetectedRuntime[]>([]);
   const [loading,setLoading]=useState(true),[detectError,setDetectError]=useState<string|null>(null);
@@ -815,7 +843,13 @@ export function QuickSetup({client, missionTeam, compact=false, settingId, headi
     </>}
     {missionTeam && <MissionTeamPicker key={missionTeam.template?.id ?? ""} {...missionTeam} client={client} routes={routes} keys={keys}
       checking={loading || busy!==null} runtimes={runtimes} refreshSetup={refreshSetup} />}
-    {missionTeam && (cards || missionTeam.createTeam) ? <details className="mission-team-single" open={needsSetup}>
+    {renderTeam ? <>
+      {renderTeam({ routes, keys, checking: loading || busy!==null })}
+      <details className="mission-team-single" open={noneFound || detectError!==null || undefined}>
+        <summary>{t("missions.swarm.add")}</summary>
+        {setupControls}
+      </details>
+    </> : missionTeam && (cards || missionTeam.createTeam) ? <details className="mission-team-single" open={needsSetup}>
       <summary>{t("missions.teamPicker.single")}</summary>
       {setupControls}
       {missionTeam.createTeam && !showHint && detectError === null && onOpenSettings && <button type="button" className="link"
@@ -845,7 +879,7 @@ function verifiedSuggestion(choice: TeamOption) {
     choice.source.route.detected.login === "found";
 }
 
-function MissionTeamPicker({ client, routes, keys, runtimes, template, templates, draft, onDraft, onAssignmentChange, startFromTemplate, expandRoles, autoAssign, createTeam, initialName, onNameChange, requireReview, onReview, disabled, checking, prepare, sessionCheck, focusAssignment, onSessionSettings, onReady, failedSession, onModelSummary, onHint, onSave, saving, changedBindings, refreshSetup }:
+function MissionTeamPicker({ client, routes, keys, runtimes, template, templates, draft, onDraft, onAssignmentChange, startFromTemplate, expandRoles, autoAssign, createTeam, initialName, onNameChange, requireReview, onReview, disabled, checking, prepare, sessionCheck, focusAssignment, onSessionSettings, onSignIn, onReady, failedSession, onModelSummary, onHint, onSave, saving, changedBindings, refreshSetup }:
   MissionTeamProps & { client: DaemonClient; routes: SetupRoute[]; keys: Record<KeyStore, boolean | null>;
     runtimes: DetectedRuntime[]; checking: boolean; refreshSetup: () => void }) {
   const { t } = useI18n();
@@ -937,8 +971,7 @@ function MissionTeamPicker({ client, routes, keys, runtimes, template, templates
       || (route.keyStore && keys[route.keyStore] === false)) continue;
     const experimental = isUnverifiedGrade(grade);
     if (experimental && !cli.version) continue;
-    // Locally verified CLIs can have no shipped roles. The probe below checks actual role support.
-    const roles = experimental ? experimentalRoles(cli) : grade === "verified_locally" ? teamRoles : cli.verified_roles;
+    const roles = routeRoles(route);
     for (const model of routeModelChoices(route)) {
       choices.push({
         id: JSON.stringify([route.key, cli.program, route.provider, model]), runtime: cli.runtime, roles,
@@ -1429,19 +1462,19 @@ function MissionTeamPicker({ client, routes, keys, runtimes, template, templates
     focusRoleModel(editor.current, request.role, request.effort);
   }, [showRoles, selection, activeSeat, seat]);
   // Standalone setup has no provider cards. Give the relevant sign-in step beside the picker.
-  const loginHelp = new Set<string>();
+  const loginHelp = new Map<string, DetectedRuntime>();
   if (createTeam && !loading) {
     for (const choice of selected.length ? selected : shared) {
       if (!("route" in choice.source) || choice.source.route.keyStore) continue;
-      const { login, runtime } = choice.source.route.detected;
+      const { detected } = choice.source.route, { login, runtime } = detected;
       if (login === "found") continue;
       if (runtime === "codex" || runtime === "claude") {
-        loginHelp.add(t(`missions.quickSetup.login.${login === "unknown" ? "help" : "not_found"}.${runtime}`,
-          { command: runtime === "codex" ? "codex login" : "claude" }));
+        loginHelp.set(t(`missions.quickSetup.login.${login === "unknown" ? "help" : "not_found"}.${runtime}`,
+          { command: runtime === "codex" ? "codex login" : "claude" }), detected);
       } else if (runtime === "gemini") {
-        loginHelp.add(t("missions.quickSetup.login.gemini", { command: "gemini" }));
+        loginHelp.set(t("missions.quickSetup.login.gemini", { command: "gemini" }), detected);
       } else if (runtime === "kimi") {
-        loginHelp.add(t("missions.quickSetup.login.kimi", { command: "kimi login" }));
+        loginHelp.set(t("missions.quickSetup.login.kimi", { command: "kimi login" }), detected);
       }
     }
   }
@@ -1623,12 +1656,7 @@ function MissionTeamPicker({ client, routes, keys, runtimes, template, templates
           const probe = await probeRoute(client, source.route, source.model, source.consent, effort, {
             checks, isCurrent: checkingCodex,
             reuse: consented ? { consented, changed: bindings => { setSaved(bindings); setConsent(""); } } : undefined,
-            report: (_tone, message) => {
-              if ("probeError" in message) failure = withSessionEffort(t, missionError(t, message.probeError), message.effort).message;
-              if ("probeStatus" in message) failure = t(`missions.settings.probeStatus.${message.probeStatus}`);
-              if ("key" in message && message.key === "missions.teamPicker.probeChanged") failure = t(message.key);
-              if ("key" in message && message.key === "missions.team.repairConnection") failure = t(message.key, message.params);
-            },
+            report: (_tone, message) => { failure = probeFailure(t, message) ?? failure; },
           });
           binding = probe?.binding;
         }
@@ -1957,7 +1985,9 @@ function MissionTeamPicker({ client, routes, keys, runtimes, template, templates
           </button>
         : hint}
     </p>}
-    {[...loginHelp].map(message => <p key={message} className="muted">{message}</p>)}
+    {[...loginHelp].map(([message, cli]) => <p key={message} className="muted">{message}{" "}
+      <CliSignIn cli={cli} disabled={locked} onOpen={onSignIn} /></p>)}
+    {loginHelp.size > 0 && onSignIn && <p className="muted">{t("missions.swarm.signInTeam")}</p>}
     {invalidEffort && !loading && <button type="button" className="mission-effort-repair"
       disabled={locked} aria-describedby={hintId} onClick={resetUnavailableEfforts}>
       {t("missions.teamPicker.resetUnavailable", { count: affectedRoles.length })}
@@ -2140,7 +2170,8 @@ function RuntimeCard({route, compact, storedKey, model, onModel, effort, onEffor
     </div>
     {detected.program?<code className="mission-quick-setup-path">{detected.program}</code>:null}
     {route.keyStore?<p className="muted mission-quick-setup-route">{t(`missions.quickSetup.${route.keyStore}Route`)}</p>:null}
-    {missing?null:<p className="mission-quick-setup-login">{login}</p>}
+    {missing?null:<p className="mission-quick-setup-login">{login}{!route.keyStore && (detected.login!=="found" || status?.reasonCode==="codex_auth")
+      && <>{" "}<CliSignIn cli={detected} disabled={busy}/></>}</p>}
     {badge}
     {opencode ? installed && <p className="muted">{t(compact ? "missions.quickSetup.opencodeManualSettings" : "missions.quickSetup.opencodeManual")}</p>
       : <label className="mission-quick-setup-model">{t("missions.quickSetup.model")}

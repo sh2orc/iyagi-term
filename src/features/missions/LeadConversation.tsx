@@ -496,7 +496,8 @@ const LeadMessage = memo(function LeadMessage(props: { message: Message; recover
   const message = props.message;
   const [bodyAttempt, setBodyAttempt] = useState(0);
   const body = useArtifactText(message.body_ref, bodyAttempt);
-  const retryBody = body.error ? () => setBodyAttempt(attempt => attempt + 1) : undefined;
+  const bodyNotice = body.expired ? <p className="muted">{t("missions.error.code.contentExpired")}</p>
+    : body.error ? <BodyReadError retry={() => setBodyAttempt(attempt => attempt + 1)} /> : null;
   const note = useTeamNote(message, body.text);
   const linkedDecision = useMissionStore((s) =>
     message.role === "system" ? selectDecisionByAnswerMessage(s, message.mission_id, message.id) : null,
@@ -559,10 +560,10 @@ const LeadMessage = memo(function LeadMessage(props: { message: Message; recover
                 : null
           }
           loading={body.text === null && !body.error}
-          retryBody={retryBody}
+          bodyNotice={bodyNotice}
         />
       ) : (
-        <MessageBody text={note.text} retryBody={retryBody} />
+        <MessageBody text={note.text} notice={bodyNotice} />
       )}
       {props.recoveryMission ? (
         <MessageRecovery mission={props.recoveryMission} message={message} text={body.text} bodyError={body.error} original={props.original} replacement={props.replacement} />
@@ -605,7 +606,7 @@ function DecisionAnswer(props: {
   optionLabel: string | null;
   note: string | null;
   loading: boolean;
-  retryBody?: () => void;
+  bodyNotice: JSX.Element | null;
 }): JSX.Element {
   const { t } = useI18n();
   // 일반 질문은 에이전트가 작성한 선택지 이름을 그대로 보존한다.
@@ -620,7 +621,7 @@ function DecisionAnswer(props: {
       <p className="mission-decision-answer-title">{t("missions.lead.decisionAnswer", { option: label })}</p>
       {note ? <p className="muted mission-decision-answer-note">{t("missions.lead.decisionNote", { text: note })}</p> : null}
       {props.loading && note === null && props.decision?.answer_ref ? <p className="muted">…</p> : null}
-      {props.retryBody && <BodyReadError retry={props.retryBody} />}
+      {props.bodyNotice}
     </div>
   );
 }
@@ -636,8 +637,8 @@ function BodyReadError({ retry }: { retry: () => void }): JSX.Element {
   </>;
 }
 
-function MessageBody(props: { text: string | null; retryBody?: () => void }): JSX.Element | null {
-  if (props.retryBody) return <BodyReadError retry={props.retryBody} />;
+function MessageBody(props: { text: string | null; notice?: JSX.Element | null }): JSX.Element | null {
+  if (props.notice) return props.notice;
   if (props.text === null) return <p className="muted">…</p>;
   if (props.text.length === 0) return null;
   return <p className="mission-msg-body">{props.text}</p>;

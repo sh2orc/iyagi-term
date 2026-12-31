@@ -13,8 +13,12 @@ use term_storage::Storage;
 mod mission_costs;
 #[path = "support/mission_host_admission.rs"]
 mod mission_host_admission;
+#[path = "support/mission_pool.rs"]
+mod mission_pool;
 #[path = "support/mission_rate_limits.rs"]
 mod mission_rate_limits;
+#[path = "support/mission_task_cancel_race.rs"]
+mod mission_task_cancel_race;
 
 struct Rig {
     _dir: tempfile::TempDir,
@@ -137,6 +141,11 @@ impl Rig {
             })).unwrap();
             upserts.push(Entity::Task(Box::new(task)));
         }
+        self.create(&id, upserts);
+        id
+    }
+
+    fn create(&self, id: &Id, upserts: Vec<Entity>) {
         self.storage
             .apply_mission_transition(ApplyMissionTransition {
                 request_id: Id::generate(),
@@ -155,47 +164,59 @@ impl Rig {
                 created_at: "2026-09-15T00:00:00Z".into(),
             })
             .unwrap();
-        id
+    }
+
+    /// The replies behind one fleet card, in the shape the UI bridge receives.
+    fn fleet_replies(&self) -> serde_json::Value {
+        let conn = term_contracts::ids::ConnectionId::generate();
+        let call = |method: &str, params: serde_json::Value| {
+            self.service.handle(&conn, method, &params).unwrap().result
+        };
+        let list = call(
+            "mission.list",
+            json!({"cursor": null, "limit": 50, "archived": false}),
+        );
+        let id = &list["items"][0]["id"];
+        let progress = call("mission.progress", json!({"mission_ids": [id]}));
+        let snapshot = call(
+            "mission.snapshot",
+            json!({"mission_id": id, "snapshot_id": null, "cursor": null}),
+        );
+        json!({"list": list, "progress": progress, "snapshot": snapshot})
     }
 }
 
 #[test]
 fn fleet_list_wire_contract() {
-    use term_contracts::ids::ConnectionId;
     // MissionFleet.wire.dom.test.tsx replays these RPC results through the UI bridge.
     let fixture: serde_json::Value =
         serde_json::from_str(include_str!("../../../tests/fixtures/mission-fleet.json")).unwrap();
     let rig = Rig::new();
     rig.seed(MissionState::Running, 1, 64);
-    let conn = ConnectionId::generate();
-    let list = rig
-        .service
-        .handle(
-            &conn,
-            "mission.list",
-            &json!({"cursor": null, "limit": 50, "archived": false}),
-        )
-        .unwrap()
-        .result;
-    let mut snapshot = rig
-        .service
-        .handle(
-            &conn,
-            "mission.snapshot",
-            &json!({"mission_id": list["items"][0]["id"], "snapshot_id": null, "cursor": null}),
-        )
-        .unwrap()
-        .result;
+    let mut actual = rig.fleet_replies();
+    // Runs without output yet: prepared, starting, waiting for an answer, and
+    // still stopping after their task was cancelled.
+    let live = Rig::new();
+    let entities: Vec<Entity> =
+        serde_json::from_value(fixture["live"]["snapshot"]["entities"].clone()).unwrap();
+    live.create(&entities[0].entity_id(), entities);
+    actual["live"] = live.fleet_replies();
     // Export the original response order before normalizing the fixture comparison.
     if std::env::var_os("IYAGI_FLEET_WIRE").is_some() {
-        println!("FLEET_WIRE={}", json!({"list": list, "snapshot": snapshot}));
+        println!("FLEET_WIRE={actual}");
     }
-    snapshot["entities"]
-        .as_array_mut()
-        .unwrap()
-        .sort_by_key(|entity| entity["kind"] != "mission");
+    for snapshot in ["/snapshot", "/live/snapshot"] {
+        actual.pointer_mut(snapshot).unwrap()["entities"]
+            .as_array_mut()
+            .unwrap()
+            .sort_by_key(|entity| {
+                (
+                    entity["kind"] != "mission",
+                    entity["value"]["id"].to_string(),
+                )
+            });
+    }
     // Substitute generated identifiers consistently, preserving cross-entity references.
-    let actual = json!({"list": list, "snapshot": snapshot});
     let mut expected = fixture.to_string();
     for pointer in [
         "/list/items/0/id",
@@ -205,6 +226,8 @@ fn fleet_list_wire_contract() {
         "/snapshot/snapshot_id",
         "/snapshot/expires_at",
         "/snapshot/entities/1/value/id",
+        "/live/snapshot/snapshot_id",
+        "/live/snapshot/expires_at",
     ] {
         expected = expected.replace(
             fixture.pointer(pointer).unwrap().as_str().unwrap(),
@@ -249,7 +272,10 @@ fn a_busy_scope_defers_only_overlapping_writers_without_spending_an_attempt() {
                 .collect(),
         )
         .unwrap();
+        let queued = || rig.fleet_replies()["progress"]["items"][0]["waiting"].clone();
+        assert_eq!(queued(), 3);
         assert_eq!(rig.service.dispatch_tick().unwrap(), 2);
+        assert_eq!(queued(), 1);
         let snapshot = workflow::load_entities(&rig.storage, &id).unwrap();
         let deferred = snapshot
             .tasks
@@ -263,6 +289,7 @@ fn a_busy_scope_defers_only_overlapping_writers_without_spending_an_attempt() {
         // Finish only the overlapping writer. A sibling in src/ui-kit/ is still live.
         finish_writer(&rig, &id, &owner);
         assert_eq!(rig.service.dispatch_tick().unwrap(), 1);
+        assert_eq!(queued(), 0);
         let after = workflow::load_entities(&rig.storage, &id).unwrap();
         assert!(after
             .runs

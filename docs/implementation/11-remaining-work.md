@@ -1848,7 +1848,7 @@
   - 남은 위험:
     - 실행 중인 데몬과 설치된 앱은 예전 빌드다. 다시 빌드하고 데몬을 다시 시작해야 반영된다(하지 않았다).
     - 셸 설정에서만 더한 폴더는 여전히 없다(이 Mac에서는 anaconda, `~/.cargo/bin`, Android SDK 등). 그 폴더의 명령을 쓰는 훅이나 MCP 서버는 셸에서 연 터미널에서만 된다. 프록시·인증서 같은 다른 변수도 가져오지 않는다.
-    - 미션 실행 경로는 그대로다(`agent_runtime/codex/peer.rs`, `exec`, OpenCode 서버). 릴리스에서 꺼져 있다. 짧은 PATH에서는 이제 버전 조회만 성공하고, 실행은 예전처럼 실패할 수 있다.
+    - 미션 실행 경로는 그대로다(`agent_runtime/codex/peer.rs`, `exec`, OpenCode 서버). 릴리스에서 꺼져 있다. 짧은 PATH에서는 이제 버전 조회만 성공하고, 실행은 예전처럼 실패할 수 있다. → 2026-12-29에 풀었다: Codex·Gemini·Kimi는 그 사이 적용됐고, Claude 실행(`claude/auth.rs`)과 OpenCode 실행·자가 진단(`opencode/server.rs`, `local_probe.rs`)에도 `path_env_for`를 적용했다.
     - pnpm·bun처럼 node가 다른 폴더에 있는 CLI는, 시스템에 낡은 node가 있으면 그 node로 실행된다. 예전과 같다.
     - 목록에 없는 셸(xonsh, pwsh 등)은 일반 프로그램으로 보고 폴더를 더한다.
     - Linux와 Windows에서는 돌려 보지 않았다.

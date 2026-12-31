@@ -2,6 +2,7 @@
  * 상단 바 자동 입력 상태 요약: AI 실패 수·자동 재시도 시각·남은 호출 예산.
  */
 import { describe, expect, it } from "vitest";
+import { translate } from "../../i18n";
 import type { AutomationRuleSnapshot } from "../../generated/AutomationRuleSnapshot";
 import type { AutomationTargetState } from "../../generated/AutomationTargetState";
 import { automationFailureCause, automationFailureCauseText, automationFailureText, automationLoopStatus } from "./automationLoopStatus";
@@ -248,5 +249,41 @@ describe("automationLoopStatus", () => {
     // 다시 묻는 중이거나 멈춘 규칙은 기다리는 것이 아니다.
     expect(automationLoopStatus([rule({ targets: [dropped({ in_flight: true })] })], NOW)).toEqual(EMPTY);
     expect(automationLoopStatus([rule({ status: "paused", targets: [dropped()] })], NOW)).toEqual(EMPTY);
+  });
+});
+
+describe("automationFailureText: 저장된 AI 키를 키체인에서 읽지 못한 실패", () => {
+  // 지시를 쓰기 전에 키를 못 읽으면 데몬이 이 문장을 대상의 detail로 남긴다(writer.rs `key_read_failed`,
+  // mod.rs가 `ai-error`로 싣는다). 연결 확인·모델 목록은 같은 꼬리표를 이미 원인과 할 일로 바꿔 보인다.
+  const READ = "the saved API key could not be read from the OS credential store";
+  const UNAVAILABLE = "the OS credential store is unavailable, so the API key cannot be saved or read";
+  const words = (language: "ko" | "en", reason: string, status?: number) => [
+    translate(language, "automation.ai.storeError.read"),
+    translate(language, `automation.ai.storeError.cause.${reason}`),
+    ...(status === undefined ? [] : [translate(language, "automation.ai.storeError.status", { status })]),
+  ].join(" ");
+
+  it("원문 대신 연결 확인과 같은 문구로 원인·할 일·OS 상태 코드를 보인다", () => {
+    const denied = automationFailureText(`${READ} (credential_denied -25293)`, "ko");
+    expect(denied).toBe(words("ko", "denied", -25293));
+    expect(denied).toContain("키체인");
+    expect(denied).toContain("데몬을 재시작");
+    expect(denied).toContain("-25293");
+    expect(denied).not.toContain("credential");
+    expect(automationFailureText(`${READ} (credential_denied -25293)`, "en")).toBe(words("en", "denied", -25293));
+  });
+
+  it("분류마다 그 원인을 말하고, 상태 코드가 없으면 붙이지 않는다", () => {
+    expect(automationFailureText(`${READ} (credential_locked)`, "ko")).toBe(words("ko", "locked"));
+    expect(automationFailureText(`${READ} (credential_failed)`, "en")).toBe(words("en", "failed"));
+    expect(automationFailureText(`  ${UNAVAILABLE} (credential_unavailable)
+`, "ko")).toBe(words("ko", "unavailable"));
+    // 모르는 분류 이름은 짐작하지 않고 "그 밖의 실패"로 읽는다.
+    expect(automationFailureText(`${READ} (credential_future 7)`, "ko")).toBe(words("ko", "failed", 7));
+  });
+
+  it("꼬리표가 없는 문장은 그대로 모르는 문장이다", () => {
+    expect(automationFailureText(READ, "ko")).toBeNull();
+    expect(automationFailureText("check the provider credentials", "ko")).toBe("AI 공급자 인증 정보를 확인하세요");
   });
 });

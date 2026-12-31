@@ -100,6 +100,11 @@ export function isRestorableAiDraft(draft: AutomationFormState | null) {
   return draft?.textMode === "ai" && !!(draft.goal.trim() || draft.name.trim());
 }
 
+// 비밀처럼 보이는 낱말이 있어(safeForm) 저장하지 않는 AI 초안. 새로고침하면 복원할 것이 없으므로 떠나기 전에 알린다.
+export function isUnsavedAiDraft(draft: AutomationFormState | null) {
+  return isRestorableAiDraft(draft) && !safeForm(draft);
+}
+
 export function takeReviewReload(onReadError?: () => void): Reload | undefined {
   const key = reloadKey();
   let data: string | null;

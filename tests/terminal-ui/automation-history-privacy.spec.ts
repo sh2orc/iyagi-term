@@ -219,6 +219,42 @@ test("보관 기간 변경과 전체 삭제에 확인이 필요하고 Esc 취소
   await expect(panel.getByRole("combobox", { name: "보관 기간" })).toHaveValue("7");
 });
 
+test("기록 관리 단추에서 Enter를 누르고 있어도 확인창이 열렸다 닫히기를 되풀이하지 않고 내보내기는 한 번만 요청한다", async ({ page }) => {
+  const panel = await archive(page);
+  const dialog = page.getByRole("dialog");
+  const cancel = dialog.getByRole("button", { name: "취소" });
+  // 이미 눌린 키를 다시 누르면 반복 입력이 된다. 첫 누름과 반복마다 같은 상태인지 본다.
+  const hold = async (seen: () => Promise<unknown>) => {
+    for (let press = 0; press < 4; press++) {
+      await page.keyboard.down("Enter");
+      await page.waitForTimeout(100);
+      await seen();
+    }
+    await page.keyboard.up("Enter");
+  };
+  await panel.getByRole("combobox", { name: "보관 기간" }).selectOption("7");
+  for (const name of ["보관 기간 변경", "전체 기록 삭제"]) {
+    const opener = panel.getByRole("button", { name });
+    await opener.focus();
+    // 확인창을 연 Enter는 초점을 받은 취소를 누르지 않는다.
+    await hold(() => expect(cancel).toBeFocused());
+    // 취소를 누른 Enter는 초점이 돌아온 단추로 확인창을 다시 열지 않는다.
+    await hold(async () => {
+      await expect(dialog).toHaveCount(0);
+      await expect(opener).toBeFocused();
+    });
+  }
+  await expect(panel.locator(".automation-history-row")).toHaveCount(50);
+
+  const downloads: string[] = [];
+  page.on("download", file => downloads.push(file.suggestedFilename()));
+  await panel.getByRole("button", { name: "CSV 내보내기" }).focus();
+  await hold(async () => {});
+  await expect(panel.locator(".automation-audit-tools").getByRole("status")).toContainText("126건의 다운로드를 요청했습니다");
+  await page.waitForTimeout(300);
+  expect(downloads).toEqual([expect.stringMatching(/\.csv$/)]);
+});
+
 test("삭제 확인 중 기록이 갱신되면 확인창을 닫고 갱신 후 삭제 버튼으로 초점을 돌려준다", async ({ page }) => {
   const panel = await archive(page);
   const clear = panel.getByRole("button", { name: "전체 기록 삭제" });

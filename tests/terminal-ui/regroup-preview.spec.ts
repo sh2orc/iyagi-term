@@ -63,3 +63,32 @@ test("a project change during regroup requires a fresh preview before applying",
   await apply.click();
   await expect(page.locator(".layout-group-title")).toHaveText("docs");
 });
+
+test("미리보기를 연 Enter를 누른 채로 두어도 다시 묶지 않고, 새로 누른 Enter가 다시 묶는다", async ({ page }) => {
+  await prepare(page);
+  await expect(page.locator(".pane-body[data-phase=live]")).toBeVisible();
+  await reportCwd(page, "/projects/api");
+  await page.getByTestId("new-tab-button").click();
+  await page.locator(".empty-actions .primary").click();
+  await expect(page.locator(".xterm-helper-textarea")).toBeFocused();
+  await reportCwd(page, "/projects/api");
+  const dialog = page.locator('[role="dialog"][data-kind="regroup"]');
+  const apply = dialog.getByRole("button", { name: "다시 묶기" });
+  await page.getByRole("tab").nth(1).focus();
+  await page.keyboard.press("Shift+F10");
+  await expect(page.getByRole("menuitem", { name: "이름 바꾸기" })).toBeFocused();
+  for (let i = 0; i < 3; i++) await page.keyboard.press("ArrowDown");
+  await expect(page.getByRole("menuitem", { name: /프로젝트별로 다시 묶기/ })).toBeFocused();
+
+  // 누른 채로 두면 자판이 같은 키를 되풀이해 보낸다 — 떼지 않고 다시 내리는 down이 그 반복이다.
+  await page.keyboard.down("Enter");
+  await expect(apply).toBeFocused();
+  for (let i = 0; i < 3; i++) await page.keyboard.down("Enter");
+  await page.keyboard.up("Enter");
+  await expect(apply).toBeFocused();
+  await expect(page.getByRole("tab")).toHaveCount(2);
+
+  await page.keyboard.press("Enter");
+  await expect(dialog).toHaveCount(0);
+  await expect(page.getByRole("tab")).toHaveCount(1);
+});

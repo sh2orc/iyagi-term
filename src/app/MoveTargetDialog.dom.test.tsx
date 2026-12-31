@@ -52,6 +52,20 @@ describe("이동·합치기 대상 선택", () => {
     act(() => { list.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, ...options })); });
   }
 
+  it("목록이 스크롤돼 포인터 밑에 온 대상은 포인터가 움직여야 선택된다", () => {
+    render({ kind: "merge-tab", tabId: "src" }, [tab("src"), tab("a"), tab("b"), tab("c")]);
+    const options = [...host.querySelectorAll('[role="option"]')];
+    const selected = () => options.findIndex(option => option.getAttribute("aria-selected") === "true");
+    const move = (index: number, clientX: number) =>
+      act(() => { options[index].dispatchEvent(new MouseEvent("mousemove", { bubbles: true, clientX })); });
+    move(0, 10);
+    press("End");
+    move(1, 10);
+    expect(selected()).toBe(2);
+    move(1, 11);
+    expect(selected()).toBe(1);
+  });
+
   it.each(["move-pane", "merge-tab"] as const)("같은 이름의 대상도 호스트와 작업 폴더로 구분한다 (%s)", kind => {
     const { panes, homeDir } = useWorkbenchStore.getState();
     const pane = (leafId: string, cwd: string, hostId = "local") => ({

@@ -2,10 +2,9 @@ import { expect, test, type Locator, type Page } from "@playwright/test";
 import { prepare, seedAndOpen } from "../mission-ui/helpers";
 
 // AI 오피스의 카메라(배율 단추와 스크롤되는 좌석 화면)를 키보드만으로 쓸 수 있는지 본다.
-// macOS WebKit의 기본 Tab은 tabindex 없는 단추를 지나치지만, 오피스 대화상자는 Tab을 직접 순환해
-// (src/app/Modals.tsx의 cycleAll, src/app/dialogFocus.ts) 카메라 단추에도 닿아야 한다.
+// macOS WebKit의 기본 Tab은 tabindex 없는 단추를 지나치지만, 오피스 탭의 카메라 단추에는 닿아야 한다.
 
-/** 초점이 `target`에 올 때까지 `key`를 누른다. 대화상자 안에서 한 바퀴를 넘기면 실패한다. */
+/** 초점이 `target`에 올 때까지 `key`를 누른다. 40번 안에 닿지 않으면 실패한다. */
 async function pressUntilFocused(page: Page, key: string, target: Locator) {
   for (let press = 0; press < 40; press++) {
     if (await target.evaluate(element => element === document.activeElement)) return;
@@ -21,7 +20,7 @@ test("AI 오피스 카메라: 배율 단추에 Tab으로 닿고, 확대한 채 �
   await prepare(page);
   await seedAndOpen(page, { agents: 30 });
   await page.locator(".top-actions").getByRole("button", { name: "AI 오피스", exact: true }).press("Enter");
-  const office = page.getByRole("dialog", { name: "AI 오피스" });
+  const office = page.getByRole("tabpanel", { name: "AI 오피스" });
   const desks = office.locator(".office-desk");
   const selected = office.locator('.office-desk[aria-pressed="true"]');
   const zoomIn = office.getByRole("button", { name: "확대", exact: true });

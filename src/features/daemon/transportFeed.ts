@@ -10,10 +10,11 @@
  * 묶으면 그 모듈이 이 파일을 다시 가져와 순환이 되므로, publish가 직접 부른다.
  */
 
+import { checkDaemonResponse, isDaemonUnresponsive, resetDaemonResponseForTests } from "./daemonResponse";
 import { noticeOutdatedDaemon } from "./outdatedDaemonNotice";
 
 export interface TransportObservation {
-  /** 제어·데이터 연결이 모두 살아 있는가. */
+  /** 제어·데이터 연결이 모두 살아 있고 데몬이 답하는가. */
   connected: boolean;
   /** 연결 세대(재연결마다 바뀐다). 읽지 못했으면 null. */
   generation: number | null;
@@ -26,8 +27,13 @@ let last: TransportObservation | null = null;
 
 /** 새 관찰을 알린다(제어기 전용). */
 export function publishTransportStatus(observation: TransportObservation): void {
+  if (observation.connected) {
+    noticeOutdatedDaemon();
+    checkDaemonResponse();
+    // 소켓은 열려 있어도 데몬이 답하지 않으면 화면의 상태는 믿을 수 없다.
+    if (isDaemonUnresponsive()) observation = { ...observation, connected: false };
+  }
   last = observation;
-  if (observation.connected) noticeOutdatedDaemon();
   for (const listener of Array.from(listeners)) {
     try {
       listener(observation);
@@ -56,4 +62,5 @@ export function lastTransportStatus(): TransportObservation | null {
 export function resetTransportFeedForTests(): void {
   last = null;
   listeners.clear();
+  resetDaemonResponseForTests();
 }

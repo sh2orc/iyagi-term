@@ -3,7 +3,7 @@ use iyagi_termd_lib::agent_runtime::AdapterEvent;
 use std::sync::atomic::{AtomicU64, Ordering};
 use term_contracts::ids::ConnectionId;
 
-fn clock_service(rig: &Rig, time: Arc<AtomicU64>) -> Arc<MissionService> {
+pub(super) fn clock_service(rig: &Rig, time: Arc<AtomicU64>) -> Arc<MissionService> {
     let instant = std::time::Instant::now();
     Arc::new(
         MissionService::new(
@@ -15,7 +15,7 @@ fn clock_service(rig: &Rig, time: Arc<AtomicU64>) -> Arc<MissionService> {
     )
 }
 
-fn limited_run(rig: &Rig, until: u64) -> (Id, Run) {
+pub(super) fn limited_run(rig: &Rig, until: u64) -> (Id, Run) {
     let id = rig.seed(MissionState::Running, 1, 64);
     assert_eq!(rig.service.dispatch_tick().unwrap(), 1);
     let run = workflow::load_entities(&rig.storage, &id)
@@ -398,6 +398,7 @@ fn fleet_progress_and_explicit_same_route_fallback_do_not_restart_live_work() {
         role: Role::Builder,
         primary_binding_id: rig.binding.id.clone(),
         fallback_binding_ids: backups.clone(),
+        pool_binding_ids: None,
     }];
     workflow::commit_upserts(
         &rig.service,

@@ -162,8 +162,10 @@ export function AuditTools({ client, filter, page, reload }: {
     }
   }
   const period = (n: number) => n ? t("automation.history.days", { n }) : t("automation.history.unlimited");
+  // 누르고 있는 Enter의 반복은 받지 않는다: 확인창을 연 Enter가 초점을 받은 취소를 눌러 열림과 닫힘을 되풀이했고,
+  // 내보내기는 반복마다 다운로드를 다시 요청했다. 확인창은 키 전파를 끊으므로 캡처 단계에서 막는다.
   return (
-    <div className="automation-audit-tools">
+    <div className="automation-audit-tools" onKeyDownCapture={event => { if (event.key === "Enter" && event.repeat) event.preventDefault(); }}>
       <div role="group" aria-label={t("automation.history.export")} aria-describedby={id + "-privacy"}>
         <span>{t("automation.history.export")}</span>
         {(["csv", "json"] as const).map(format => (

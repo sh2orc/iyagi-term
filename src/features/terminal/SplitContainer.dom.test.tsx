@@ -188,12 +188,12 @@ it("워크벤치를 덮는 화면이 열려 있는 동안의 출력은 미확인
     // 터미널이 보이는 동안의 출력은 보고 있는 사람이 있다.
     act(() => recordSessionOutput("sa"));
     expect(unread()).toBe(false);
-    // 통합 관제는 터미널을 덮는다 — 그 화면의 로봇 카드가 이 출력을 '새 출력'으로 보여야 한다.
+    // 작업 목록이 터미널을 덮은 동안의 출력은 미확인 상태다.
     act(() => useWorkbenchStore.setState({ modal: { kind: "mission-list" } }));
     act(() => recordSessionOutput("sa"));
     expect(unread()).toBe(true);
-    // 통합 관제에서 AI 오피스로 넘어가도 화면은 덮여 있다 — 미확인 표시를 이어 간다.
-    act(() => useWorkbenchStore.setState({ modal: { kind: "ai-office" } }));
+    // 다른 대화상자로 전환해도 미확인 표시를 이어 간다.
+    act(() => useWorkbenchStore.setState({ modal: { kind: "terminal-overview" } }));
     expect(unread()).toBe(true);
     // 덮개가 닫히면 터미널이 다시 보이므로 읽은 것으로 한다.
     act(() => useWorkbenchStore.setState({ modal: null }));

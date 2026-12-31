@@ -161,6 +161,11 @@
   font-size: 12px;
 }
 
+.result-review-conflict {
+  margin: 0;
+  font-size: 12px;
+}
+
 /* ---- 직접 확인할 항목 */
 
 .result-review-confirmations {

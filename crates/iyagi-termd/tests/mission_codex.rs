@@ -171,10 +171,15 @@ async fn joined_activity(stream: &mut EventStream) -> (String, AdapterEvent) {
 #[tokio::test]
 async fn turn_start_status_without_a_completion_notification() {
     for (status, http_status, expected) in [
-        ("failed", Some(401), MissionErrorCode::AuthRequired),
-        ("failed", Some(429), MissionErrorCode::ProviderRateLimited),
-        ("interrupted", None, MissionErrorCode::OutcomeUnknown),
-        ("completed", None, MissionErrorCode::ResultInvalid),
+        ("failed", Some(401), Some(MissionErrorCode::AuthRequired)),
+        (
+            "failed",
+            Some(429),
+            Some(MissionErrorCode::ProviderRateLimited),
+        ),
+        ("interrupted", None, Some(MissionErrorCode::OutcomeUnknown)),
+        // Not a result by itself: the run ends with the stream (E19).
+        ("completed", None, None),
     ] {
         let adapter = CodexAdapter::with_peer_factory(Arc::new(move |_| {
             let mut lines = codex::load_transcript(&fixture("handshake_success.jsonl"))?;
@@ -206,7 +211,11 @@ async fn turn_start_status_without_a_completion_notification() {
         ));
         let event = next_event(&mut stream).await;
         assert!(
-            matches!(&event, AdapterEvent::Failed { code, .. } if *code == expected),
+            match (&event, expected) {
+                (AdapterEvent::Failed { code, .. }, Some(expected)) => *code == expected,
+                (AdapterEvent::ExitedWithoutResult { .. }, None) => true,
+                _ => false,
+            },
             "{status} {http_status:?}: {event:?}"
         );
     }
@@ -682,13 +691,14 @@ async fn approval_uses_the_exact_provider_request_id_exactly_once() {
             provider_ref: Some("41".into())
         }
     );
-    // The pending approval is consumed exactly once — obsolete afterwards.
-    assert_eq!(
+    // The pending approval is consumed exactly once — obsolete afterwards. The recorded turn
+    // goes on by itself, so it may already have ended.
+    assert!(matches!(
         adapter.answer(&run_id, "41", "accept"),
         DeliveryReceipt::Rejected {
-            reason: "unknown or obsolete approval request"
+            reason: "unknown or obsolete approval request" | "run already terminal"
         }
-    );
+    ));
     // The response echoes the provider's wire id with the mapped decision.
     let answered = recorded
         .peer()
@@ -1071,14 +1081,13 @@ async fn exit_zero_without_a_final_is_result_invalid() {
         AdapterEvent::Activity { .. }
     ));
     match next_event(&mut stream).await {
-        AdapterEvent::Failed { code, message, .. } => {
-            assert_eq!(code, MissionErrorCode::ResultInvalid);
+        AdapterEvent::ExitedWithoutResult { message, .. } => {
             assert!(
                 message.contains("without turn/completed"),
                 "message: {message}"
             );
         }
-        other => panic!("expected Failed, got {other:?}"),
+        other => panic!("expected ExitedWithoutResult, got {other:?}"),
     }
     assert!(matches!(
         adapter.close(&run_id),

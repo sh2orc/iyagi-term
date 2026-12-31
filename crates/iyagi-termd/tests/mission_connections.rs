@@ -289,9 +289,8 @@ fn cli_never_accepts_an_api_key_argument_or_echoes_invalid_stdin() {
             dir.path().to_str().unwrap(),
             "connection",
             "add",
-            "--preset",
-            "zai-coding",
             "--key-stdin",
+            "--preset=zai-coding",
         ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -307,7 +306,10 @@ fn cli_never_accepts_an_api_key_argument_or_echoes_invalid_stdin() {
     let output = child.wait_with_output().unwrap();
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());
-    assert!(!String::from_utf8_lossy(&output.stderr).contains("invalid key on stdin"));
+    let refusal = String::from_utf8_lossy(&output.stderr);
+    assert!(!refusal.contains("invalid key on stdin"));
+    // Only the store's own key check says this, so the arguments and stdin got that far.
+    assert!(refusal.contains("API key must contain"), "{refusal}");
     let help = Command::new(env!("CARGO_BIN_EXE_iyagi-termd"))
         .args(["connection", "add", "--help"])
         .output()

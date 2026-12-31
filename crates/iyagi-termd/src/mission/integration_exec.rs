@@ -16,7 +16,6 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
-    time::Duration,
 };
 use term_contracts::{
     launch::LaunchPolicy,
@@ -546,6 +545,9 @@ impl MissionService {
             workspace: workspace.clone(),
             token: run.fencing_token.get(),
         };
+        if self.shutting_down() {
+            return Ok(None);
+        }
         self.commit_actor(
             snapshot.mission,
             "engine.claim_integration",
@@ -635,8 +637,9 @@ impl Job {
             &launch.input.plan.mission_id,
             "application/json",
             raw.stdout_tail.as_bytes(),
-            true,
+            Some(service),
         )?;
+        let mut delay = workflow::StorageRetry::default();
         loop {
             let result = (|| {
                 let mission = service.read_mission(&launch.input.plan.mission_id)?;
@@ -657,8 +660,8 @@ impl Job {
                 .map(|_| ())
             })();
             match result {
-                Err(e) if e.code == MissionErrorCode::StorageUnavailable => {
-                    std::thread::sleep(Duration::from_millis(100))
+                Err(e) if e.code == MissionErrorCode::StorageUnavailable && delay.wait(service) => {
+                    continue
                 }
                 other => return other,
             }
@@ -783,39 +786,13 @@ fn produce_continuation(
                 ))
             }
         }
-        let mut file =
-            std::fs::File::open(&path).map_err(|_| integrity("resolved file cannot be read"))?;
-        let mut buffer = [0; 16384];
-        let (mut marker, mut count, mut prefix) = (0u8, 0usize, true);
-        loop {
-            let n = file
-                .read(&mut buffer)
-                .map_err(|_| integrity("resolved file cannot be read"))?;
-            if n == 0 {
-                break;
-            }
-            for &byte in &buffer[..n] {
-                if byte == b'\n' {
-                    marker = 0;
-                    count = 0;
-                    prefix = true;
-                } else if prefix {
-                    if count == 0 && matches!(byte, b'<' | b'>') {
-                        marker = byte;
-                        count = 1;
-                    } else if count > 0 && byte == marker {
-                        count = count.saturating_add(1);
-                    } else {
-                        if byte == b' ' && count >= 7 {
-                            return Err(error(
-                                MissionErrorCode::ResultInvalid,
-                                "conflict markers remain; integrator result was not adopted",
-                            ));
-                        }
-                        prefix = false;
-                    }
-                }
-            }
+        if workspace::integration::has_conflict_markers(&path)
+            .map_err(|_| integrity("resolved file cannot be read"))?
+        {
+            return Err(error(
+                MissionErrorCode::ResultInvalid,
+                "conflict markers remain; integrator result was not adopted",
+            ));
         }
     }
     workspace::capture(
@@ -940,6 +917,7 @@ impl Completion<'_> {
         entities: Vec<Entity>,
     ) -> Result<(), MissionRpcError> {
         let input = &self.job.launch.input;
+        let mut delay = workflow::StorageRetry::default();
         loop {
             let result = (|| {
                 let snapshot = workflow::load_entities(&service.storage, &input.plan.mission_id)?;
@@ -1074,9 +1052,13 @@ impl Completion<'_> {
                 service.commit_actor(mission, "engine.integration_result", upserts, updates)
             })();
             match result {
-                Err(e) if e.code == MissionErrorCode::RevisionConflict => continue,
-                Err(e) if e.code == MissionErrorCode::StorageUnavailable => {
-                    std::thread::sleep(Duration::from_millis(100))
+                Err(e)
+                    if e.code == MissionErrorCode::RevisionConflict && !service.shutting_down() =>
+                {
+                    continue
+                }
+                Err(e) if e.code == MissionErrorCode::StorageUnavailable && delay.wait(service) => {
+                    continue
                 }
                 other => return other,
             }

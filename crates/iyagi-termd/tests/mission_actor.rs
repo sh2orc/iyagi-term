@@ -57,8 +57,7 @@ mod mission_integration_exec;
 #[path = "support/exec_supervisor.rs"]
 mod exec_supervisor;
 
-// git 스탠드인도 위 두 모듈만 쓴다 — 같이 게이트하지 않으면 Linux에서
-// dead_code 경고(clippy -D warnings)로 남는다.
+// The Git barriers used by macOS execution and capture tests need a Unix shell.
 #[cfg(all(unix, target_os = "macos"))]
 #[path = "support/git_barrier.rs"]
 mod git_barrier;
@@ -89,6 +88,9 @@ mod mission_provider_blocks;
 
 #[path = "support/mission_usability.rs"]
 mod mission_usability;
+
+#[path = "support/mission_leftovers.rs"]
+mod mission_leftovers;
 
 fn git(path: &Path, args: &[&str]) -> String {
     iyagi_termd_lib::workspace::git::run_git_for_test(path, args)
@@ -402,6 +404,382 @@ fn factory(seen: Arc<Mutex<Vec<(String, String)>>>) -> AdapterFactory {
         };
         Ok(scripted(script(result)))
     })
+}
+
+#[cfg(all(unix, target_os = "macos"))]
+#[test]
+fn slow_git_capture_keeps_its_lease_and_allows_parallel_writer_completion() {
+    use git_barrier::{quote, register};
+    let rig = Rig::new(true, &["ls-files", "--error-unmatch", "api.txt", "ui.txt"]);
+    let marker = rig.dir.path().join("capturing-api");
+    let release = rig.dir.path().join("release-api");
+    register(&format!(
+        r#"matches() {{
+  [ -f api.txt ] && [ ! -f ui.txt ] || return 1
+  case " $* " in *" update-ref refs/iyagi/missions/{}/candidates/"*) return 0 ;; *) return 1 ;; esac
+}}
+hold() {{
+  printf x >> {}
+  count=0
+  while [ ! -f {} ]; do
+    count=$((count + 1))
+    [ "$count" -lt 300 ] || return 1
+    sleep 0.05
+  done
+  return "$1"
+}}
+"#,
+        rig.id,
+        quote(&marker),
+        quote(&release),
+    ));
+    let mut actor = rig.actor(factory(Arc::new(Mutex::new(vec![]))));
+    rig.tick_until(&mut actor, |s| {
+        marker.exists()
+            && s.tasks
+                .iter()
+                .any(|t| t.title == "Write ui" && t.state == TaskState::Succeeded)
+    });
+    let held = rig.snapshot();
+    std::fs::write(release, b"go").unwrap();
+    let api = held.tasks.iter().find(|t| t.title == "Write api").unwrap();
+    assert_eq!(api.state, TaskState::Running);
+    assert!(held
+        .workspaces
+        .iter()
+        .any(|w| { w.state == WorkspaceState::Busy && w.writer_run_id == api.active_run_id }));
+    rig.tick_until(&mut actor, |s| s.mission.phase == Phase::AwaitingAcceptance);
+    assert_eq!(std::fs::read(marker).unwrap(), b"x");
+    actor.shutdown();
+}
+
+#[test]
+fn patch_storage_retry_keeps_one_private_ref_per_writer_and_honors_cancel() {
+    for mode in [
+        "retry",
+        "upload",
+        "cursor",
+        "cancel",
+        "restart",
+        "restart_outage",
+        "file_receipt",
+        "missing_ref",
+        "wrong_token",
+    ] {
+        let cancel = mode == "cancel";
+        let rig = Rig::new(true, &["ls-files", "--error-unmatch", "api.txt", "ui.txt"]);
+        let seen = Arc::new(Mutex::new(vec![]));
+        let provider = factory(seen.clone());
+        let store = rig.service.exec_persistence();
+        let mut actor = rig.actor(Arc::new(move |start| {
+            if start.task_kind == Some(TaskKind::Implement) {
+                let (mut record, body) = fixture_exec(start);
+                record.launch_manifest_ref = store.prepare(record.clone(), &body)?;
+                let mut exited = observed_spawn(record);
+                store.update(exited.clone())?;
+                exited.state = ExecState::Exited;
+                exited.ended_at = Some(term_storage::time::now_iso8601());
+                exited.exit_code = Some(0);
+                store.update(exited)?;
+            }
+            provider(start)
+        }));
+        let db = rusqlite::Connection::open(rig.dir.path().join("state.db")).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER hold_writer BEFORE INSERT ON orch_entities
+             WHEN NEW.kind = 'candidate' AND EXISTS (
+               SELECT 1 FROM orch_runs r JOIN orch_tasks t ON t.id = r.task_id
+               WHERE r.id = json_extract(NEW.document_json, '$.source_run_ids[0]')
+                 AND json_extract(t.document_json, '$.title') = 'Write api'
+             ) BEGIN SELECT RAISE(ABORT, 'writer save outage'); END;",
+        )
+        .unwrap();
+        let prefix = format!("refs/iyagi/missions/{}/candidates/", rig.id);
+        let refs = || {
+            git(
+                rig.repo.path(),
+                &["for-each-ref", "--format=%(refname)", &prefix],
+            )
+        };
+        let reports = || {
+            db.query_row(
+                "SELECT count(*) FROM orch_artifacts WHERE mission_id = ?1 AND sha256 = ?2",
+                rusqlite::params![
+                    rig.id.as_str(),
+                    format!("{:x}", Sha256::digest(b"Implemented."))
+                ],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+        };
+        if mode == "cursor" {
+            // The fallback must finish both writes while this trigger is
+            // still active, even when one writer cannot publish yet.
+            let digest = format!("{:x}", Sha256::digest(b"Implemented."));
+            db.execute_batch(&format!(
+                "CREATE TRIGGER hold_cursor BEFORE UPDATE OF next_offset ON orch_uploads
+                 WHEN NEW.expected_sha256 = '{digest}'
+                 BEGIN SELECT RAISE(ABORT, 'cursor unavailable'); END;"
+            ))
+            .unwrap();
+        }
+        if mode == "file_receipt" {
+            db.execute_batch(
+                "CREATE TRIGGER hold_receipt BEFORE INSERT ON orch_pending_patches
+                 BEGIN SELECT RAISE(ABORT, 'receipt table unavailable'); END;",
+            )
+            .unwrap();
+        }
+        let fallback_path = |run: &Id| {
+            rig.dir
+                .path()
+                .join("missions")
+                .join(rig.id.as_str())
+                .join("pending")
+                .join(format!("{run}.json"))
+        };
+        if mode == "upload" {
+            // Publish the file, then prevent the database from committing
+            // its reference. Replaying commit must reuse the uploaded bytes.
+            let digest = format!("{:x}", Sha256::digest(b"Implemented."));
+            db.execute_batch(&format!(
+                "CREATE TRIGGER hold_report BEFORE INSERT ON orch_artifacts
+                 WHEN NEW.sha256 = '{digest}'
+                 BEGIN SELECT RAISE(ABORT, 'report save outage'); END;"
+            ))
+            .unwrap();
+            rig.tick_until(&mut actor, |s| {
+                s.runs
+                    .iter()
+                    .filter(|r| r.state == RunState::Running)
+                    .filter(|r| {
+                        let status = rpc(
+                            &rig.service,
+                            &rig.conn,
+                            "mission.run.save_status",
+                            json!({"mission_id": rig.id, "run_id": r.id}),
+                        );
+                        assert_ne!(status["pending"]["journaled"], true);
+                        status["pending"]["failures"].as_u64().unwrap_or(0) >= 2
+                    })
+                    .count()
+                    == 2
+            });
+            assert_eq!(reports(), 0);
+            let uploads: i64 = db.query_row(
+                "SELECT count(*) FROM orch_uploads WHERE mission_id = ?1 AND expected_sha256 = ?2",
+                rusqlite::params![rig.id.as_str(), digest],
+                |row| row.get(0),
+            ).unwrap();
+            assert_eq!(uploads, 2);
+            db.execute_batch("DROP TRIGGER hold_report;").unwrap();
+        }
+        // The other writer can finish while the first cannot publish.
+        rig.tick_until(&mut actor, |s| {
+            s.tasks
+                .iter()
+                .any(|t| t.title == "Write ui" && t.state == TaskState::Succeeded)
+                && reports() >= 2
+                && refs().lines().count() == 2
+                && s.tasks
+                    .iter()
+                    .find(|t| t.title == "Write api")
+                    .and_then(|t| t.active_run_id.as_ref())
+                    .is_some_and(|run| {
+                        if mode == "file_receipt" {
+                            fallback_path(run).exists()
+                        } else {
+                            rig.storage.pending_mission_patch(run).unwrap().is_some()
+                        }
+                    })
+        });
+        let original = refs();
+        let held = rig.snapshot();
+        let api = held.tasks.iter().find(|t| t.title == "Write api").unwrap();
+        let run = api.active_run_id.as_ref().unwrap();
+        let receipt = if mode == "file_receipt" {
+            assert!(rig.storage.pending_mission_patch(run).unwrap().is_none());
+            std::fs::read_to_string(fallback_path(run)).unwrap()
+        } else {
+            rig.storage.pending_mission_patch(run).unwrap().unwrap()
+        };
+        let pending: Value = serde_json::from_str(&receipt).unwrap();
+        assert!(held.workspaces.iter().any(|ws| {
+            ws.writer_run_id.as_ref() == Some(run) && ws.state == WorkspaceState::Busy
+        }));
+        assert_eq!(held.candidates.len(), 1);
+        // Both writers have now uploaded their files. Only the DB transition
+        // should be retried, including after the storage trigger is removed.
+        let artifact_count = || {
+            db.query_row(
+                "SELECT count(*) FROM orch_artifacts WHERE mission_id = ?1",
+                [rig.id.as_str()],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+        };
+        let uploaded = artifact_count();
+        for _ in 0..5 {
+            actor.tick().unwrap();
+        }
+        let status = json!({"mission_id": rig.id, "run_id": run});
+        let failed = rpc(
+            &rig.service,
+            &rig.conn,
+            "mission.run.save_status",
+            status.clone(),
+        );
+        assert_eq!(failed["pending"]["reason"], "storage_unavailable");
+        assert_eq!(failed["pending"]["journaled"], true);
+        let stage = if mode == "file_receipt" {
+            "file_receipt"
+        } else {
+            "database_receipt"
+        };
+        assert_eq!(failed["pending"]["stage"], stage);
+        if mode == "cursor" {
+            assert!(failed["pending"]["failures"].as_u64().unwrap() >= 4);
+        }
+        assert_eq!(artifact_count(), uploaded);
+        assert_eq!(refs(), original);
+        if cancel {
+            rpc(
+                &rig.service,
+                &rig.conn,
+                "mission.control",
+                json!({
+                    "request_id": Id::generate(), "mission_id": rig.id,
+                    "expected_revision": rig.snapshot().mission.revision, "action": "cancel",
+                }),
+            );
+        }
+        if mode != "restart_outage" {
+            db.execute_batch("DROP TRIGGER hold_writer;").unwrap();
+        }
+        if matches!(
+            mode,
+            "restart" | "restart_outage" | "file_receipt" | "missing_ref" | "wrong_token"
+        ) {
+            // Lose the adapter and its entire in-memory capture cache.
+            drop(actor);
+            if mode == "missing_ref" {
+                let name = format!("{}{}", prefix, pending["candidate"]["id"].as_str().unwrap());
+                git(rig.repo.path(), &["update-ref", "-d", &name]);
+            } else if mode == "wrong_token" {
+                db.execute(
+                    "UPDATE orch_pending_patches SET document_json = json_set(document_json, '$.token', 0)
+                     WHERE run_id = ?1",
+                    [run.as_str()],
+                ).unwrap();
+            }
+            let restarted = Arc::new(MissionService::new(
+                rig.storage.clone(),
+                ArtifactStore::new(rig.storage.clone(), rig.dir.path().join("missions")),
+            ));
+            restarted.recover_on_startup().unwrap();
+            if mode == "restart_outage" {
+                assert_eq!(
+                    rig.storage.pending_mission_patch(run).unwrap(),
+                    Some(receipt)
+                );
+                let mut resumed = MissionActor::new(
+                    restarted.clone(),
+                    rig.dir.path().join("missions"),
+                    Arc::new(|_| panic!("saving a result must not start another CLI")),
+                );
+                resumed.set_dispatch_permitted(false);
+                resumed.tick().unwrap();
+                let queued = rpc(
+                    &restarted,
+                    &rig.conn,
+                    "mission.run.save_status",
+                    status.clone(),
+                );
+                assert_eq!(queued["pending"]["failures"], 2);
+                db.execute_batch("DROP TRIGGER hold_writer;").unwrap();
+                let retry = json!({
+                    "mission_id": rig.id, "run_id": run, "ticket": queued["pending"]["ticket"],
+                });
+                rpc(
+                    &restarted,
+                    &rig.conn,
+                    "mission.run.retry_save",
+                    retry.clone(),
+                );
+                resumed.tick().unwrap();
+                let repeat = rpc(&restarted, &rig.conn, "mission.run.retry_save", retry);
+                assert!(repeat["pending"].is_null());
+            }
+            let restored = rig.snapshot();
+            let saved = restored.runs.iter().find(|r| &r.id == run).unwrap();
+            assert!(rig.storage.pending_mission_patch(run).unwrap().is_none());
+            assert!(!fallback_path(run).exists());
+            if !matches!(mode, "restart" | "restart_outage" | "file_receipt") {
+                assert_eq!(saved.state, RunState::Unknown);
+                assert!(saved.result_ref.is_none());
+                assert_eq!(restored.candidates.len(), 1);
+            } else {
+                assert_eq!(saved.state, RunState::Succeeded);
+                assert_eq!(json!(saved.result_ref), pending["result"]);
+                assert_eq!(restored.candidates.len(), 2);
+                assert!(restored.tasks.iter().any(|t| t.id == api.id
+                    && t.state == TaskState::Succeeded
+                    && t.active_run_id.is_none()));
+                assert!(restored
+                    .workspaces
+                    .iter()
+                    .any(|ws| Some(&ws.id) == saved.workspace_id.as_ref()
+                        && ws.state == WorkspaceState::Retained
+                        && ws.writer_run_id.is_none()));
+                restarted.recover_on_startup().unwrap();
+                assert_eq!(rig.snapshot().candidates.len(), 2);
+                assert_eq!(artifact_count(), uploaded);
+                assert_eq!(refs(), original);
+            }
+            assert_eq!(
+                seen.lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(kind, _)| kind == "implement")
+                    .count(),
+                2
+            );
+            continue;
+        }
+        rig.tick_until(&mut actor, |s| {
+            if cancel {
+                s.mission.state == MissionState::Cancelled
+            } else {
+                s.mission.phase == Phase::AwaitingAcceptance
+            }
+        });
+        let saved = rig.snapshot();
+        assert!(rig.storage.pending_mission_patch(run).unwrap().is_none());
+        assert!(
+            rpc(&rig.service, &rig.conn, "mission.run.save_status", status)["pending"].is_null()
+        );
+        assert_eq!(reports(), 2);
+        let api_result = saved
+            .candidates
+            .iter()
+            .find(|c| c.source_run_ids.as_slice() == std::slice::from_ref(run));
+        if cancel {
+            assert!(api_result.is_none());
+            assert_eq!(refs().lines().count(), 1);
+        } else {
+            let reference = format!("{}{}", prefix, api_result.unwrap().id);
+            assert!(original.lines().any(|name| name == reference));
+        }
+        assert_eq!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .filter(|(kind, _)| kind == "implement")
+                .count(),
+            2
+        );
+        actor.shutdown();
+    }
 }
 
 #[test]
@@ -1362,6 +1740,198 @@ fn unsent_answer_is_closed_once_its_run_ended_or_a_restart_fenced_it() {
     }
 }
 
+#[cfg(all(unix, target_os = "macos"))]
+#[test]
+fn shutdown_during_git_preparation_does_not_claim_or_duplicate_the_run() {
+    use git_barrier::{quote, register};
+    let rig = Rig::new(true, &["status", "--short"]);
+    let root = rig.dir.path().join("missions");
+    let marker = rig.dir.path().join("workspace-ready");
+    let release = rig.dir.path().join("allow-return");
+    let (stop, shutdown) = tokio::sync::watch::channel(false);
+    let service = MissionService::new(
+        rig.storage.clone(),
+        ArtifactStore::new(rig.storage.clone(), root.clone()),
+    )
+    .with_shutdown(shutdown);
+    register(&format!(
+        r#"matches() {{
+  case " $* " in *" worktree add --detach "*"{}"/workspaces/*) return 0 ;; *) return 1 ;; esac
+}}
+hold() {{
+  printf x > {}
+  count=0
+  while [ ! -f {} ]; do
+    count=$((count + 1))
+    [ "$count" -lt 300 ] || return 1
+    sleep 0.05
+  done
+  return "$1"
+}}
+"#,
+        rig.id,
+        quote(&marker),
+        quote(&release),
+    ));
+    assert_eq!(service.dispatch_tick().unwrap(), 1);
+    let intent = rig
+        .storage
+        .mission_outbox()
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    std::thread::scope(|scope| {
+        let pending = scope.spawn(|| service.prepare_run(&intent, &root));
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !marker.exists() && !pending.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        stop.send(true).unwrap();
+        std::fs::write(&release, b"go").unwrap();
+        assert!(marker.exists());
+        assert!(pending.join().unwrap().unwrap().is_none());
+    });
+    let snapshot = rig.snapshot();
+    assert_eq!(snapshot.runs[0].dispatch_state, RunDispatchState::Unsent);
+    assert_eq!(rig.service.recover_on_startup().unwrap().dispatch, 1);
+    let prepared = rig.service.prepare_run(&intent, &root).unwrap().unwrap();
+    assert_eq!(prepared.start.run_id, snapshot.runs[0].id);
+    assert_eq!(rig.snapshot().workspaces.len(), 1);
+}
+
+#[test]
+fn shutdown_leaves_prepared_work_unsent_and_respects_the_restart_policy() {
+    for allowed in [false, true] {
+        let rig = Rig::with_recovery_policy(true, &["status", "--short"], allowed);
+        let root = rig.dir.path().join("missions");
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let service = MissionService::new(
+            rig.storage.clone(),
+            ArtifactStore::new(rig.storage.clone(), root.clone()),
+        )
+        .with_shutdown(shutdown);
+        assert_eq!(service.dispatch_tick().unwrap(), 1);
+        let intent = rig
+            .storage
+            .mission_outbox()
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        stop.send(true).unwrap();
+        assert!(service.prepare_run(&intent, &root).unwrap().is_none());
+        assert_eq!(service.dispatch_tick().unwrap(), 0);
+        let snapshot = rig.snapshot();
+        let run = &snapshot.runs[0];
+        assert_eq!(run.state, RunState::Prepared);
+        assert_eq!(run.dispatch_state, RunDispatchState::Unsent);
+        assert!(run.started_at.is_none());
+        assert!(snapshot.workspaces.is_empty());
+        let report = rig.service.recover_on_startup().unwrap();
+        assert_eq!(report.inspect, 0);
+        assert_eq!(
+            (report.dispatch, report.held),
+            if allowed { (1, 0) } else { (0, 1) }
+        );
+        assert_eq!(rig.snapshot().runs[0].id, run.id);
+    }
+}
+
+#[test]
+fn shutdown_after_claim_preserves_proof_that_no_provider_request_was_sent() {
+    for allowed in [false, true] {
+        let rig = Rig::with_recovery_policy(true, &["status", "--short"], allowed);
+        let root = rig.dir.path().join("missions");
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let service = MissionService::new(
+            rig.storage.clone(),
+            ArtifactStore::new(rig.storage.clone(), root.clone()),
+        )
+        .with_shutdown(shutdown);
+        let make = factory(Arc::new(Mutex::new(vec![])));
+        let mut actor = MissionActor::new(
+            Arc::new(service),
+            root,
+            Arc::new(move |run| {
+                stop.send(true).unwrap();
+                make(run)
+            }),
+        );
+        actor.tick().unwrap();
+        actor.shutdown();
+        let snapshot = rig.snapshot();
+        let run = &snapshot.runs[0];
+        assert_eq!(run.state, RunState::Failed);
+        assert!(matches!(
+            &run.retry_evidence,
+            Some(RetryEvidence::RequestNotSubmitted { .. })
+        ));
+        assert!(run.exec_id.is_none());
+        assert_eq!(
+            term_core::mission::retry::retry_deadline(run).is_some(),
+            allowed
+        );
+        assert_eq!(rig.service.recover_on_startup().unwrap().inspect, 0);
+    }
+}
+
+#[test]
+fn shutdown_publishes_a_pending_plan_without_starting_its_writers() {
+    let rig = Rig::new(true, &["status", "--short"]);
+    let seen = Arc::new(Mutex::new(vec![]));
+    let make = factory(seen.clone());
+    let adapter = Arc::new(Mutex::new(None));
+    let saved = adapter.clone();
+    let mut actor = rig.actor(Arc::new(move |run| {
+        let fake = make(run)?;
+        *saved.lock().unwrap() = Some(fake.clone());
+        Ok(fake)
+    }));
+    let db = rusqlite::Connection::open(rig.dir.path().join("state.db")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER hold_plan BEFORE UPDATE ON orch_runs
+         WHEN NEW.state = 'succeeded'
+         BEGIN SELECT RAISE(ABORT, 'plan commit outage'); END;",
+    )
+    .unwrap();
+    // The terminal result has been read once the fake adapter is closed.
+    rig.tick_until(&mut actor, |s| {
+        s.runs.iter().any(|r| {
+            r.state == RunState::Running
+                && adapter.lock().unwrap().as_ref().is_some_and(|fake| {
+                    matches!(
+                        fake.inspect(&r.id),
+                        iyagi_termd_lib::agent_runtime::RunProbe::Absent
+                    )
+                })
+        })
+    });
+    db.execute_batch("DROP TRIGGER hold_plan;").unwrap();
+    actor.shutdown();
+    let snapshot = rig.snapshot();
+    assert_eq!(snapshot.runs.len(), 1);
+    assert_eq!(snapshot.runs[0].state, RunState::Succeeded);
+    assert_eq!(snapshot.mission.plan_revision, 1);
+    assert_eq!(seen.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn shutdown_saves_a_completion_that_was_waiting_for_the_next_actor_pass() {
+    let rig = Rig::new(true, &["status", "--short"]);
+    let mut actor = rig.actor(Arc::new(|_| Err(std::io::Error::other("adapter missing"))));
+    actor.tick().unwrap();
+    actor.shutdown();
+    let snapshot = rig.snapshot();
+    let run = &snapshot.runs[0];
+    assert_eq!(run.state, RunState::Failed);
+    assert_eq!(
+        run.failure_code,
+        Some(term_contracts::mission::MissionErrorCode::CapabilityUnsupported)
+    );
+    assert_eq!(rig.service.recover_on_startup().unwrap().inspect, 0);
+}
+
 #[test]
 fn explicit_unsent_recovery_authorization_survives_another_restart() {
     let rig = Rig::with_recovery_policy(true, &["status", "--short"], false);
@@ -2274,24 +2844,28 @@ fn prepared_exec(rig: &Rig) -> (ExecRecord, Vec<u8>) {
         .prepare_run(&intent, &rig.dir.path().join("missions"))
         .unwrap()
         .unwrap();
-    let body = serde_json::to_vec(&json!({"program":prepared.start.binding.program,"argv":["--fixture"],"cwd":prepared.start.workspace,"env_keys":["PRIVATE_TOKEN"]})).unwrap();
+    fixture_exec(&prepared.start)
+}
+
+fn fixture_exec(start: &RunStart) -> (ExecRecord, Vec<u8>) {
+    let body = serde_json::to_vec(&json!({"program":start.binding.program,"argv":["--fixture"],"cwd":start.workspace,"env_keys":["PRIVATE_TOKEN"]})).unwrap();
     let record = ExecRecord {
         id: Id::generate(),
-        mission_id: rig.id.clone(),
-        run_id: prepared.start.run_id,
+        mission_id: start.mission_id.clone(),
+        run_id: start.run_id.clone(),
         state: ExecState::Prepared,
         identity: None,
         group_kind: None,
         group_reference: None,
         group_identity: None,
-        resource_policy: prepared.start.binding.resource_policy,
+        resource_policy: start.binding.resource_policy.clone(),
         launch_manifest_ref: ArtifactRef {
             id: Id::generate(),
             sha256: format!("{:x}", Sha256::digest(&body)),
             bytes: term_contracts::ids::U64String::new(body.len() as u64).unwrap(),
             media_type: "application/json".into(),
         },
-        owner_daemon_id: prepared.start.owner_daemon_id,
+        owner_daemon_id: start.owner_daemon_id.clone(),
         started_at: None,
         ended_at: None,
         exit_code: None,

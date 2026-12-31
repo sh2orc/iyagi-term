@@ -422,6 +422,44 @@ it("지시를 읽는 중에 배정과 전달 상태가 갱신돼도 보고 있�
   } finally { ui.unmount(); client.dispose(); }
 });
 
+it("보관 기간이 지난 지시 원문은 두 화면 모두 만료만 안내하고 일시 오류만 다시 읽는다", async () => {
+  const client = installMockClient({ resourceIntervalMs: 0 });
+  const mission = fakeMission();
+  const task = fakeTask(mission.id, "running");
+  const run = fakeRun(mission.id, task, "running");
+  const message = fakeMessage(mission.id, "user", { target_task_id: task.id, run_id: run.id, delivery: "rejected",
+    body_ref: await uploadMockText(client, "Check pagination") });
+  const busy = new RpcClientError("STORAGE_UNAVAILABLE", "busy", true);
+  const expired = new RpcClientError("CONTENT_EXPIRED", "expired");
+  const read = vi.spyOn(client, "artifactRead").mockRejectedValueOnce(busy).mockRejectedValueOnce(expired)
+    .mockRejectedValueOnce(busy).mockRejectedValue(expired);
+  seedStore({ missions: [mission], tasks: [task], runs: [run], messages: [message] });
+  useMissionUiStore.setState({ showFleetOutput: false });
+  const ui = renderUi(<TeamConversation mission={mission} tasks={[task]} disconnected={false} />);
+  const retry = () => [...ui.container.querySelectorAll("button")]
+    .find(button => button.textContent === t("missions.lead.bodyError") + " " + t("missions.result.refresh"));
+  try {
+    click(ui.container.querySelector(".team-speaker-slot .receipt-toggle"));
+    click(ui.container.querySelector(".receipt-reveal"));
+    await flushAsync(15);
+    click(retry()!);
+    await flushAsync(15);
+    expect(ui.container.querySelector(".receipt-text")?.textContent).toBe(t("missions.error.code.contentExpired"));
+    expect(document.activeElement).toBe(ui.container.querySelector(".receipt-history"));
+    expect(retry()).toBeUndefined();
+    click(ui.container.querySelector(".receipt-review"));
+    await flushAsync(15);
+    expect(ui.container.querySelector(".team-original")).toBeNull();
+    retry()!.focus();
+    click(retry()!);
+    await flushAsync(15);
+    expect(ui.container.querySelector(".team-original")?.textContent).toBe(t("missions.error.code.contentExpired"));
+    expect(document.activeElement).toBe(ui.container.querySelector(".team-delivery-review"));
+    expect(retry()).toBeUndefined();
+    expect(read).toHaveBeenCalledTimes(4);
+  } finally { ui.unmount(); client.dispose(); }
+});
+
 it("로봇별 현재 실행의 전달 결과를 열어도 다른 담당자의 초안과 받는 사람이 유지된다", async () => {
   const client = installMockClient({ resourceIntervalMs: 0 });
   const mission = fakeMission();
@@ -730,6 +768,29 @@ it("keeps the originating task separate from the receiving run and targets the s
     ui.rerender(<TeamConversation mission={mission} tasks={[{ ...sender, state: "succeeded" }, recipient]} disconnected={false} />);
     expect(ui.container.querySelector(".team-note button")).toBeNull();
     expect(ui.container.querySelector<HTMLButtonElement>("[data-testid=task-composer-send]")?.disabled).toBe(true);
+  } finally { ui.unmount(); client.dispose(); }
+});
+
+it("보관 기간이 지난 대화 줄은 만료만 안내하고 일시 오류만 다시 읽는다", async () => {
+  const client = installMockClient({ resourceIntervalMs: 0 });
+  const mission = fakeMission();
+  const task = fakeTask(mission.id, "running");
+  const run = fakeRun(mission.id, task, "running");
+  const message = fakeMessage(mission.id, "agent", { target_task_id: task.id, run_id: run.id });
+  seedStore({ missions: [mission], tasks: [task], runs: [run], messages: [message] });
+  const read = vi.spyOn(client, "artifactRead").mockRejectedValueOnce(new RpcClientError("STORAGE_UNAVAILABLE", "busy", true))
+    .mockRejectedValue(new RpcClientError("CONTENT_EXPIRED", "expired"));
+  const ui = renderUi(<TeamConversation mission={mission} tasks={[task]} disconnected={false} />);
+  try {
+    await flushAsync(15);
+    const note = ui.container.querySelector(".team-note")!;
+    const retry = note.querySelector("button")!;
+    expect(retry.textContent).toBe(t("missions.result.refresh"));
+    click(retry);
+    await flushAsync(15);
+    expect(note.querySelector("p")?.textContent).toBe(t("missions.error.code.contentExpired"));
+    expect(note.querySelector("button")).toBeNull();
+    expect(read).toHaveBeenCalledTimes(2);
   } finally { ui.unmount(); client.dispose(); }
 });
 

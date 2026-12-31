@@ -35,7 +35,8 @@ export function RunResult({ task, artifact, active = true, attempt }: {
   return <>
     <button type="button" ref={trigger} aria-expanded={expanded} aria-keyshortcuts={expanded ? "Escape" : undefined}
       onKeyDown={collapse} onClick={() => setExpanded(!expanded)} {...label} />
-    {active && expanded && (waiting ? <span role="status">{t("missions.board.runResultOffline")}</span>
+    {active && expanded && (result.expired ? <span role="status">{t("missions.error.code.contentExpired")}</span>
+      : waiting ? <span role="status">{t("missions.board.runResultOffline")}</span>
       : result.error ? <div role="alert">
         {t("missions.board.runResultError")}{" "}
         <button type="button" onKeyDown={collapse} onClick={() => { trigger.current?.focus(); setRetryKey(n => n + 1); }}

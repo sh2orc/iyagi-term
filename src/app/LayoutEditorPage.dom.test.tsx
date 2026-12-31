@@ -309,3 +309,86 @@ it("초기 프로젝트 복원으로 바뀐 그룹 이름은 실행 취소 이�
     useWorkbenchStore.setState(previous);
   }
 });
+
+it("그룹 삭제 ×를 두 번 누르거나 두드려도 그 자리에 밀려온 옆 그룹은 지우지 않고, 새로 누르면 지운다", async () => {
+  const previous = useWorkbenchStore.getState();
+  const host = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(host);
+  const client = new MockDaemonClient({ resourceIntervalMs: 0 });
+  try {
+    for (const id of ["a", "b", "c", "d", "e"]) previous.addTab(id, id);
+    await act(async () => root.render(<Workbench client={client} platform="darwin" home="/home/test" />));
+    await act(async () => {
+      useWorkbenchStore.getState().setPage("layout");
+      await import("./LayoutEditorPage");
+    });
+    const groups = () => useWorkbenchStore.getState().tabs.map(tab => tab.id).join("");
+    // 지우면 다음 그룹의 ×가 같은 자리에 온다 — 이어지는 누름은 늘 지금의 첫 그룹에 닿는다.
+    const press = (detail: number, touchedAt?: number) => act(async () => {
+      const button = host.querySelector<HTMLButtonElement>(".layout-group-delete")!;
+      if (touchedAt !== undefined) {
+        const down = new PointerEvent("pointerdown", { bubbles: true, pointerType: "touch" });
+        Object.defineProperty(down, "timeStamp", { value: touchedAt });
+        button.dispatchEvent(down);
+      }
+      button.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, detail }));
+    });
+    await press(1);
+    await press(2);
+    expect(groups(), "더블클릭의 둘째 누름").toBe("bcde");
+    await press(1);
+    expect(groups(), "새로 누른 클릭").toBe("cde");
+    // WebKit의 두드림은 이어 두드려도 누름 횟수 1로 온다 — 앞선 두드림부터 0.5초 안의 것만 거른다.
+    await press(1, 1e9);
+    await press(1, 1e9 + 300);
+    expect(groups(), "0.3초 뒤의 두드림").toBe("de");
+    // 키보드의 누름(횟수 0)은 거른 두드림 바로 뒤에도 받는다 — 지운 뒤 초점이 옆 그룹의 열기로 가므로 이어 지워지지 않는다.
+    await press(0);
+    expect(groups(), "키보드").toBe("e");
+    await press(1, 1e9 + 500);
+    expect(groups(), "0.5초 뒤의 두드림").toBe("");
+  } finally {
+    act(() => root.unmount());
+    host.remove();
+    client.dispose();
+    useWorkbenchStore.setState(previous);
+  }
+});
+
+it("보드의 단추는 길게 누른 Enter의 반복을 받지 않고 새로 누른 Enter는 받는다 — 되돌리기 단축키는 그대로다", async () => {
+  const previous = useWorkbenchStore.getState();
+  const host = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(host);
+  const client = new MockDaemonClient({ resourceIntervalMs: 0 });
+  try {
+    for (const id of ["a", "b"]) previous.addTab(id, id);
+    await act(async () => root.render(<Workbench client={client} platform="darwin" home="/home/test" />));
+    await act(async () => {
+      useWorkbenchStore.getState().setPage("layout");
+      await import("./LayoutEditorPage");
+    });
+    // 막지 않은 Enter keydown은 브라우저가 초점 단추의 클릭으로 바꾼다 — 막혔는지를 돌려준다.
+    const enterIgnored = (selector: string, repeat: boolean) => {
+      const event = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true, repeat });
+      act(() => { host.querySelector(selector)!.dispatchEvent(event); });
+      return event.defaultPrevented;
+    };
+    // ×로 지우면 초점은 옆 그룹의 열기로, 그룹이 없으면 새 그룹으로 간다.
+    for (const selector of [".layout-group-open", ".layout-group-new", ".layout-group-delete"]) {
+      expect(enterIgnored(selector, true), `${selector} 반복`).toBe(true);
+      expect(enterIgnored(selector, false), `${selector} 새 누름`).toBe(false);
+    }
+    const groups = () => useWorkbenchStore.getState().tabs.map(tab => tab.id).join("");
+    await act(async () => host.querySelector<HTMLButtonElement>(".layout-group-delete")!.click());
+    expect(groups()).toBe("b");
+    act(() => {
+      host.querySelector(".layout-board")!.dispatchEvent(new KeyboardEvent("keydown", { key: "z", ctrlKey: true, bubbles: true, cancelable: true }));
+    });
+    expect(groups()).toBe("ab");
+  } finally {
+    act(() => root.unmount());
+    host.remove();
+    client.dispose();
+    useWorkbenchStore.setState(previous);
+  }
+});

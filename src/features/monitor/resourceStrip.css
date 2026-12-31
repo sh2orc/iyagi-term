@@ -4,6 +4,17 @@
  * 항목 순서(CPU·RAM·Disk·NET)가 남길 순서이고, 행동이 필요한 디스크 경고는 맨 앞으로 옮겨 사라지지 않게
  * 한다. 사라진 항목은 표시줄을 눌러 여는 그래프에 그대로 있다.
  */
+.resource-strip .strip-project-warning {
+  flex: none;
+  padding: 2px 6px;
+  font: inherit;
+  font-weight: 600;
+  color: var(--warn);
+  background: transparent;
+  border: 1px solid currentColor;
+  border-radius: 4px;
+  cursor: pointer;
+}
 .resource-strip .strip-metrics {
   flex-wrap: wrap;
   align-content: flex-start;

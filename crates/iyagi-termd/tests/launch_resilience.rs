@@ -193,10 +193,34 @@ fn a_full_journal_budget_is_relieved_before_a_new_shell_opens() {
         &["SUCCEEDED", "FAILED"],
         Duration::from_secs(30),
     );
+    // 정리는 예산의 9할을 넘어야 시작한다. A가 그 아래에서 끝난 실행은 모자란 만큼 다른 끝난 셸로 채운다.
+    let used = journal_run_bytes(&journals, &first_session);
+    if used * 10 <= BUDGET * 9 {
+        let bytes = (BUDGET * 95 / 100 - used).to_string();
+        let filler = control
+            .request(
+                "workload.launch",
+                launch_request(
+                    "shell",
+                    &["flood", "--bytes", &bytes, "--chunk", "1024", "--seed", "5"],
+                    "1048576",
+                ),
+            )
+            .expect("launch the filler");
+        wait_workload_state(
+            &mut control,
+            &filler["workload_id"],
+            &["SUCCEEDED", "FAILED"],
+            Duration::from_secs(30),
+        );
+        let used = used + journal_run_bytes(&journals, filler["session_id"].as_str().unwrap());
+        assert!(used * 10 > BUDGET * 9, "the finished shells hold {used}");
+    }
+    // 조각 크기가 실행마다 달라 채운 비율은 정할 수 없다. B의 24 KiB가 들어갈 자리만 없으면 된다.
     let held = journal_run_bytes(&journals, &first_session);
     assert!(
-        held * 10 >= BUDGET * 9,
-        "A should hold >= 90% of the budget, held {held}"
+        held + 24 * 1024 > BUDGET,
+        "A should leave no room for B, held {held}"
     );
 
     // B: 열기 전에 끝난 A의 저널이 비워져 B의 출력이 온전히 기록된다. 예전에는
@@ -278,23 +302,32 @@ fn a_journal_budget_held_by_pinned_sessions_still_opens_a_shell() {
         )
     };
 
-    let (first, _) = flood("40000000", "3");
     let db = rusqlite::Connection::open(daemon.data_dir.join("data/iyagi.db")).unwrap();
-    db.execute("UPDATE sessions SET pinned = 1 WHERE id = ?1", [&first])
-        .unwrap();
-    // 남은 틈(< 한 세그먼트)도 다른 고정 저널의 몫으로 채운다.
-    let (second, _) = flood("2220000", "4");
-    db.execute("UPDATE sessions SET pinned = 1 WHERE id = ?1", [&second])
-        .unwrap();
-    let held = journal_run_bytes(&journals, &first) + journal_run_bytes(&journals, &second);
-    assert!(held + 64 * 1024 > BUDGET, "the pinned runs hold {held}");
+    // 남은 틈(< 한 세그먼트)도 다른 고정 저널의 몫으로 채운다. 기록 조각마다 붙는 크기가 실행마다
+    // 달라 한 번에 맞출 수 없으므로, 틈의 9할씩 채워 좁힌다.
+    let mut held = 0;
+    let mut pinned = Vec::new();
+    while held + 64 * 1024 <= BUDGET {
+        assert!(pinned.len() < 6, "the pinned runs hold {held}");
+        let bytes = if pinned.is_empty() {
+            40_000_000
+        } else {
+            (BUDGET - held) * 9 / 10
+        };
+        let (id, _) = flood(&bytes.to_string(), "3");
+        db.execute("UPDATE sessions SET pinned = 1 WHERE id = ?1", [&id])
+            .unwrap();
+        held += journal_run_bytes(&journals, &id);
+        pinned.push(id);
+    }
 
     // 예전에는 헤더부터 거절되거나 첫 출력에서 터미널이 멈췄다.
     let (third, summary) = flood("2000000", "5");
     assert_eq!(summary["state"], "SUCCEEDED", "{summary}");
     assert_ne!(summary["last_error_code"], "JOURNAL_LIMIT", "{summary}");
     assert!(journal_run_bytes(&journals, &third) > 0);
-    let total: u64 = [&first, &second, &third]
+    pinned.push(third);
+    let total: u64 = pinned
         .iter()
         .map(|id| journal_run_bytes(&journals, id))
         .sum();

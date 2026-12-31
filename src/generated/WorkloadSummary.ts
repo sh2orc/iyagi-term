@@ -28,6 +28,12 @@ reserved?: boolean, root_exited: boolean, cancel_requested: boolean, exit_code?:
  */
 agent?: AgentStatus | null, 
 /**
+ * 실행 명령만 보고 한 임시 식별(`… <cli> --resume <id>`) — 데몬이 그 CLI를 확인하기 전까지만 싣고
+ * `agent`와 함께 오지 않는다. AI 터미널이라는 뜻이 아니다: 화면은 "확인 중"으로만 표시하고, 제가 보낸
+ * 실행을 알아보는 데 쓴다. 구 데몬은 생략한다.
+ */
+launch_stamp?: AgentStatus | null, 
+/**
  * 셸 세션에서 지금 CPU를 쓰는 빌드·시험 도구("cargo" | "rustc" | "vitest" …).
  * 보기 전용 — 데몬은 이 작업을 늦추거나 멈추지 않는다. 구 데몬은 생략한다.
  */

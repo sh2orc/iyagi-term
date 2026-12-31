@@ -28,7 +28,7 @@ import type { AttachResult } from "../../generated/AttachResult";
 import type { SessionExit } from "../../generated/SessionExit";
 import type { SessionOutput } from "../../generated/SessionOutput";
 import type { ResizeAppliedPayload } from "../daemon/client";
-import type { PipelineClient } from "../daemon/client";
+import type { DaemonClient, PipelineClient } from "../daemon/client";
 import { base64ToBytes, bytesToBase64 } from "../daemon/base64";
 import { MAX_SEQUENCE, parseSequence, sequenceValue, type SequenceValue } from "./sequence";
 import { bracketedPaste } from "../security/paste";
@@ -239,6 +239,11 @@ export interface PipelineCallbacks {
   /** Capture broadcast recipients when input is received, before replay or queue delays. */
   captureLocalInput?(data: string): () => void;
   /**
+   * 사람이 확인할 때까지 입력을 멈춘 창인가(동시 입력에서 거절된 창 — broadcastDrop.ts). true를 돌려준 입력은
+   * 보내지도 모으지도 않는다. 자동 응답을 가려 통과시키는 일은 받는 쪽이 한다.
+   */
+  withholdInput?(data: string): boolean;
+  /**
    * live 출력 텍스트(W3-5 패턴 감지용). 재생 레코드에는 부르지 않는다
    * — 재접속마다 과거 배지가 재발화되지 않게.
    */
@@ -263,8 +268,12 @@ export interface PipelineCallbacks {
   onScreenOutput?(): void;
 }
 
+/** attach를 시작해 아직 닫히지 않은 pipeline들(닫힌 pipeline의 뒷정리가 같은 view의 다른 주인을 떼지 않게). */
+const attachedPipelines = new Set<SessionPipeline>();
+
 export interface PipelineDeps {
-  client: PipelineClient;
+  /** view를 놓는 두 호출은 닫힌 뒤 끝난 attach의 뒷정리에만 쓴다(없는 클라이언트는 건너뛴다). */
+  client: PipelineClient & Partial<Pick<DaemonClient, "sessionDetach" | "sessionUnsubscribe">>;
   sessionId: string;
   viewId: string;
   terminal: PipelineTerminal;
@@ -468,7 +477,7 @@ export class SessionPipeline {
   /** 마지막 출력 배지용 "화면을 바꾼 출력" 판정. */
   private readonly screen: ScreenOutputDetector;
   private readonly uuidFn: () => string;
-  private readonly client: PipelineClient;
+  private readonly client: PipelineDeps["client"];
   private readonly terminal: PipelineTerminal;
   private readonly clearTerminal: (() => void) | null;
   private readonly repaintTrimmedReplay: (() => boolean) | null;
@@ -641,6 +650,22 @@ export class SessionPipeline {
     return this.attachRun;
   }
 
+  /**
+   * 닫힌 뒤에 끝난 attach의 뒷정리. 클라이언트는 attach를 보내기 전에 연결과 출력 채널 등록을 기다리므로, 그 사이에
+   * 닫히면 닫는 쪽의 채널 해제와 detach가 먼저 나가고 attach가 뒤따라 붙는다 — 닫힌 창의 view와 채널이 연결이 끊길
+   * 때까지 남는다. 닫히지 않은 pipeline(자신 포함)이 그 view에 있으면 그 연결이므로 건드리지 않는다.
+   */
+  private releaseClosedView(): void {
+    for (const open of attachedPipelines) if (open.sessionId === this.sessionId && open.viewId === this.viewId) return;
+    const view = { session_id: this.sessionId, view_id: this.viewId };
+    try {
+      this.client.sessionUnsubscribe?.(view);
+      void this.client.sessionDetach?.(view).catch(() => undefined);
+    } catch {
+      // 연결이 끊겼으면 데몬과 브리지가 view를 스스로 치운다.
+    }
+  }
+
   /** attach 요청이 진행 중인가 — controller가 막힘 재시도 중복을 피하려고 쓴다. */
   get isAttachPending(): boolean {
     return this.attachRun !== null;
@@ -652,6 +677,7 @@ export class SessionPipeline {
     options: AttachOptions,
   ): Promise<AttachResult> {
     this.attaching = true;
+    attachedPipelines.add(this);
     this.clearKeyEcho();
     this.stopStallWatch();
     if (this.epoch !== null) {
@@ -690,12 +716,14 @@ export class SessionPipeline {
           })
           .then(
             (reply) => {
+              this.releaseClosedView();
               if (settled) return;
               settled = true;
               this.timers.clearTimeout(timeout);
               resolve(reply);
             },
             (error: unknown) => {
+              this.releaseClosedView();
               if (settled) return;
               settled = true;
               this.timers.clearTimeout(timeout);
@@ -1535,6 +1563,7 @@ export class SessionPipeline {
     if (user) this.inputRevision++;
     this.clearKeyEcho();
     if (this.readOnly) return;
+    if (this.callbacks.withholdInput?.(data)) return;
     if (!this.acceptsInputNow()) {
       // 재생이 화면을 따라잡는 동안 친 키는 버리지 않고 live에서 보낸다 — PTY는 그동안에도
       // 살아 있으므로 느린 ssh에 미리 치는 것과 같다. 끝난 세션의 입력은 갈 곳이 없다.
@@ -1778,6 +1807,7 @@ export class SessionPipeline {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    attachedPipelines.delete(this);
     this.notifyWriteDrained();
     cancelZoomPreview(this.terminal);
     this.clearKeyEcho();

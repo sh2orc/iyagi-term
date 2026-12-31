@@ -981,25 +981,25 @@ fn opencode_metadata(
     let model_listed = (!remaining(deadline).is_zero())
         .then(|| transport.get("/config/providers").ok())
         .flatten()
-        .map(|providers| lists_model(&providers, &binding.provider_id, &binding.model_id));
+        .and_then(|providers| lists_model(&providers, &binding.provider_id, &binding.model_id));
     opencode_report(true, &missing, model_listed)
 }
 
 /// `/config/providers` shape: `{ "providers": [{ "id": ..., "models": { id: {…} } }] }`.
-/// Only ids are read; nothing else from the catalog is kept.
-fn lists_model(providers: &Value, provider_id: &str, model_id: &str) -> bool {
-    let Some(entries) = providers["providers"].as_array() else {
-        return false;
-    };
-    entries.iter().any(|entry| {
-        entry["id"].as_str() == Some(provider_id)
-            && match &entry["models"] {
-                Value::Object(models) => models.contains_key(model_id),
-                Value::Array(models) => models
-                    .iter()
-                    .any(|model| model["id"].as_str() == Some(model_id)),
-                _ => false,
-            }
+/// Only ids are read; nothing else from the catalog is kept. OpenCode lists only
+/// providers it has a key for and this server gets none, so a provider that is
+/// absent says nothing about the model: `None`, never "not listed".
+fn lists_model(providers: &Value, provider_id: &str, model_id: &str) -> Option<bool> {
+    let entry = providers["providers"]
+        .as_array()?
+        .iter()
+        .find(|entry| entry["id"].as_str() == Some(provider_id))?;
+    Some(match &entry["models"] {
+        Value::Object(models) => models.contains_key(model_id),
+        Value::Array(models) => models
+            .iter()
+            .any(|model| model["id"].as_str() == Some(model_id)),
+        _ => false,
     })
 }
 
@@ -1037,7 +1037,9 @@ impl OwnedServer {
             // Diagnostics are never read, so a full pipe can never stall the
             // server and no CLI text can reach a report.
             .stderr(Stdio::null());
-        if let Some(path) = env.path.as_deref() {
+        // As the run does: a GUI launch leaves the CLI's Node out of PATH.
+        let path = term_integrations::system::path_env_for(Path::new(program));
+        if let Some(path) = path.or_else(|| env.path.clone()) {
             command.env("PATH", path);
         }
         for name in [
@@ -1385,6 +1387,28 @@ mod tests {
         }
     }
 
+    /// An npm launcher names an interpreter that only its own folder has, as after a GUI launch.
+    #[test]
+    #[cfg(unix)]
+    fn opencode_check_starts_a_launcher_whose_interpreter_sits_beside_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let script = |name: &str, body: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, body).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+            path.to_str().unwrap().to_owned()
+        };
+        script("fixture-node", "#!/bin/sh\nexec /bin/sh \"$@\"\n");
+        let program = script(
+            "opencode",
+            "#!/usr/bin/env fixture-node\necho 'opencode server listening on http://127.0.0.1:34567'\nexec /bin/sleep 60\n",
+        );
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let server = OwnedServer::start(&program, &DetectionEnv::current(), deadline);
+        assert_eq!(server.map(|server| server.address.port()), Some(34567));
+    }
+
     #[test]
     fn provider_listings_are_matched_by_id_only() {
         let providers = json!({
@@ -1393,12 +1417,14 @@ mod tests {
                 {"id": "other", "models": {"m": {}}}
             ]
         });
-        assert!(lists_model(&providers, "zai-coding-plan", "glm-5.3"));
-        assert!(!lists_model(&providers, "zai-coding-plan", "glm-9"));
-        assert!(!lists_model(&providers, "openai", "glm-5.3"));
+        let listed = |provider, model| lists_model(&providers, provider, model);
+        assert_eq!(listed("zai-coding-plan", "glm-5.3"), Some(true));
+        assert_eq!(listed("zai-coding-plan", "glm-9"), Some(false));
+        // OpenCode 1.15.5 without a key lists only its own `opencode` provider.
+        assert_eq!(listed("openai", "glm-5.3"), None);
         let array_shape = json!({"providers": [{"id": "p", "models": [{"id": "m"}]}]});
-        assert!(lists_model(&array_shape, "p", "m"));
-        assert!(!lists_model(&json!({}), "p", "m"));
+        assert_eq!(lists_model(&array_shape, "p", "m"), Some(true));
+        assert_eq!(lists_model(&json!({}), "p", "m"), None);
     }
 
     #[test]

@@ -1,4 +1,5 @@
 import { expect, test } from "@playwright/test";
+import type { MockDaemonClient } from "../../src/features/daemon/mockClient";
 import { prepare, seedAndOpen } from "../mission-ui/helpers";
 
 test("낮은 창에서 역할 지침을 역방향으로 탐색해도 초점이 헤더에 가리지 않는다", async ({ page }) => {
@@ -6,13 +7,14 @@ test("낮은 창에서 역할 지침을 역방향으로 탐색해도 초점이 �
   await prepare(page);
   const id = await seedAndOpen(page, { agents: 1 });
   await page.evaluate(async id => {
-    const { useMissionStore } = await import("/src/features/missions/store.ts");
     const { uploadTextArtifact } = await import("/src/features/missions/artifactUpload.ts");
-    const artifact = await uploadTextArtifact(window.__mockDaemon!.client, "Review changes.\n".repeat(60),
-      { mediaType: "text/markdown" });
-    const { missions } = useMissionStore.getState();
-    const entry = { role: "lead", source_path: ".iyagi/roles/lead.md", blob_oid: "1".repeat(40), artifact };
-    useMissionStore.setState({ missions: { ...missions, [id]: { ...missions[id], role_instructions: [entry] } } });
+    const client = window.__mockDaemon!.client as MockDaemonClient;
+    const artifact = await uploadTextArtifact(client, "Review changes.\n".repeat(60), { mediaType: "text/markdown" });
+    const entry = { role: "lead" as const, source_path: ".iyagi/roles/lead.md", blob_oid: "1".repeat(40), artifact };
+    // 데몬에 심어야 다음 조회가 덮어쓰지 않는다.
+    const snapshot = await client.missionSnapshot({ mission_id: id, snapshot_id: null, cursor: null });
+    client.seedMissionEntities(id, snapshot.entities.flatMap(e => e.kind === "mission"
+      ? [{ ...e, value: { ...e.value, role_instructions: [entry] } }] : []));
   }, id);
   const trigger = page.getByTestId("role-instructions");
   await trigger.press("Enter");

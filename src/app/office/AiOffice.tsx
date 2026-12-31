@@ -6,10 +6,10 @@ import { agentActivityFromStatus, paneAgentLabel } from "../../features/terminal
 import { getMissionClient, subscribeMissionClient } from "../../features/missions/clientAccess";
 import { useBindingCatalog } from "../../features/missions/usePendingBinding";
 import { isDeterministicIntegration, taskStage } from "../../features/missions/executionKind";
-import { fleetOfficeReturn, fleetReturnsToSpaces, openMissionFleet, rememberOfficeChat, useMissionEntryState } from "../../features/missions/entryPoints";
+import { activeOfficeTab, fleetOfficeReturn, fleetReturnsToSpaces, openMissionFleet, rememberOfficeChat, useMissionEntryState } from "../../features/missions/entryPoints";
 import { fleetChatPosition, newerNote, pendingNotes, rememberNote, selectFleetInboxes, type NoteCursor, type NoteVisit, type NoteStamp } from "../../features/missions/fleetInbox";
 import { ChangedFleetChat, FleetChatReturn, FleetNotePreview, type FleetRecipient, type VisibleNoteSender } from "../../features/missions/FleetAgentChat";
-import { compactBlockedReason, instructionTimingKey, roleLabel, runModelText, runStateLabel, runtimeNames, taskDisplayNames, taskStatusDisplay } from "../../features/missions/labels";
+import { compactBlockedReason, failureAttemptLabel, instructionTimingKey, roleLabel, runModelText, runStateLabel, runtimeNames, taskDisplayNames, taskStatusDisplay } from "../../features/missions/labels";
 import type { Task } from "../../generated/Task";
 import type { Decision } from "../../generated/Decision";
 import { DecisionPanel } from "../../features/missions/DecisionPanel";
@@ -18,6 +18,7 @@ import { MoreRequests } from "../../features/missions/ChatRequests";
 import { useMissionConnection } from "../../features/missions/missionConnection";
 import { liveRecipient, messageTargetAcceptsInput, useMessageDraftRecipients } from "../../features/missions/messageSubmission";
 import { isFinishedMissionState } from "../../features/missions/missionStatus";
+import { useResultSaveStates } from "../../features/missions/lastOutput";
 import { officeAssignment, officeExecution, replyBindingId, teamAssignment, teamBindingId } from "../../features/missions/officeAssignment";
 import { automaticWaitKey, laneFor, modelChoiceTarget, canOpenModelChoice, sameModelHold, type ModelChoiceTarget } from "../../features/missions/orchestrationLanes";
 import { automaticWaitText } from "../../features/missions/RateLimitNotice";
@@ -34,15 +35,21 @@ import { numberDuplicateLabels } from "../../features/terminal/numberDuplicateLa
 import { sessionLastOutputAt } from "../../features/terminal/activity";
 import { createVisibleTicker } from "../../features/visibleTicker";
 import { Floor } from "./Floor";
+import { useOfficeViews } from "./OfficeViews";
+import { OfficeHealth } from "./OfficeHealth";
+import { officeRecovery } from "./officeAttention";
+import { OfficeBatch } from "./OfficeBatch";
+import { OfficeGraph } from "./OfficeGraph";
 import { OfficeRequestResult, type SeatReview } from "./OfficeRequestResult";
 import { MissionBrief, useOfficeNavigation, type StageActivity } from "./MissionBrief";
 import { initialOfficeSelection, OfficeConversation, seatInstruction, type OfficeSelection } from "./OfficeConversation";
 import { useI18n } from "../../i18n";
 import { useWorkbenchStore, type PaneMeta } from "../../store/workbenchStore";
-import type { Seat } from "./Desk";
+import { seatTitle, type Seat } from "./Desk";
 import "../../features/missions/missions.css";
 import "../../features/missions/missionPage.css";
 import "../../features/missions/fleetAgents.css";
+import { OfficeTools } from "./OfficeTools";
 import "./office.css";
 
 interface Terminal {
@@ -62,15 +69,31 @@ interface Terminal {
   open: () => void;
 }
 
-export default function AiOffice({ initialMission, terminals }: { initialMission?: string; terminals: Terminal[] }) {
+const officeVisits = new WeakMap<NonNullable<ReturnType<typeof activeOfficeTab>>, {
+  missionId: string; selection: OfficeSelection; terminalId: string;
+}>();
+
+type OfficeProps = { initialMission?: string; terminals: Terminal[] };
+
+export default function AiOffice(props: OfficeProps) {
+  return <OfficeTools><OfficeContent {...props} /></OfficeTools>;
+}
+
+function OfficeContent({ initialMission, terminals }: OfficeProps) {
   const { t } = useI18n();
   const [chat] = useState(createFleetTalkSession);
   const entry = useMissionEntryState();
   const backToSpaces = useWorkbenchStore(fleetReturnsToSpaces);
   const client = useSyncExternalStore(subscribeMissionClient, getMissionClient);
   const { status, reconnects } = useMissionConnection();
-  const [missionId, setMissionId] = useState(initialMission ?? "");
-  const [selection, setSelection] = useState(() => initialOfficeSelection(initialMission));
+  const [office] = useState(() => activeOfficeTab(useWorkbenchStore.getState()));
+  const [visit] = useState(() => office && officeVisits.get(office));
+  const [missionId, setMissionId] = useState(visit?.missionId ?? initialMission ?? "");
+  const [selection, setSelection] = useState(() => visit ? visit.selection : initialOfficeSelection(initialMission));
+  const [terminalId, setTerminalId] = useState(visit?.terminalId ?? "");
+  useLayoutEffect(() => {
+    if (office) officeVisits.set(office, { missionId, selection, terminalId });
+  }, [office, missionId, selection, terminalId]);
   const missions = useMissionStore(s => s.missions);
   const [refresh, setRefresh] = useState(0);
   const [list, setList] = useState<"loading" | "ready" | "error">("loading");
@@ -86,12 +109,19 @@ export default function AiOffice({ initialMission, terminals }: { initialMission
   }, [available, client, reconnects, refresh]);
 
   const labelCounts = new Map<string, number>();
-  const options = Object.values(missions).filter(m => !m.archived_at || m.id === missionId).map(m => {
+  const openRoom = (id: string) => {
+    if (id === missionId) return;
+    setSelection(initialOfficeSelection(id));
+    setMissionId(id);
+  };
+  const rooms = Object.values(missions).filter(m => !m.archived_at || m.id === missionId);
+  const views = useOfficeViews(rooms, missionId, openRoom, office);
+  const options = rooms.filter(m => views.visible.has(m.id) || m.id === missionId).map(m => {
     const label = `${m.title} · ${m.repository_path}`;
     labelCounts.set(label, (labelCounts.get(label) ?? 0) + 1);
     return { id: m.id, label };
   });
-  const { openModal, closeModal } = useWorkbenchStore.getState();
+  const { openModal } = useWorkbenchStore.getState();
   const previousConnection = useRef(reconnects);
   const [ready, setReady] = useState<{ id: string; client: typeof client; reconnects: number } | null>(null);
   useEffect(() => {
@@ -117,36 +147,33 @@ export default function AiOffice({ initialMission, terminals }: { initialMission
         {t(status === "connected" ? "missions.office.connected" : "missions.office.unconfirmed")}
       </span>}
       <select autoFocus aria-label={t("missions.office.select")} value={missionId}
-        onChange={e => {
-          setSelection(initialOfficeSelection(e.target.value));
-          setMissionId(e.target.value);
-        }}>
+        onChange={e => openRoom(e.target.value)}>
         <option value="">{t("missions.office.terminals")} ({terminals.length})</option>
         {missionId && !missions[missionId] && <option value={missionId}>{missionId}</option>}
         {options.map(({ id, label }) => <option key={id} value={id}>
           {labelCounts.get(label) === 1 ? label : `${label} · ID ${id}`}
         </option>)}
       </select>
+      {available && rooms.length > 0 && views.trigger}
       {available && <button type="button" onClick={() => setRefresh(n => n + 1)}>{t("missions.result.refresh")}</button>}
       {entry.enabled && <button type="button" onClick={openMissionFleet}>
         {backToSpaces ? <>← {t("missions.fleet.backToSpaces")}</> : t("missions.fleet.title")}
       </button>}
       <button type="button" onClick={() => openModal({ kind: "terminal-overview" })}>{t("terminalOverview.title")}</button>
-      <button type="button" onClick={closeModal}>{t("agentSessions.close")}</button>
     </header>
+    {available && rooms.length > 0 && views.panel}
     {status === "disconnected" ? <p role="alert">{t("missions.fleet.disconnected")}</p>
       : entry.reasonKey ? (!entry.hidden || !!missionId) && <p role="status">{t(entry.reasonKey)}</p>
       : !client ? <p role="status">{t("missions.sync.noClient")}</p>
       : list === "error" ? <p role="alert">{t("missions.fleet.staleList")}</p>
-      : !missionId && !options.length && <p role="status">{t(list === "loading" ? "missions.fleet.loading" : "missions.office.noMissions")}</p>}
-    {!missionId ? <TerminalRoom terminals={terminals} chat={chat} /> : available && (
+      : !missionId && !rooms.length && <p role="status">{t(list === "loading" ? "missions.fleet.loading" : "missions.office.noMissions")}</p>}
+    {!missionId ? <TerminalRoom terminals={terminals} chat={chat} id={terminalId} setId={setTerminalId} /> : available && (
       synced ? <MissionRoom key={missionId} missionId={missionId} refresh={refresh}
         selection={selection} select={(next, visit) => {
           setSelection(next);
           const position = next?.kind === "chat" ? fleetChatPosition(next.taskId, next) : undefined;
           rememberOfficeChat(missionId, position, visit);
-          const modal = useWorkbenchStore.getState().modal;
-          if (modal?.kind === "ai-office" && modal.fromBoard && modal.missionId === missionId) {
+          if (office?.fromBoard && office.missionId === missionId) {
             const ui = useMissionUiStore.getState();
             const source = ui.getUi(missionId).officeReturn?.source;
             ui.patchUi(missionId, {
@@ -223,9 +250,10 @@ function TerminalInspector({ current, title, chat, children }: {
   </section>;
 }
 
-function TerminalRoom({ terminals, chat }: { terminals: Terminal[]; chat: FleetTalkSession }) {
+function TerminalRoom({ terminals, chat, id, setId }: {
+  terminals: Terminal[]; chat: FleetTalkSession; id: string; setId: (id: string) => void;
+}) {
   const { t } = useI18n();
-  const [id, setId] = useState("");
   // Only live sessions can change their output indicator between terminal updates.
   const watchOutput = terminals.some(row => row.phase === "live" && row.sessionId);
   const recent = useSyncExternalStore(watchOutput ? subscribeOfficeTick : skipOfficeTick, () => {
@@ -368,6 +396,7 @@ function MissionRoom({ missionId, refresh, selection, select: changeSelection }:
   const noteJump = useRef(0);
   const [noteSender, setNoteSender] = useState<VisibleNoteSender | null>(null);
   const room = useRef<HTMLDivElement>(null);
+  const [quickHost, setQuickHost] = useState<HTMLDivElement | null>(null);
   const [composerTask, setComposerTask] = useState<string | null>(null);
   const [visibleInstruction, setVisibleInstruction] = useState<string | null>(null);
   useEffect(() => {
@@ -380,12 +409,14 @@ function MissionRoom({ missionId, refresh, selection, select: changeSelection }:
     setComposerTask(null);
   }, [composerTask, selection]);
   const [modelChoice, setModelChoice] = useState<ModelChoiceTarget | null>(null);
+  const [recoveryKey, setRecoveryKey] = useState<string | null>(null);
   const [review, setReview] = useState<(SeatReview & { resumeDraft?: boolean }) | null>(null);
   const dismissModelChoice = useCallback(() => setModelChoice(null), []);
   const showOutput = useMissionUiStore(s => s.showFleetOutput);
   const [preview, setPreview] = useState<(FleetRecipient & { arrival: NoteCursor }) | null>(null);
   const [previewSender, setPreviewSender] = useState<VisibleNoteSender | null>(null);
   const select = (next: OfficeSelection) => {
+    setRecoveryKey(null);
     // Reading a note can update the same chat's cursor when the inspector remounts.
     if (next?.kind !== "chat" || selection?.kind !== "chat" || next.runId !== selection.runId) {
       setReview(null);
@@ -409,6 +440,7 @@ function MissionRoom({ missionId, refresh, selection, select: changeSelection }:
     changeSelection(next, initialNotes && { initial: initialNotes, bookmarks: updated });
   };
   const runs = useMissionStore(useShallow(s => tasks.map(item => selectPrimaryRun(s, item))));
+  const saving = useResultSaveStates(runs);
   // One desk can answer only its own run. Shared decisions stay on the team board.
   const seatRequests = useMemo(() => {
     const groups = new Map<string, Decision[]>();
@@ -501,12 +533,13 @@ function MissionRoom({ missionId, refresh, selection, select: changeSelection }:
     selectedRun?.id === selection.runId && selectedRun.state === "succeeded" && selectedRun.attempt === pinned.attempt_count &&
     decisions.some(d => d.requesting_run_id === selectedRun.id && matchesTaskInput(pinned, d));
   const activity: StageActivity = new Map();
+  const recoveries = new Map<string, NonNullable<ReturnType<typeof officeRecovery>>>();
   const officeDrafts: OfficeDraft[] = [];
   const completed = new Set(tasks.filter(item => item.state === "succeeded" && !repairs.applying.has(item.id)).map(item => item.id));
   const seats = tasks.map((item, i): Seat => {
     const id = teamBindingId(item, mission.role_bindings);
     const { run, binding, model, labelKey } = teamAssignment(item, runs[i], id ? models?.get(id) : undefined);
-    const execution = officeExecution(mission.state, item, run);
+    const execution = officeExecution(mission.state, item, run, saving[i]);
     const request = pending.get(item.id);
     const owner = repairs.waitingForPlan.get(item.id);
     const applying = repairs.applying.has(item.id);
@@ -535,18 +568,24 @@ function MissionRoom({ missionId, refresh, selection, select: changeSelection }:
     }
     const running = execution?.lane === "running" && !blocking.has(item.id) && !needsInput;
     const waiting = needsInput || item.state === "awaiting_input" || execution?.labelKey === "missions.taskStatus.awaitingInput";
+    const scheduled = !request && !owner && !applying && automaticWaitKey(item);
     if (item.state !== "superseded") {
       const stage = taskStage(item);
-      const counts = activity.get(stage) ?? { running: 0, waiting: 0, done: 0, total: 0, failed: 0, repair: 0 };
+      const counts = activity.get(stage) ?? { running: 0, waiting: 0, scheduled: 0, done: 0, total: 0, failed: 0, repair: 0 };
       if (stage === "planning") counts.repair = Math.max(counts.repair, item.repair_cycle);
       counts.total++;
       if (completed.has(item.id)) counts.done++;
       if (item.required && item.state === "failed" && !owner) counts.failed++;
       if (waiting) counts.waiting++;
+      else if (scheduled) counts.scheduled++;
       else if (running) counts.running++;
       activity.set(stage, counts);
     }
     const tone = running ? "running" : request ? "attention" : owner || applying ? "waiting" : execution?.lane ?? laneFor(item, false);
+    if (tone === "attention" && !owner && !applying && !seatRequests.has(item.id)) {
+      const recovery = officeRecovery(mission, item, runs[i], request);
+      if (recovery) recoveries.set(item.id, recovery);
+    }
     const role = roleLabel(t, item.role);
     const cli = binding ? runtimeNames[binding.runtime] : "";
     const timing = running && canChat && instructionTimingKey(mission, run);
@@ -558,7 +597,7 @@ function MissionRoom({ missionId, refresh, selection, select: changeSelection }:
     const editWait = editing.get(item.id);
     const status = owner || applying ? t(repairDisplay(item).labelKey)
       : editWait ? t("missions.team.editWait")
-      : automaticWaitKey(item) && !request ? automaticWaitText(item, i18n)
+      : scheduled ? automaticWaitText(item, i18n)
       : item.state === "blocked" ? compactBlockedReason(t, item.blocked_code)
       : t(execution?.labelKey ?? taskStatusDisplay(item.state, run?.state ?? null).labelKey);
     return {
@@ -591,11 +630,39 @@ function MissionRoom({ missionId, refresh, selection, select: changeSelection }:
     if (taskId !== pinned?.id) setTab("activity");
     select({ kind: "seat", taskId, recordId: runId });
   };
-  const brief = <>
+  const openRecovery = (id: string) => {
+    const recovery = recoveries.get(id);
+    if (!recovery) return;
+    flushSync(() => {
+      select({ kind: "seat", taskId: id });
+      setModelChoice(null);
+      setTab("activity");
+      setRecoveryKey(recovery.key);
+    });
+    const heading = room.current?.querySelector<HTMLElement>(".office-inspector :is(.mission-detail-title, .mission-decision-situation)");
+    heading?.focus({ preventScroll: true });
+    heading?.scrollIntoView?.({ block: "nearest" });
+  };
+  const showDetail = (id: string) => {
+    flushSync(() => {
+      select({ kind: "seat", taskId: id });
+      setModelChoice(null);
+      setTab("activity");
+      const fix = recoveries.get(id);
+      if (fix) setRecoveryKey("details:" + fix.key);
+    });
+    room.current?.querySelector<HTMLElement>(".mission-detail-title")?.focus();
+  };
+  const renderBrief = (tools?: ReactNode, health?: ReactNode) => <>
     <MissionBrief mission={mission} decisions={decisions} labels={labels} navigation={navigation} byId={byId} activity={activity}
       seatRequests={seatRequests} models={models} reviewingId={reviewing?.id}
+      recoverAtSeat={d => {
+        const id = d.affected_task_ids[0];
+        const target = recoveries.get(id);
+        return target && target.kind !== "exit" && target.decision?.id === d.id ? () => openRecovery(id) : undefined;
+      }}
       openAtSeat={recordId || choosing ? undefined : input => openRequest(input)}
-      openRecord={openRecord} />
+      openRecord={openRecord} health={health}>{tools}</MissionBrief>
     {selection?.kind === "chat" && !chat && (awaitingAnswer
       ? <p role="status">{t("missions.fleet.returnedQuestion")}</p>
       : <ChangedFleetChat mission={mission} previous={selection} onReply={addressPeer} />)}
@@ -605,7 +672,7 @@ function MissionRoom({ missionId, refresh, selection, select: changeSelection }:
     {selection?.kind === "seat" && !pinned && tasks.length > 0 &&
       <p role="status">{t("missions.office.seatUnavailable")}</p>}
   </>;
-  if (!tasks.length) return <>{brief}<p role="status">{t("missions.team.empty")}</p></>;
+  if (!tasks.length) return <>{renderBrief()}<p role="status">{t("missions.team.empty")}</p></>;
   // Count immediate dependants once. Long chains may have multiple blockers, so
   // the direct count should not be presented as an estimate of total impact.
   const dependants = new Map<string, number>();
@@ -620,6 +687,14 @@ function MissionRoom({ missionId, refresh, selection, select: changeSelection }:
     ?? tasks.find(item => repairs.sources.has(item.id))?.id;
   const task = pinned ?? tasks.find(item => item.id === followId) ?? tasks[0];
   const run = runs[tasks.indexOf(task)];
+  const target = recoveries.get(task.id);
+  // The first view of a failed desk must offer the retry itself. An explicit
+  // request for logs belongs to this attempt only.
+  const initialRetry = target?.kind === "retry" && recoveryKey !== "details:" + target.key &&
+    selection?.kind !== "chat" && !(selection?.kind === "seat" && selection.detailTab) &&
+    composerTask !== task.id && !review?.closed;
+  const recovery = target && (initialRetry || (pinned && target.key === recoveryKey)) &&
+    !reviewing && !recordId && !choosing ? target : undefined;
   const requests = seatRequests.get(task.id) ?? [];
   const request = reviewing ?? requests[0];
   const requestLabel = (d: Decision) => t(d.kind === "approval" ? "missions.talk.reviewApproval"
@@ -756,7 +831,14 @@ function MissionRoom({ missionId, refresh, selection, select: changeSelection }:
       if (next?.kind === "chat" && next.taskId !== task.id) setTab("activity");
       select(next);
     }} /> : undefined;
-  return <>{brief}
+  const tools = <>
+    <OfficeBatch mission={mission} tasks={tasks} pending={pending} />
+    <OfficeGraph seats={seats} current={task.id} impact={dependants} select={selectTask} />
+  </>;
+  const health = !mission.archived_at && ["running", "pausing", "paused"].includes(mission.state) &&
+    <OfficeHealth tasks={tasks} runs={runs} missionId={missionId} inspect={showDetail}
+      listed={new Set(attention.map(seat => seat.id))} />;
+  return <>{renderBrief(tools, health)}
     {catalogFailure && <div className="office-catalog-error" role="alert">
       {t("missions.office.catalogError")}
       <button type="button" onClick={event => {
@@ -767,6 +849,7 @@ function MissionRoom({ missionId, refresh, selection, select: changeSelection }:
     </div>}
     <div ref={room} className="office-room mode-narrow">
       <Floor mission seats={seats} current={task.id} following={!pinned} select={selectTask} openNotes={openNotes}
+        quickHost={setQuickHost}
         request={!recordId && !choosing && request ? {
           id: request.id, label: reviewing ? t("missions.office.closeRequest") : requestLabel(request),
           expanded: !!reviewing, open: reviewing ? closeRequest : () => openRequest(request),
@@ -791,12 +874,28 @@ function MissionRoom({ missionId, refresh, selection, select: changeSelection }:
         <div>
           {attention.map(s => {
             const input = s.id === task.id && reviewing ? reviewing : seatRequests.get(s.id)?.[0];
+            const fix = recoveries.get(s.id);
+            const decision = pending.get(s.id);
+            const retryParents = !decision && !fix && !input
+              ? s.waitingFor?.filter(id => recoveries.get(id)?.kind === "retry") : undefined;
+            const parent = retryParents?.length === 1 ? byId.get(retryParents[0]) : undefined;
+            const reason = fix?.kind === "retry" ? failureAttemptLabel(t, fix.run)
+              : fix?.kind === "exit" ? t("missions.office.checkExit")
+              : fix?.kind === "review" ? t("missions.office.checkEffects")
+              : fix?.kind === "instruction" ? t("missions.blocked.providerBlocked")
+              : decision ? t(`missions.banner.kind.${decision.kind}`) : s.status;
+            const action = input ? requestLabel(input) : fix ? t(fix.kind === "retry" || fix.kind === "instruction" ? "missions.office.retryOptions"
+              : fix.kind === "exit" ? "missions.office.verifyExit" : "missions.office.reviewImpact")
+              : parent ? t("missions.office.fixParent", { n: parent.ordinal + 1 })
+              : decision ? t("missions.office.openDecision") : canPick(s.id) ? t("missions.board.chooseModel") : t("missions.office.seeDetails");
             return <button type="button" key={s.id} aria-pressed={s.id === task.id}
-              onClick={() => input ? openRequest(input) : canPick(s.id) ? chooseModel(s.id) : selectTask(s.id)}>
-              <strong>{s.title}</strong>
-              <span>{[blocking.has(s.id) ? t("missions.decision.blocking") : !input && s.status, input ? s.subtitle : s.reason, dependants.has(s.id) &&
-                t("missions.office.impact", { count: dependants.get(s.id)! })].filter(Boolean).join(" · ")}</span>
-              {input ? <b>{requestLabel(input)} →</b> : canPick(s.id) && <b>{t("missions.board.chooseModel")} →</b>}
+              data-retry={fix?.kind === "retry" || undefined}
+              onClick={() => input ? openRequest(input) : fix ? openRecovery(s.id)
+                : parent ? openRecovery(parent.id)
+                : decision ? navigation.openMission(decision.id) : canPick(s.id) ? chooseModel(s.id) : showDetail(s.id)}>
+              <strong>{seatTitle(s)}</strong>
+              <span>{reason}{dependants.has(s.id) && " · " + t("missions.office.impact", { count: dependants.get(s.id)! })}</span>
+              <b>{fix?.kind === "retry" && "↻ "}{action} →</b>
             </button>;
           })}
         </div>
@@ -809,7 +908,11 @@ function MissionRoom({ missionId, refresh, selection, select: changeSelection }:
               setReview(null);
               room.current?.querySelector<HTMLElement>(".mission-detail-title")?.focus();
             }} />}
-        {reviewing ? <div key={reviewing.id} className="office-request">
+        {recovery?.kind === "review" || recovery?.kind === "instruction" ? <div key={recovery.key} className="office-request office-recovery">
+          <button type="button" onClick={() => showDetail(task.id)}>← {t("missions.office.seeDetails")}</button>
+          <DecisionPanel office mission={mission} decision={recovery.decision} currentDecisionId={null}
+            onOpenAttempt={previous => openRecord(task.id, previous.id)} onJumpToCurrent={closeRequest} />
+        </div> : reviewing ? <div key={reviewing.id} className="office-request">
           <div className="office-record-tools">
             <button type="button" onClick={closeRequest}>← {t("missions.office.backToSeat")}</button>
             {requests.length > 1 && <MoreRequests requests={[reviewing, ...requests.filter(d => d.id !== reviewing.id)]}
@@ -830,10 +933,16 @@ function MissionRoom({ missionId, refresh, selection, select: changeSelection }:
             {history}
           </div>
         </AttemptRecord> : <RunDetail key={task.id} office officeAssignment={assigned}
+          officeQuickHost={!choosing && !request && !recovery ? quickHost : null}
+          officeRecovery={recovery && {
+            kind: recovery.kind, showDetail: () => showDetail(task.id),
+            openDecision: recovery.kind === "retry" && recovery.decision
+              ? () => navigation.openMission(recovery.decision?.id) : undefined,
+          }}
           officeHistory={history}
           revealComposer={composerTask === task.id && (!!prepareInstruction || drafts.has(task.id))}
           onInstructionVisibility={setVisibleInstruction}
-          officeTitle={labels.get(task.id)}
+          officeTitle={recovery?.kind === "retry" ? `#${task.ordinal + 1} · ${task.title}` : labels.get(task.id)}
           closeOfficeModelChoice={choosing ? dismissModelChoice : undefined}
           onSelectRelatedTask={related => {
             flushSync(() => selectTask(related.id));

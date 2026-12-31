@@ -161,6 +161,7 @@ it.each(["codex", "gemini"])("distinguishes failed and empty CLI scans and guide
     await act(async () => root.render(<Workbench client={client} platform="darwin" home="/home/test" />));
     act(() => useWorkbenchStore.setState({ missionProtocol: 1 }));
     const setupStep = () => host.querySelector(".empty-mission-card li")?.textContent;
+    const nextStep = () => host.querySelector('.empty-mission-card [aria-current="step"]')?.textContent;
     const status = () => host.querySelector(".empty-quickstart [role='status']")?.textContent;
     expect(status()).toBe(t("app.empty.cliDetecting"));
 
@@ -189,6 +190,7 @@ it.each(["codex", "gemini"])("distinguishes failed and empty CLI scans and guide
     expect(status()).toBe(t("app.empty.cliNone"));
     expect(host.textContent).not.toContain(t("app.empty.cliHint"));
     expect(setupStep()).toContain(t("missions.start.install"));
+    expect(nextStep()).toContain(t("missions.start.install"));
     expect(retryButton()).toBeDefined();
     expect(retryDescription()).toBe(t("app.empty.cliNone"));
     const liveRegion = host.querySelector(".empty-quickstart [role='status']");
@@ -203,6 +205,7 @@ it.each(["codex", "gemini"])("distinguishes failed and empty CLI scans and guide
     expect(document.getElementById(list.getAttribute("aria-describedby")!)?.textContent).toBe(t("app.empty.cliHint"));
     expect(status()).toContain(kind);
     expect(setupStep()).toContain(t("missions.start.setup"));
+    expect(nextStep()).toContain(t("missions.start.create"));
     for (const language of ["ko", "en"] as const) {
       expect(translate(language, "missions.start.install")).toContain("Gemini CLI");
     }

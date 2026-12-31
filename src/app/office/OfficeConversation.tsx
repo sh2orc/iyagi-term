@@ -3,7 +3,7 @@ import type { Mission } from "../../generated/Mission";
 import type { Run } from "../../generated/Run";
 import type { Task } from "../../generated/Task";
 import { useI18n } from "../../i18n";
-import { fleetOfficeReturn } from "../../features/missions/entryPoints";
+import { activeOfficeTab, fleetOfficeReturn } from "../../features/missions/entryPoints";
 import { FleetAgentChat, type VisibleNoteSender } from "../../features/missions/FleetAgentChat";
 import { deliveryReviewLabel, fleetChatPosition, instructionReceipt, type FleetChatPosition, type FleetInbox, type NoteStamp } from "../../features/missions/fleetInbox";
 import { deliveryLabelKey, runModelText, type LabelTranslate } from "../../features/missions/labels";
@@ -21,11 +21,11 @@ export type OfficeSelection =
 // 오피스에서는 한 좌석만 선택한다. 관제로 돌아갈 때 쓸 별도의 로그 선택은 그대로 둔다.
 export function initialOfficeSelection(missionId?: string): OfficeSelection {
   const store = useWorkbenchStore.getState();
-  const modal = store.modal;
-  if (missionId && modal?.kind === "ai-office" && modal.missionId === missionId && modal.seat) {
-    return { kind: "seat", ...modal.seat };
+  const office = activeOfficeTab(store);
+  if (missionId && office?.missionId === missionId && office.seat) {
+    return { kind: "seat", ...office.seat };
   }
-  const fromBoard = modal?.kind === "ai-office" && modal.fromBoard && modal.missionId === missionId;
+  const fromBoard = office?.fromBoard && office.missionId === missionId;
   if (missionId && fromBoard) {
     const saved = useMissionUiStore.getState().getUi(missionId).officeReturn;
     if (saved?.chat) return { kind: "chat", ...saved.chat, restored: true };

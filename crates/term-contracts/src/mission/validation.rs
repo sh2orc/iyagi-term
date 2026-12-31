@@ -343,7 +343,7 @@ pub fn validate_policy(policy: &Policy, ceiling: &PolicyCeiling) -> ValidationRe
     Ok(())
 }
 
-/// Each role has one assignment. Its primary and ordered fallbacks must
+/// Each role has one assignment. Its primary, ordered fallbacks and pool must
 /// all be inside the policy allowlist.
 pub fn validate_role_bindings(
     role_bindings: &[super::types::RoleBinding],
@@ -378,6 +378,19 @@ pub fn validate_role_bindings(
             if !allowed(fallback) {
                 return Err(invalid(format!(
                     "fallback binding {fallback} is not in allowed_binding_ids"
+                )));
+            }
+        }
+        let mut members = std::collections::HashSet::new();
+        for member in binding.members() {
+            if !members.insert(member.as_str()) {
+                return Err(invalid(
+                    "pool_binding_ids must not repeat a connection or name the primary",
+                ));
+            }
+            if !allowed(member) {
+                return Err(invalid(format!(
+                    "pool binding {member} is not in allowed_binding_ids"
                 )));
             }
         }

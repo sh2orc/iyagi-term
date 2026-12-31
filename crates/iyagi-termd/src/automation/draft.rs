@@ -159,7 +159,7 @@ fn blocked_reason(id: &SessionId, now: u64, session: Option<bool>) -> Option<&'s
     decide::guard(
         &GuardFacts {
             line_dirty: watch.line_dirty,
-            last_fired: watch.last_injected_ms,
+            last_fired: watch.last_fired_ms(now),
             ..rule_guards(watch)
         },
         now,

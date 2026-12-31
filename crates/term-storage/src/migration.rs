@@ -7,7 +7,8 @@
 //! is the orchestration schema (O1 spec `01-contracts.md` §5); 0003 lives
 //! under `migrations/` so the reference DDL and the applied DDL cannot drift
 //! apart. Migration 0016 adds `input_sources`, the counted history of who sent
-//! terminal input over the daemon's connections.
+//! terminal input over the daemon's connections. Migration 0017 keeps a
+//! writer's patch receipt until its run leaves the running state.
 //!
 //! Applied versions are tracked in `schema_migrations`, which migration 0001
 //! creates and self-records — that file ends with its own
@@ -63,6 +64,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
         include_str!("../migrations/0015_automation_recovery.sql"),
     ),
     (16, include_str!("../migrations/0016_input_sources.sql")),
+    (17, include_str!("../migrations/0017_pending_patches.sql")),
 ];
 
 const SCHEMA_0001: &str = include_str!("../../../docs/implementation/schema.sql");
@@ -302,12 +304,13 @@ mod tests {
             "automation_epoch",
             "automation_recovery",
             "input_sources",
+            "orch_pending_patches",
         ] {
             assert!(object_exists(&conn, table), "table {table} missing");
         }
         assert_eq!(
             versions(&conn),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
         );
     }
 
@@ -318,7 +321,7 @@ mod tests {
         migrate(&mut conn).unwrap();
         assert_eq!(
             versions(&conn),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
         );
     }
 
@@ -352,7 +355,7 @@ mod tests {
         assert!(!object_exists(&conn, "fixture_rate_index"));
         assert_eq!(
             versions(&conn),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
         );
         assert!(object_exists(&conn, "orch_run_rate_limit_reset"));
         assert!(object_exists(&conn, "orch_execs_pending"));
@@ -401,7 +404,7 @@ mod tests {
         // The connection stays usable and previously applied versions survive.
         assert_eq!(
             versions(&conn),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
         );
     }
 

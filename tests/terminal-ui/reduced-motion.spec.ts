@@ -95,6 +95,7 @@ function tabEffects(panel: Locator) {
 test("탭 전환이 끝난 뒤 모션 설정만 변경해도 전환 효과를 다시 재생하지 않는다", async ({ page }) => {
   await page.emulateMedia({ reducedMotion: "no-preference" });
   await prepare(page);
+  await expect(page.locator('.pane-body[data-phase="live"]')).toBeVisible();
   await expect(page.locator(".tab-bar")).toHaveAttribute("aria-busy", "false");
   const panel = page.locator(".split-scroll");
   const effects = await tabEffects(panel);
@@ -110,6 +111,7 @@ test("탭 전환이 끝난 뒤 모션 설정만 변경해도 전환 효과를 �
 test("넘치는 탭 막대는 활성 탭과 키보드 초점을 표시할 때 현재 모션 설정을 따른다", async ({ page }) => {
   await page.setViewportSize({ width: 700, height: 580 });
   await prepare(page);
+  await expect(page.locator('.pane-body[data-phase="live"]')).toBeVisible();
   const bar = page.locator(".tab-bar");
   await expect(bar).toHaveAttribute("aria-busy", "false");
   const tabs = page.getByRole("tab");
@@ -158,6 +160,7 @@ test("탭 막대 이동 도중 모션 감소를 켜면 초점이 있는 탭까�
   await page.setViewportSize({ width: 700, height: 580 });
   await page.emulateMedia({ reducedMotion: "no-preference" });
   await prepare(page);
+  await expect(page.locator('.pane-body[data-phase="live"]')).toBeVisible();
   const bar = page.locator(".tab-bar");
   await expect(bar).toHaveAttribute("aria-busy", "false");
   const tabs = page.getByRole("tab");

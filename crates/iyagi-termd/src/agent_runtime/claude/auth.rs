@@ -98,6 +98,10 @@ pub(crate) fn configure(
             env.insert(name.to_owned(), value);
         }
     }
+    // Match the installation probe when a GUI launch omitted the CLI's Node from PATH.
+    if let Some(path) = term_integrations::system::path_env_for(&plan.program) {
+        env.insert("PATH".into(), path.to_string_lossy().into_owned());
+    }
     let managed = run.binding.auth_route == AuthRoute::Subscription
         && run.binding.provider_id == "anthropic"
         && run.binding.credential_ref.is_none()

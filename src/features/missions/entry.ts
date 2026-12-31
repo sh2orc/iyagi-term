@@ -9,6 +9,7 @@
 import { findLeaf, leafHostId, listLeaves } from "../terminal/splitTree";
 import { normalizeHostId } from "../bridge/hostKeys";
 import { useWorkbenchStore, type PaneMeta, type WorkbenchState } from "../../store/workbenchStore";
+import { placeMissionDraft, useMissionCreateDraftStore } from "./createDraft";
 
 /** Mission creation uses the local daemon, so only local pane paths are valid hints. */
 export function paneRepositoryHint(pane: Pick<PaneMeta, "cwd" | "project" | "hostId"> | null | undefined): string | null {
@@ -56,12 +57,23 @@ export interface OpenMissionCreateOptions {
   sameGoalOf?: string | null;
 }
 
+/** No terminal yet, or a local one whose folder is still unknown. Other pages keep their own draft without a folder. */
+function folderNotReported({ tabs, activeTabId, focusedLeafId, panes }: WorkbenchState): boolean {
+  const tab = tabs.find(candidate => candidate.id === activeTabId);
+  const pane = focusedLeafId === null ? undefined : panes[focusedLeafId];
+  return (!tab || tab.kind === "terminal") && (!pane || normalizeHostId(pane.hostId) === "local");
+}
+
 /** 새 AI 작업 작성 패널을 연다. 경로가 없으면 빈 입력으로 연다. 비어 있는 옵션은 상태에 싣지 않는다. */
 export function openMissionCreate(repositoryPath?: string | null, options?: OpenMissionCreateOptions): void {
   const path = repositoryPath?.trim() ? repositoryPath : null;
   const goal = options?.goal?.trim() ? options.goal : null;
   const followUpOf = options?.followUpOf?.trim() ? options.followUpOf : null;
   const sameGoalOf = options?.sameGoalOf?.trim() ? options.sameGoalOf : null;
+  if (!goal && !followUpOf && !sameGoalOf) {
+    if (path) placeMissionDraft(path);
+    else useMissionCreateDraftStore.setState({ folderPending: folderNotReported(useWorkbenchStore.getState()) });
+  }
   useWorkbenchStore.getState().openModal({
     kind: "mission-create",
     repositoryPath: path,

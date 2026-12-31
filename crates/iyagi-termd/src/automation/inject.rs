@@ -35,7 +35,7 @@ use term_pty::input::{InputOutcome, InputQueueError};
 
 use crate::state::DaemonState;
 
-/// PTY 쓰기 완료 대기 — `session.input`와 같은 상한.
+/// PTY 쓰기 완료 대기 — `session.input`와 같은 상한. 본문 예산이 남았으면 그만큼 더 기다린다.
 const WRITE_TIMEOUT: Duration = Duration::from_millis(750);
 /// 글자를 쓴 뒤 Enter까지 두는 가장 짧은 틈.
 const SUBMIT_MIN_GAP: Duration = Duration::from_millis(150);
@@ -161,7 +161,9 @@ pub(super) fn type_versioned(
     // 자동 입력 규칙의 쓰기인가 — 에이전트가 작업 중이면 쓰기마다 다시 막는다.
     rule: bool,
 ) -> Result<(), TypeError> {
+    let _writing = Writing::begin(session_id, attempt_ms);
     let agent = pane_agent(state, session_id);
+    let patient_until = Instant::now() + CHUNK_RETRY_BUDGET;
     let mut write_allowed = |bytes: &[u8]| {
         if mode != InputMode::Delegated {
             if let Some(reason) =
@@ -173,7 +175,10 @@ pub(super) fn type_versioned(
         if let Some(reason) = block() {
             return Err(TypeError::Guarded(reason));
         }
-        if let Err(error) = write(actor, bytes, turn.as_ref()) {
+        // macOS의 PTY는 읽지 않은 입력을 1 KiB쯤만 받아, 앱이 잠깐 바쁘면 긴 글의 쓰기가 도중에
+        // 막힌다. 이미 큐에 넣은 쓰기의 결과를 본문 예산까지 기다린다 — 다시 보내지 않는다.
+        let window = WRITE_TIMEOUT.max(patient_until.saturating_duration_since(Instant::now()));
+        if let Err(error) = write(actor, bytes, turn.as_ref(), window) {
             if error == TypeError::Unconfirmed {
                 // 대기 중인 쓰기가 뒤늦게 도착해도 다음 자동 입력과 섞이지 않게 한다.
                 super::note_left_unsent(session_id);
@@ -206,17 +211,29 @@ pub(super) fn type_versioned(
         let mut lost_owner = false;
         // 재시도 예산은 본문 전체에 한 번뿐이다 — 청크마다 새로 주지 않는다.
         let mut retry_budget = CHUNK_RETRY_BUDGET;
+        let mut begun = false;
         // 마지막 청크를 쓰기 직전의 시각 — Enter 대기 판정은 이 뒤의 출력만 인정한다.
         let mut last_write_at = typed_at;
         let mut now = || state.now_ms();
         let stopped = write_chunks(&body, |chunk| {
-            let result = write_when_not_blocked(
-                chunk,
-                &mut write_allowed,
-                &mut retry_budget,
-                &mut now,
-                &mut last_write_at,
-            );
+            let result = loop {
+                let result = write_when_not_blocked(
+                    chunk,
+                    &mut write_allowed,
+                    &mut retry_budget,
+                    &mut now,
+                    &mut last_write_at,
+                );
+                // 앞 청크를 CLI가 읽는 사이에도 쓰기 앞 검사가 막는다. 아무것도 쓰지 않은 거절이므로
+                // 같은 예산 안에서 검사부터 다시 한다 — 바로 멈추면 글이 반쯤 남는다.
+                let unread = result == Err(TypeError::Guarded(super::CLI_NOT_READING));
+                if !(begun && unread && retry_budget >= POLL) {
+                    break result;
+                }
+                std::thread::sleep(POLL);
+                retry_budget = retry_budget.saturating_sub(POLL);
+            };
+            begun = true;
             paste_open |= matches!(result, Ok(()) | Err(TypeError::Unconfirmed));
             lost_owner |= matches!(result, Err(TypeError::Guarded(super::AI_OWNER_CHANGED)));
             result
@@ -264,8 +281,40 @@ pub(super) fn type_versioned(
             return Err(error);
         }
     }
-    super::note_delivered(attempt_ms, session_id, submit, super::Typed::of(text));
+    let typed = super::Typed::of(text);
+    super::note_delivered(attempt_ms, state.now_ms(), session_id, submit, typed);
     Ok(())
+}
+
+/// 쓰는 동안 그 줄을 차지한다 — 어디서 멈춰도 놓으면 풀린다.
+pub(super) struct Writing<'a>(&'a SessionId, u64);
+
+impl<'a> Writing<'a> {
+    pub(super) fn begin(session_id: &'a SessionId, attempt_ms: u64) -> Self {
+        if let Some(watch) = super::watches()
+            .as_mut()
+            .and_then(|map| map.get_mut(session_id))
+        {
+            // 그새 다른 쓰기가 차례를 잡았으면 그 표시를 건드리지 않는다.
+            if watch.last_injected_ms == Some(attempt_ms) {
+                watch.writing = Some(attempt_ms);
+            }
+        }
+        Writing(session_id, attempt_ms)
+    }
+}
+
+impl Drop for Writing<'_> {
+    fn drop(&mut self) {
+        if let Some(watch) = super::watches()
+            .as_mut()
+            .and_then(|map| map.get_mut(self.0))
+        {
+            if watch.writing == Some(self.1) {
+                watch.writing = None;
+            }
+        }
+    }
 }
 
 /// 제어 문자는 셸의 편집 키나 괄호 붙여넣기 종료로 해석될 수 있다.
@@ -450,6 +499,7 @@ fn write(
     actor: &SessionActorHandle,
     data: &[u8],
     turn: Option<&super::AiTurn>,
+    window: Duration,
 ) -> Result<(), TypeError> {
     let input_id = format!(
         "inject-{}-{}",
@@ -466,7 +516,7 @@ fn write(
                 &input_id,
                 data,
                 turn.revision,
-                WRITE_TIMEOUT,
+                window,
                 (owner, request),
                 move |pid, written| {
                     // 첫 바이트가 들어간 뒤에는 같은 붙여넣기의 에코도 새 출력이다.
@@ -475,7 +525,7 @@ fn write(
                 },
             )
         }
-        None => actor.write_input_await(&input_id, data, WRITE_TIMEOUT),
+        None => actor.write_input_await(&input_id, data, window),
     }
     .map_err(|error| match error {
         ActorError::Refused(term_pty::input::GuardRefusal::NotAllowed)

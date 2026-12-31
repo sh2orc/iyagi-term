@@ -17,6 +17,8 @@ import { roomIndex, roomZoneKey, MissionMap, missionMapLayout, type MissionMapVi
 import { useMapSelection } from "./useMapSelection";
 import { GroupSelection, type GroupBoardDraft, type GroupSelectionDraft } from "./MissionGroups";
 import { FleetBatchButton } from "./FleetBatchButton";
+import { FleetControlButton, isEndAction, type FleetControlAction } from "./FleetControlButton";
+import { FleetInspectorControls, type FleetControlNote } from "./FleetInspectorControls";
 import { FleetReplyShortcuts } from "./FleetDecisionReview";
 import { FleetOutputToggle } from "./FleetOutputToggle";
 import { FleetTargetPreview } from "./FleetTargetPreview";
@@ -28,6 +30,7 @@ import { FleetProgressContext, useFleetProgressSource, useFleetWindow } from "./
 import { FleetMeter, navigateProgress, progressKeys, ProgressNotice, subscribeFleetMinute, useFleetStatus } from "./FleetProgress";
 import { formatElapsedTime } from "./viewUtils";
 import "./missionDashboard.css";
+import "./fleetRoomNarrow.css";
 
 type Bindings = ReadonlyMap<string, string> | null;
 interface Props {
@@ -42,6 +45,7 @@ interface Props {
   view: MissionMapView;
   onViewChange: (view: MissionMapView) => void;
   missions: Mission[];
+  countUnknown: boolean;
   listedMissions: ReadonlyMap<string, Mission>;
   cliByBinding: Bindings;
   groups: MissionGroup[];
@@ -54,6 +58,7 @@ interface Props {
   onDecision?: (mission: Mission, decisionId: string) => void;
   onRepair?: (mission: Mission, taskId: string) => void;
   onModelChoice?: (mission: Mission, target: ModelChoiceTarget) => void;
+  onResult: (mission: Mission) => void;
   onOffice: (mission: Mission) => void;
   selected: Mission | null;
   pendingInspectionId?: string | null;
@@ -63,8 +68,9 @@ interface Props {
   onPinsChange: (ids: string[], pinned: boolean) => void;
   targetsCurrent: (targets: readonly Mission[]) => boolean;
   disabled: boolean;
-  getControlTargets: (missions: Mission[], action: "pause" | "resume") => { targets: Mission[]; description?: string };
-  onControl: (targets: Mission[], action: "pause" | "resume") => boolean;
+  getControlTargets: (missions: Mission[], action: FleetControlAction) => { hasEligible: boolean; targets: Mission[]; description?: string };
+  controlNote?: FleetControlNote;
+  onControl: (targets: Mission[], action: FleetControlAction) => boolean;
   onControlChanged: () => void;
 }
 
@@ -254,12 +260,13 @@ const MissionCards = memo(function MissionCards({ missions, cliByBinding, select
   const allChosen = !!chosen?.length && chosen.length === visible.length;
   const onVisibleChanged = () => setSelection(before => before && { ...before, visibleChanged: true });
   const controls = useMemo(() => !grouping && chosen && visible.length > 0
-    ? (["pause", "resume"] as const).map(action => ({ action, ...getControlTargets(chosen, action) }))
+    ? (["pause", "resume", "cancel", "archive"] as const).map(action => ({ action, ...getControlTargets(chosen, action) }))
     : [], [chosen, grouping, visible.length, getControlTargets]);
   // 실행 중인 요청 등으로 제외된 카드는 강조하지 않도록 버튼과 같은 대상 목록을 쓴다.
   const controlById = useMemo(() => {
     const actions = new Map<string, "pause" | "resume">();
     for (const { action, targets } of controls) {
+      if (isEndAction(action)) continue; // 대상은 확인창에서 이름으로 보여 준다.
       for (const target of targets) actions.set(target.id, action);
     }
     return actions;
@@ -312,7 +319,7 @@ const MissionCards = memo(function MissionCards({ missions, cliByBinding, select
   // 방향키 이동과 선택 변경은 버튼 상태만 바꾼다. 작업 정보와 진행률은 표시 데이터가 바뀔 때 갱신한다.
   const crewPrefix = useId() + "-crew-";
   const cards = useMemo(() => visible.map(m => {
-    const { attention, state, awaitingOnly, row, check, note, auto, fraction, cli, activity, path, repoLabel } = status(m);
+    const { attention, state, awaitingOnly, row, check, note, nextStep, auto, fraction, cli, activity, path, repoLabel } = status(m);
     const title = m.title || fallbackTitle;
     const titleId = titleIds.get(m.id);
     const showFullId = titleId === m.id && m.id.length > 6;
@@ -330,11 +337,12 @@ const MissionCards = memo(function MissionCards({ missions, cliByBinding, select
         </span>)}
     </span>;
     const hint = [pinned && t("missions.fleet.pinned"), title, group, path, state, phase, roles,
-      cli, activity?.label, fraction, note, m.id].filter(Boolean).join(" · ");
+      cli, activity?.label, nextStep?.label, fraction, note, m.id].filter(Boolean).join(" · ");
     const content = <>
       <strong dir="auto">{pinned && "★ "}{title}</strong>
       {showFullId && <small className="muted" dir="ltr">{m.id}</small>}
       {activity?.content}
+      {nextStep?.content}
       {note && <span className="fleet-note" data-auto={auto || undefined}>{note}</span>}
       <FleetMeter row={row} />
       <span className="fleet-card-meta"><span dir="auto" className={group || repoLabel === path ? "fleet-location" : undefined}>
@@ -504,11 +512,14 @@ const MissionCards = memo(function MissionCards({ missions, cliByBinding, select
             ? t("missions.fleet.pinRemaining", { count: unpinned.length }) : t("missions.fleet.pinSelected")}
         </FleetBatchButton>}
         {controls.map(({ action, targets, description }) => {
-          return <FleetBatchButton key={action} targets={targets} onTargetsChanged={onControlChanged}
+          return <FleetControlButton key={action} action={action} targets={targets} onTargetsChanged={onControlChanged}
             data-selected-action={action} disabled={disabled || !targets.length}
-            title={description} aria-description={noticeId && description ? `${selectionMessage} · ${description}` : description} onClick={() => {
-              if (pendingSelection.current) return onControlChanged();
-              if (!onControl(targets, action)) return;
+            title={description} aria-description={noticeId && description ? `${selectionMessage} · ${description}` : description} onSend={targets => {
+              if (pendingSelection.current) {
+                onControlChanged();
+                return false;
+              }
+              if (!onControl(targets, action)) return false;
               selectButton.current?.focus();
               // 요청 당시의 대상만 선택에서 뺀다. 응답을 기다리는 동안 바꾼 선택은 건드리지 않는다.
               if (targets.length === chosen.length) setSelection(null);
@@ -517,7 +528,8 @@ const MissionCards = memo(function MissionCards({ missions, cliByBinding, select
                 for (const target of targets) remaining.delete(target.id);
                 setSelection({ ids: remaining, removed: 0, keptAfterControl: true });
               }
-            }}>{t("missions.control." + action)} · {targets.length}</FleetBatchButton>;
+              return true;
+            }}>{t("missions.control." + action)} · {targets.length}</FleetControlButton>;
         })}
         {!grouping && visible.length > 0 && <button type="button" ref={previewButton} id={previewId + "-toggle"}
           data-preview-targets disabled={!chosen.length} aria-expanded={previewOpen}
@@ -574,8 +586,8 @@ const MissionCards = memo(function MissionCards({ missions, cliByBinding, select
 });
 
 export const MissionDashboard = memo(function MissionDashboard({
-  missions, listedMissions, selected, onSelect, cliByBinding, onOpen, onDecision, onRepair, onModelChoice, onOffice, onCreate, filtered, refreshKey, groups, groupNames, roomSearch, roomRosterOrder,
-  pins, onPinsChange, targetsCurrent, disabled, getControlTargets, onControl, onControlChanged, view, onViewChange, detailId, inspectorOnly, saveViewDraft, cancelCardStep,
+  missions, countUnknown, listedMissions, selected, onSelect, cliByBinding, onOpen, onDecision, onRepair, onModelChoice, onResult, onOffice, onCreate, filtered, refreshKey, groups, groupNames, roomSearch, roomRosterOrder,
+  pins, onPinsChange, targetsCurrent, disabled, getControlTargets, controlNote, onControl, onControlChanged, view, onViewChange, detailId, inspectorOnly, saveViewDraft, cancelCardStep,
   onSelectionModeChange, initialDraft, readDashboard, pendingInspectionId, continuation,
 }: Props) {
   const { t } = useI18n();
@@ -801,6 +813,8 @@ export const MissionDashboard = memo(function MissionDashboard({
     focusedNavigation.current = null;
     if (document.activeElement === document.body) panel.current?.focus({ preventScroll: true });
   }, [selectedId, ordered.length]);
+  // 확정을 기다리거나 확정한 작업은 결과를 보려고 연다. 팀 관제를 거치지 않고 바로 간다.
+  const hasResult = selected && (fleetAttention(selected) === "acceptance" || selected.state === "completed");
   const inspector = selected && (
     <aside ref={panel} id={detailId} className="fleet-inspector" tabIndex={-1}
       aria-label={selected.title || fallbackTitle} aria-describedby={detailId + "-context"}
@@ -859,7 +873,10 @@ export const MissionDashboard = memo(function MissionDashboard({
         <span className="muted" id={detailId + "-context"} dir="auto">{context(selected)}</span>
       </div>
       <div className="fleet-inspector-actions">
-        <FleetBatchButton className="primary" title={t("missions.fleet.boardHint")} aria-describedby={detailId + "-board"} {...guardDestination(selected)} onClick={() => onOpen(selected)}>
+        {hasResult && <FleetBatchButton className="primary" data-open-result {...guardDestination(selected)} onClick={() => onResult(selected)}>
+          {t("missions.fleet.openResult")} →
+        </FleetBatchButton>}
+        <FleetBatchButton className={hasResult ? undefined : "primary"} title={t("missions.fleet.boardHint")} aria-describedby={detailId + "-board"} {...guardDestination(selected)} onClick={() => onOpen(selected)}>
           {t("missions.workspace.board")} →
         </FleetBatchButton>
         <FleetBatchButton title={t("missions.fleet.officeHint")} aria-describedby={detailId + "-office"} {...guardDestination(selected)} onClick={() => onOffice(selected)}>
@@ -868,6 +885,8 @@ export const MissionDashboard = memo(function MissionDashboard({
         <small hidden id={detailId + "-board"}>{t("missions.fleet.boardHint")}</small>
         <small hidden id={detailId + "-office"}>{t("missions.fleet.officeHint")}</small>
       </div>
+      <FleetInspectorControls mission={selected} disabled={disabled} note={controlNote} getControlTargets={getControlTargets}
+        onControl={onControl} onControlChanged={onControlChanged} focusPanel={() => panel.current?.focus({ preventScroll: true })} />
       <div className="mission-fleet-toolbar fleet-inspector-options">
         <span>{t("missions.fleet.duration")} · {formatElapsedTime(selected.active_time_ms)}</span>
         <FleetOutputToggle />
@@ -904,7 +923,7 @@ export const MissionDashboard = memo(function MissionDashboard({
         primaryClis={primaryCliNames(selected, cliByBinding)} showOutput={showOutput} />
     </aside>
   );
-  const map = <MissionMap missions={prioritized} pins={pins} cliByBinding={cliByBinding} filtered={filtered} inspectedId={selectedId}
+  const map = <MissionMap missions={prioritized} countUnknown={countUnknown} pins={pins} cliByBinding={cliByBinding} filtered={filtered} inspectedId={selectedId}
     laneLayout={laneLayout} groupClusters={groupClusters}
     view={view} onViewChange={onViewChange} onCreate={onCreate} onOpen={inspect}
     replyShortcuts={onDecision && <FleetReplyShortcuts missions={mapMissions} selectedId={selectedId} resume={(mission, reply) => {

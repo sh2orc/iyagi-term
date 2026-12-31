@@ -37,7 +37,7 @@ use term_storage::mission::types::{
 use term_storage::Storage;
 
 use super::artifacts::ArtifactStore;
-use super::snapshot::SnapshotCache;
+use super::snapshot::{encoded_len, record_part, SnapshotCache, MAX_RECORD_BYTES};
 
 /// One dispatched mission RPC: the result value plus the post-commit hint.
 pub struct Handled {
@@ -45,6 +45,15 @@ pub struct Handled {
     /// `(mission_id, latest_seq)` to broadcast as `mission.changed`.
     pub notify: Option<(Id, u64)>,
 }
+
+/// Tasks in one `mission.list` response, below `rpc::MAX_FRAME_BYTES` with room for the envelope.
+const LIST_BUDGET_BYTES: usize = 48 * 1024;
+
+/// Largest task at creation (defaults.json `snapshot_entity_max_bytes`) and after a policy or
+/// repository change. A record over one frame could never be read back, and would hide every
+/// other task in the list; the room in between is for what a start or a team change adds.
+const MAX_CREATED_BYTES: usize = 48 * 1024;
+pub(super) const MAX_CHANGED_BYTES: usize = 60 * 1024;
 
 impl From<Value> for Handled {
     fn from(result: Value) -> Self {
@@ -113,6 +122,7 @@ pub struct MissionService {
     /// tests so no suite spawns a CLI).
     model_lister: Box<super::binding_evidence::ModelLister>,
     pub(super) timing: std::sync::Mutex<super::timing::MissionClocks>,
+    pub(super) saves: super::save_queue::SaveQueue,
     pub(super) monotonic: Box<dyn Fn() -> std::time::Instant + Send + Sync>,
     pub(super) wall_millis: Box<dyn Fn() -> u64 + Send + Sync>,
     pub(super) activity_guard: std::sync::Mutex<()>,
@@ -120,6 +130,7 @@ pub struct MissionService {
     repository_guard: std::sync::Mutex<()>,
     pub(super) storage: Arc<Storage>,
     pub(super) dispatch_guard: std::sync::Mutex<()>,
+    shutdown: Option<tokio::sync::watch::Receiver<bool>>,
     pub(super) dispatch_cursor: std::sync::atomic::AtomicUsize,
     /// Idle-backoff hints for the actor loop (actor.rs `IdleBackoff`): bumped after every RPC
     /// and every meaningful commit, plus what the last dispatch pass saw.
@@ -165,6 +176,7 @@ impl MissionService {
             detection_env: Box::new(crate::agent_runtime::detection::DetectionEnv::current),
             model_lister: Box::new(super::binding_evidence::list_models),
             timing: std::sync::Mutex::new(Default::default()),
+            saves: Default::default(),
             monotonic: Box::new(std::time::Instant::now),
             wall_millis: Box::new(crate::agent_runtime::rate_limits::unix_millis),
             activity_guard: std::sync::Mutex::new(()),
@@ -172,6 +184,7 @@ impl MissionService {
             repository_guard: std::sync::Mutex::new(()),
             storage,
             dispatch_guard: std::sync::Mutex::new(()),
+            shutdown: None,
             dispatch_cursor: std::sync::atomic::AtomicUsize::new(0),
             idle: Default::default(),
             host_wait: Default::default(),
@@ -185,6 +198,36 @@ impl MissionService {
             now: Box::new(term_storage::time::now_iso8601),
             strict_transitions: true,
         }
+    }
+
+    pub fn with_shutdown(mut self, shutdown: tokio::sync::watch::Receiver<bool>) -> Self {
+        self.shutdown = Some(shutdown);
+        self
+    }
+
+    /// Recheck at launch boundaries. A single actor pass can span host
+    /// admission, worktree creation and prompt assembly during shutdown.
+    pub(super) fn shutting_down(&self) -> bool {
+        self.shutdown.as_ref().is_some_and(|stop| *stop.borrow())
+    }
+
+    /// A committed claim can outlive dispatch by one preflight. Only allow
+    /// the bounded pre-submission retry if unsent recovery is enabled.
+    pub(super) fn check_launch(&self, mission_id: &Id) -> Result<(), MissionRpcError> {
+        if !self.shutting_down() {
+            return Ok(());
+        }
+        let automatic = self
+            .read_mission(mission_id)
+            .is_ok_and(|mission| mission.policy.allow_recovery_of_unsent);
+        Err(MissionRpcError::new(
+            if automatic {
+                MissionErrorCode::ProviderUnavailable
+            } else {
+                MissionErrorCode::InvalidState
+            },
+            "daemon stopped before launch; no request was submitted",
+        ))
     }
 
     /// The daemon logs an edge outside `states.json` and commits it anyway:
@@ -319,7 +362,10 @@ impl MissionService {
         // and only fill this connection's snapshot cache, so they can give the actor no work.
         if !matches!(
             method,
-            methods::MISSION_LIST | methods::MISSION_PROGRESS | methods::MISSION_SNAPSHOT
+            methods::MISSION_LIST
+                | methods::MISSION_PROGRESS
+                | methods::MISSION_SNAPSHOT
+                | methods::MISSION_RUN_SAVE_STATUS
         ) {
             self.idle.wake();
         }
@@ -443,6 +489,8 @@ impl MissionService {
             methods::MISSION_PLAN_APPLY => self.plan_apply(params),
             methods::REPOSITORY_INSPECT => self.repository_inspect(params),
             methods::MISSION_ACTIVITY => self.mission_activity(params),
+            methods::MISSION_RUN_SAVE_STATUS => self.saves.status(params, false),
+            methods::MISSION_RUN_RETRY_SAVE => self.saves.status(params, true),
             methods::MISSION_POLICY_UPDATE => self.policy_update(params),
             methods::MISSION_FINDING_RESOLVE => self.finding_resolve(params),
             methods::MISSION_RUN_ATTEST_EXITED => self.run_attest_exited(params),
@@ -601,6 +649,7 @@ impl MissionService {
         validate_policy(&params.policy, &self.ceiling)?;
         validate_role_bindings(&params.role_bindings, &params.policy)?;
         validate_artifact_ref(&params.goal_ref)?;
+        Self::check_record_size(&params, MAX_CREATED_BYTES)?;
 
         // Preserve draft creation for accessible directories, but normalize
         // valid Git input to its worktree root (including subdirectory input).
@@ -678,6 +727,7 @@ impl MissionService {
             created_at: self.now(),
             updated_at: self.now(),
             archived_at: None,
+            content_pinned_at: None,
             accepted_at: None,
             failure_code: None,
             follow_up_of: params.follow_up_of.clone(),
@@ -706,6 +756,21 @@ impl MissionService {
             );
         }
         Ok(Self::mutation_handled(&applied))
+    }
+
+    /// Refuses a task too large to read back instead of cutting it (01 §3).
+    pub(super) fn check_record_size(
+        task: &impl serde::Serialize,
+        limit: usize,
+    ) -> Result<(), MissionRpcError> {
+        let bytes = serde_json::to_vec(task).map_or(0, |json| json.len());
+        if bytes > limit {
+            return Err(MissionRpcError::new(
+                MissionErrorCode::ContextTooLarge,
+                format!("task record of {bytes} bytes exceeds {limit}"),
+            ));
+        }
+        Ok(())
     }
 
     /// Base for a new mission: the accepted commit of a follow-up, the user's
@@ -1024,21 +1089,57 @@ impl MissionService {
             .map(SnapshotCursor::decode_repository)
             .transpose()?;
         let cursor = match cursor {
-            Some(parts) => Some(MissionListCursor {
-                updated_at: parts.0,
-                id: Id::parse(&parts.1).map_err(|e| {
-                    MissionRpcError::new(
-                        MissionErrorCode::CursorExpired,
-                        format!("list cursor: {e}"),
-                    )
-                })?,
-            }),
+            Some((updated_at, rest)) => {
+                let (id, read) = rest
+                    .split_once('\t')
+                    .map_or((rest.as_str(), None), |(id, read)| (id, Some(read)));
+                let cursor = MissionListCursor {
+                    updated_at,
+                    id: Id::parse(id).map_err(|e| {
+                        MissionRpcError::new(
+                            MissionErrorCode::CursorExpired,
+                            format!("list cursor: {e}"),
+                        )
+                    })?,
+                };
+                if let Some(read) = read {
+                    return Self::mission_list_part(&self.read_mission(&cursor.id)?, &cursor, read);
+                }
+                Some(cursor)
+            }
             None => None,
         };
-        let (missions, next) = self
+        let (mut missions, mut next) = self
             .storage
             .mission_list(cursor, params.limit, params.archived)
             .map_err(Self::store_error)?;
+        if let Some(first) = missions
+            .first()
+            .filter(|first| encoded_len(first) > MAX_RECORD_BYTES)
+        {
+            let position = MissionListCursor {
+                updated_at: first.updated_at.clone(),
+                id: first.id.clone(),
+            };
+            return Self::mission_list_part(first, &position, "");
+        }
+        // One response must fit one frame. The caller reads the rest from the last task kept.
+        let mut bytes = 0;
+        let fits = missions
+            .iter()
+            .take_while(|mission| {
+                bytes += serde_json::to_vec(mission).map_or(0, |json| json.len() + 1);
+                bytes <= LIST_BUDGET_BYTES
+            })
+            .count()
+            .max(1);
+        if fits < missions.len() {
+            missions.truncate(fits);
+            next = missions.last().map(|mission| MissionListCursor {
+                updated_at: mission.updated_at.clone(),
+                id: mission.id.clone(),
+            });
+        }
         let next_cursor =
             next.map(|cursor| SnapshotCursor(cursor.updated_at, cursor.id.to_string()).encode());
         let result = MissionListResult {
@@ -1046,6 +1147,36 @@ impl MissionService {
             next_cursor,
         };
         Ok(serde_json::to_value(&result).unwrap_or(Value::Null).into())
+    }
+
+    /// One piece of a task over one frame. `position` is the task's place in this listing and
+    /// `read` the `revision\toffset` reached so far. A task that changed in between starts over,
+    /// so pieces of two revisions are never joined, and the listing goes on from the same place.
+    fn mission_list_part(
+        mission: &Mission,
+        position: &MissionListCursor,
+        read: &str,
+    ) -> Result<Handled, MissionRpcError> {
+        let revision = mission.revision.get();
+        let offset = read
+            .split_once('\t')
+            .filter(|(read, _)| *read == revision.to_string())
+            .and_then(|(_, offset)| offset.parse().ok())
+            .unwrap_or(0);
+        let cursor = |rest: String| {
+            SnapshotCursor(
+                position.updated_at.clone(),
+                format!("{}{rest}", position.id),
+            )
+            .encode()
+        };
+        let part = record_part(
+            mission,
+            offset,
+            |end| cursor(format!("\t{revision}\t{end}")),
+            Some(cursor(String::new())),
+        )?;
+        Ok(part.into())
     }
 
     fn mission_progress(&self, params: &Value) -> Result<Handled, MissionRpcError> {
@@ -1071,8 +1202,7 @@ impl MissionService {
         params: &Value,
     ) -> Result<Handled, MissionRpcError> {
         let params: MissionSnapshotParams = Self::parse(params)?;
-        let page = self.snapshots.page(&self.storage, conn, &params)?;
-        Ok(serde_json::to_value(&page).unwrap_or(Value::Null).into())
+        Ok(self.snapshots.page(&self.storage, conn, &params)?.into())
     }
 
     fn mission_events(&self, params: &Value) -> Result<Handled, MissionRpcError> {
@@ -1117,6 +1247,12 @@ impl MissionService {
             MissionControlAction::Archive | MissionControlAction::Unarchive
         ) {
             return self.archive(&params, mission, params.action);
+        }
+        if matches!(
+            params.action,
+            MissionControlAction::Pin | MissionControlAction::Unpin
+        ) {
+            return self.pin_content(params, mission);
         }
         use term_core::mission::reducer::{
             apply_control, ControlError, MissionAction, MissionRules,
@@ -1405,7 +1541,9 @@ impl MissionService {
                 .iter()
                 .filter(|run| run.holds_execution_slot())
             {
-                let (next, intent) = super::outbox::prepare_cancel(run, &now);
+                let (next, released, intent) =
+                    super::outbox::prepare_cancel(run, &snapshot.workspaces, &now);
+                upserts.extend(released);
                 stopping |= next.holds_execution_slot();
                 outbox.extend(intent);
                 upserts.push(Entity::Run(Box::new(next)));
@@ -1714,7 +1852,13 @@ impl MissionService {
         for value in values {
             bindings.push(self.observed_binding(&value)?);
         }
-        let result = BindingListResult { bindings };
+        // Settings and every model picker need the list itself, so a usage read
+        // that fails only leaves the usage out.
+        let usage = self
+            .binding_usage(&bindings)
+            .inspect_err(|error| tracing::warn!(%error, "binding.list answered without usage"))
+            .ok();
+        let result = BindingListResult { bindings, usage };
         Ok(serde_json::to_value(&result).unwrap_or(Value::Null).into())
     }
 
@@ -1875,7 +2019,15 @@ impl MissionService {
         let installation = if binding.runtime == RuntimeKind::Fake {
             InstallationStatus::Verified
         } else {
-            let observation = (self.installation_probe)(&binding.program, binding.runtime, None);
+            // An asdf shim is checked, and from here on started, as the install behind it.
+            let installed = crate::agent_runtime::detection::installed_program(&binding.program);
+            let observation = match installed {
+                Some(program) => {
+                    binding.program = program;
+                    (self.installation_probe)(&binding.program, binding.runtime, None)
+                }
+                None => Err(crate::agent_runtime::installation::ProbeFailure::NotFound),
+            };
             binding.runtime_version = observation.as_ref().ok().map(|o| o.version.clone());
             executable = observation.as_ref().ok().and_then(|o| o.executable.clone());
             // 11 §7: a verified installation is also measured here. The
@@ -2474,6 +2626,8 @@ pub fn is_mission_method(method: &str) -> bool {
             | methods::MISSION_DECISION_ANSWER
             | methods::MISSION_REQUEST_GET
             | methods::MISSION_ACTIVITY
+            | methods::MISSION_RUN_SAVE_STATUS
+            | methods::MISSION_RUN_RETRY_SAVE
             | methods::BINDING_LIST
             | methods::BINDING_SAVE
             | methods::BINDING_PROBE

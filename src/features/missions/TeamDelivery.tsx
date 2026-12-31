@@ -176,12 +176,13 @@ function InstructionText({ message, showOutput }: { message: Message; showOutput
       event.currentTarget.parentElement?.focus({ preventScroll: true });
       setReveal(true);
     }}>{t("missions.messageRecovery.original")}</button>;
-  if (body.error) return <button type="button" onClick={event => {
+  if (body.error && !body.expired) return <button type="button" onClick={event => {
     event.currentTarget.parentElement?.focus({ preventScroll: true });
     setRetry(n => n + 1);
   }}>
     {t("missions.lead.bodyError")} {t("missions.result.refresh")}</button>;
-  return <p dir="auto" className="receipt-text" tabIndex={0}>{body.text ?? t("missions.list.loading")}</p>;
+  return <p dir="auto" className="receipt-text" tabIndex={0}>{body.expired ? t("missions.error.code.contentExpired")
+    : body.text ?? t("missions.list.loading")}</p>;
 }
 
 // 여러 번 다시 보냈더라도 마지막 후속 지시의 상태만 안내한다. 원문은 선택할 때까지 읽지 않는다.
@@ -255,9 +256,10 @@ export function TeamDeliveryReview({ mission, names, issues, replacements, id, s
         data-chat-locate={"review-" + id} onClick={() => focusTask(taskId, "review-" + id)}>
         {t("missions.talk.locate", { name: recipient(current) })} ↗
       </button>}
-      {body.error ? <button type="button" disabled={sendBlocked} onClick={() => setRetry(n => n + 1)}>
+      {body.error && !body.expired ? <button type="button" disabled={sendBlocked} onClick={() => setRetry(n => n + 1)}>
         {t("missions.lead.bodyError")} {t("missions.result.refresh")}</button>
-        : <p className="team-original" dir="auto" tabIndex={0}>{body.text ?? t("missions.list.loading")}</p>}
+        : <p className="team-original" dir="auto" tabIndex={0}>{body.expired ? t("missions.error.code.contentExpired")
+          : body.text ?? t("missions.list.loading")}</p>}
       <MessageRecovery key={current.id} mission={mission} message={current} text={body.text}
         comparing={!!taskId && taskId === comparingTaskId}
         recipientLabel={recipient(current)} bodyError={body.error} sendGuard={sendGuard} sendBlocked={sendBlocked} />

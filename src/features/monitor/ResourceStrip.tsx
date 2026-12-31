@@ -60,7 +60,7 @@ function workloadSummary(workloads: readonly WorkloadSummary[]): WorkloadCounts 
   return summary;
 }
 
-export const ResourceStrip = memo(function ResourceStrip(): JSX.Element {
+export const ResourceStrip = memo(function ResourceStrip({ projectIssue }: { projectIssue?: boolean }): JSX.Element {
   const { t } = useI18n();
   const host = useWorkbenchStore((s) => s.host);
   const journalMount = useWorkbenchStore((s) => s.journalDiskMount);
@@ -119,6 +119,14 @@ export const ResourceStrip = memo(function ResourceStrip(): JSX.Element {
 
   return (
     <footer className="resource-strip" style={{ height: RESOURCE_STRIP_PX }} role="contentinfo">
+      {projectIssue && <button type="button" className="strip-project-warning"
+        aria-haspopup="dialog" title={t("project.failed")}
+        onClick={event => {
+          event.currentTarget.focus({ preventScroll: true });
+          useWorkbenchStore.getState().openModal({ kind: "projects" });
+        }}>
+        {t("project.syncFailed")}
+      </button>}
       <button
         ref={graphButton}
         type="button"

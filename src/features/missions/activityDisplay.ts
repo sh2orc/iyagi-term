@@ -15,6 +15,7 @@ const teamNotePrefix = /^TEAM_NOTE [\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[\da-f]{4}-
 interface ActivityLine {
   text: string;
   label?: string;
+  eventKind?: string;
   problem?: boolean;
   /** End of a problem marker in the original window, before translating or grouping lines. */
   markerEnd?: number;
@@ -101,6 +102,7 @@ export function activityWindow(text: string, t: Translate, { splitPlain = false,
     const problem = problems.has(status);
     const row = {
       label: `[${t("missions.activity." + kind)} ${t("missions.activity." + status)}]`,
+      eventKind: kind,
       text: line.slice(prefix.length),
       problem,
       markerEnd: problem ? lineStart(i) + prefix.length : undefined,

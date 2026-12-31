@@ -34,7 +34,7 @@ afterEach(() => {
 describe("requestCloseTab", () => {
   it("실행 중인 작업 탭을 닫으면 숨기고, 계속 실행되며 목록에서 다시 열 수 있다고 잠깐 알린다", () => {
     useMissionStore.setState({ missions: { "m-1": { id: "m-1", state: "running" } as Mission } });
-    const controller = { requestClosePanes: vi.fn() };
+    const controller = { requestClosePanes: vi.fn(), focusPaneTerminal: vi.fn() };
     requestCloseTab(controller, "tab-m");
     const state = useWorkbenchStore.getState();
     expect(state.tabs.map((tab) => tab.id)).toEqual(["tab-t"]);
@@ -54,7 +54,7 @@ describe("requestCloseTab", () => {
   });
 
   it("다른 안내가 그사이 떴으면 시간이 지나도 지우지 않는다", () => {
-    requestCloseTab({ requestClosePanes: vi.fn() }, "tab-m");
+    requestCloseTab({ requestClosePanes: vi.fn(), focusPaneTerminal: vi.fn() }, "tab-m");
     useWorkbenchStore.getState().setToast("더 중요한 안내");
     vi.advanceTimersByTime(10_000);
     expect(useWorkbenchStore.getState().toast).toBe("더 중요한 안내");
@@ -66,12 +66,12 @@ describe("requestCloseTab", () => {
     }
     // 일시정지한 작업 탭을 닫으면 멈춤이 풀린 것처럼 "계속 실행됩니다"가 떴다.
     useMissionStore.setState({ missions: { "m-1": { id: "m-1", state: "paused" } as Mission } });
-    requestCloseTab({ requestClosePanes: vi.fn() }, "tab-m");
+    requestCloseTab({ requestClosePanes: vi.fn(), focusPaneTerminal: vi.fn() }, "tab-m");
     expect(useWorkbenchStore.getState().toast).toBe(t("missions.tabClosed.finished"));
   });
 
   it("terminal 탭은 pane 닫기 확인으로 보내고 안내 토스트를 띄우지 않는다", () => {
-    const controller = { requestClosePanes: vi.fn() };
+    const controller = { requestClosePanes: vi.fn(), focusPaneTerminal: vi.fn() };
     requestCloseTab(controller, "tab-t");
     expect(controller.requestClosePanes).toHaveBeenCalledWith(["leaf-1"], "tab-t");
     expect(useWorkbenchStore.getState().toast).toBeNull();

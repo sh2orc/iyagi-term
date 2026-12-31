@@ -32,7 +32,8 @@ import { isAutomationDraftStale } from "../automation/draftFreshness";
 import { sessionOutputRevision } from "../terminal/activity";
 import { useAutomationStore } from "../automation/automationStore";
 import { subscribeNow } from "../terminal/lastOutput";
-import { liveTerminals, terminalLabels } from "../automation/automationForm";
+import { createQuietPanesSelector } from "../automation/quietPanes";
+import { closedTerminalName, noticeTitle, terminalNames } from "./terminalNames";
 import { RpcClientError } from "../daemon/client";
 
 const usePrePaintEffect = typeof document === "undefined" ? useEffect : useLayoutEffect;
@@ -345,12 +346,14 @@ function NotificationPanel(props: {
   ), [items]);
   const hasDraft = draftSessions.length > 0;
   const rules = useAutomationStore((s) => hasDraft ? s.rules : null);
-  const tabs = useWorkbenchStore((s) => hasDraft ? s.tabs : null);
-  const panes = useWorkbenchStore((s) => hasDraft ? s.panes : null);
-  const targetLabels = useMemo(() => tabs && panes ? terminalLabels(liveTerminals(tabs, panes).map(terminal => ({
-    ...terminal,
-    sessionId: scopedSessionKey(panes[terminal.leafId]?.hostId, terminal.sessionId),
-  }))) : null, [tabs, panes]);
+  // 터미널을 부르는 알림이 있을 때만 터미널 목록을 본다 — 스피너 프레임과 사용량 표본에는 깨지 않는다(quietPanes).
+  const naming = hasDraft || items.some(item => item.terminal !== undefined);
+  const quietPanes = useMemo(createQuietPanesSelector, []);
+  const tabs = useWorkbenchStore((s) => naming ? s.tabs : null);
+  const panes = useWorkbenchStore((s) => naming ? quietPanes(s) : null);
+  const targetLabels = useMemo(() => tabs && panes ? terminalNames(tabs, panes) : null, [tabs, panes]);
+  /** 보여 줄 제목 — 제목에 든 터미널은 지금 이름으로, 탭에서 빠졌으면 닫힘 표시로(terminalNames.ts). */
+  const titleOf = (item: NotificationItem): string => targetLabels ? noticeTitle(item, targetLabels) : item.title;
   // 공유 틱마다 날짜나 초안 대상의 출력 순번이 바뀐 경우에만 목록을 다시 그린다.
   const snapshot = () => {
     let value = new Date().toDateString();
@@ -446,10 +449,12 @@ function NotificationPanel(props: {
     return "notifications.action.copyDraft";
   };
   const draftActionLabel = (action: string, item: NotificationItem): string => {
-    const terminal = item.sessionId === null ? null : targetLabels?.get(scopedSessionKey(item.hostId, item.sessionId)) ?? item.sessionId;
+    // 제목에 터미널이 든 알림은 그 이름이 이미 지금 이름이다 — 한 번 더 읽지 않는다.
+    const key = item.terminal || item.sessionId === null ? null : scopedSessionKey(item.hostId, item.sessionId);
+    const terminal = key === null ? null : targetLabels?.get(key) ?? closedTerminalName(key) ?? item.sessionId;
     return t("automation.draft.actionFor", {
       action,
-      target: terminal === null ? item.title : `${item.title} · ${terminal}`,
+      target: terminal === null ? titleOf(item) : `${titleOf(item)} · ${terminal}`,
     });
   };
   const copyDraft = async (item: NotificationItem, row: Element | null): Promise<void> => {
@@ -562,6 +567,7 @@ function NotificationPanel(props: {
           {items.map((item, index) => {
             const isNew = !item.acknowledged || props.fresh.has(item.id);
             const hasDetail = !!item.detail?.trim();
+            const title = titleOf(item);
             const dismiss = () => {
               // 초점을 받은 뒤 새 알림이 앞에 추가됐을 수 있어 삭제 직전 위치를 쓴다.
               if (focusedRow.current?.item.id === item.id) focusedRow.current.index = index;
@@ -609,14 +615,14 @@ function NotificationPanel(props: {
                   {item.kind === "automation" && item.automationChange && ` · ${t(changeKey(item.automationChange))}`}
                 </span>
                 {/* 두 줄을 넘는 제목은 잘린다(workbench.css) — 마우스로도 전부 읽게 툴팁. 화면 낭독은 단추 내용으로 이미 전부 읽는다. */}
-                <span className="notif-title" title={item.title}>{item.title}</span>
+                <span className="notif-title" title={title}>{title}</span>
                 <NoticeTime item={item} language={language} today={today} />
               </button>
               {/* 키보드에서는 항목 어디서나 Delete를 쓸 수 있어 Tab 순서는 유지한다. */}
               <span className="notif-dismiss-slot">
                 <button type="button" className="notif-dismiss" tabIndex={-1}
-                  title={t("notifications.dismiss", { title: item.title })}
-                  aria-label={t("notifications.dismiss", { title: item.title })}
+                  title={t("notifications.dismiss", { title })}
+                  aria-label={t("notifications.dismiss", { title })}
                   onClick={dismiss}>×</button>
               </span>
               {/* quota 재개 포기(stale): pane이 살아 있을 때만 그 터미널로 데려간다 — Enter는 사람이 친다
@@ -626,7 +632,7 @@ function NotificationPanel(props: {
                   <button
                     type="button"
                     className="notif-action"
-                    aria-label={`${t("notifications.action.resume")} · ${item.title}`}
+                    aria-label={`${t("notifications.action.resume")} · ${title}`}
                     onClick={(e) => {
                       e.stopPropagation();
                       useNotificationStore.getState().acknowledge(item.id);
@@ -688,7 +694,7 @@ function NotificationPanel(props: {
                   <button
                     type="button"
                     {...detailToggleProps(item)}
-                    aria-label={t("notifications.detailsFor", { title: item.title })}
+                    aria-label={t("notifications.detailsFor", { title })}
                   >
                     {t("notifications.details")}
                   </button>

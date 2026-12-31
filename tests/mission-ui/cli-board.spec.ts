@@ -5,12 +5,12 @@ import { expect, test, type Page } from "@playwright/test";
 import type { MockDaemonClient } from "../../src/features/daemon/mockClient";
 import type { Run } from "../../src/generated/Run";
 import type { Task } from "../../src/generated/Task";
-import { expectDecisionAnswered, prepare, seedAndOpen } from "./helpers";
+import { expectDecisionAnswered, openTaskCards, prepare, seedAndOpen } from "./helpers";
 
 test("보드에서 모의 CLI 종료를 직접 확인하면 해당 카드만 새 시도 선택 대기로 바뀐다", async ({ page }) => {
   await prepare(page);
   const id = await seedAndOpen(page, { agents: 2 });
-  await page.getByTestId("toggle-board").click();
+  await openTaskCards(page);
 
   // 프로세스는 종료됐지만 데몬이 종료 코드를 받지 못한 상황을 재현한다.
   const cli = spawnSync(process.execPath, ["-e", "process.exit(17)"], { env: {}, timeout: 5000 });
@@ -65,7 +65,7 @@ test("보드에서 모의 CLI 종료를 직접 확인하면 해당 카드만 새
 test("보드에서 결정을 답변하면 해당 카드가 실행으로 복귀하고 모의 CLI 결과에 선택이 반영된다", async ({ page }) => {
   await prepare(page);
   const id = await seedAndOpen(page, { agents: 2 });
-  await page.getByTestId("toggle-board").click();
+  await openTaskCards(page);
   const decisionId = await page.evaluate(async missionId => {
     const daemon = window.__mockDaemon!;
     const client = daemon.client as MockDaemonClient;
@@ -107,7 +107,7 @@ test("보드에서 결정을 답변하면 해당 카드가 실행으로 복귀�
 test("보드의 추가 지시를 받은 작업만 모의 CLI 결과를 표시하고 완료한다", async ({ page }) => {
   await prepare(page);
   const id = await seedAndOpen(page, { agents: 2 });
-  await page.getByTestId("toggle-board").click();
+  await openTaskCards(page);
   const target = page.getByRole("article", { name: "작업 2", exact: true });
   const other = page.getByRole("article", { name: "작업 1", exact: true });
   const instruction = "결과를 날짜순으로 정렬";
@@ -161,7 +161,7 @@ async function finishWithFixture(page: Page, id: string, task: Task, run: Run, i
 async function openSequentialBatch(page: Page, secondTitle = "제외할 초안") {
   await prepare(page);
   const id = await seedAndOpen(page, { agents: 1 });
-  await page.getByTestId("toggle-board").click();
+  await openTaskCards(page);
   return page.evaluate(async ({ id, secondTitle }) => {
     const client = window.__mockDaemon!.client;
     const { entities } = await client.missionSnapshot({ mission_id: id, snapshot_id: null, cursor: null });
@@ -235,7 +235,7 @@ test("묶음 실행에서 모의 CLI 실패 후 계속하면 다음 미션만 �
   const queue = page.getByRole("region", { name: /순차 실행 대기열/ });
   await expect(queue).toContainText("미션이 실패해 순차 실행을 멈췄습니다");
   await expect(queue.getByRole("listitem")).toHaveCount(2);
-  await page.locator(".orchestration-board").getByRole("button", { name: "통합 관제" }).click();
+  await queue.getByRole("button", { name: "통합 관제" }).click();
   const batch = page.getByRole("region", { name: "초안 묶음 실행" });
   const rows = batch.getByRole("listitem");
   await expect(rows.filter({ hasText: "순서 대기" })).toHaveCount(2);
@@ -315,7 +315,7 @@ test("보드에서 순차 대기열의 한 항목을 제외하면 모의 CLI 완
 test("보드에서 중단을 확인한 작업만 모의 CLI를 종료하고 취소 상태를 표시한다", async ({ page }) => {
   await prepare(page);
   const id = await seedAndOpen(page, { agents: 2 });
-  await page.getByTestId("toggle-board").click();
+  await openTaskCards(page);
   const title = page.locator(".orchestration-title").filter({ hasText: "작업 1" });
   const other = page.locator(".orchestration-title").filter({ hasText: "작업 2" });
   const cli = spawn(process.execPath, ["-e", `
@@ -408,7 +408,7 @@ test("모의 CLI 실패 후 할 일을 취소하면 카드와 실패 건수가 �
   const before = await snapshot();
   expect(before.runs).toMatchObject([{ state: "failed" }]);
   const title = page.locator("[data-board-task] .orchestration-title");
-  const summary = page.locator(".orchestration-board > .orchestration-summary");
+  const summary = page.locator(".board-counts");
   await expect(summary).toContainText("실패 1");
   await page.getByRole("button", { name: "할 일 취소", exact: true }).click();
   const dialog = page.getByRole("alertdialog", { name: "할 일 취소 · 작업 1" });
@@ -440,7 +440,7 @@ async function failedCliFixture(page: Page, action: "retry" | "changeModel" | "r
       } }]);
     }, id);
   }
-  await page.getByTestId("toggle-board").click();
+  await openTaskCards(page);
   const card = page.locator("[data-board-task]");
   const title = card.locator(".orchestration-title");
 
@@ -510,10 +510,12 @@ async function failedCliFixture(page: Page, action: "retry" | "changeModel" | "r
       await expect(title).toHaveAccessibleDescription("실행 실패");
       await card.getByRole("button", { name: /재시도 및 복구 옵션/ }).click();
       if (action === "cancel") return id;
-      const alternative = page.getByRole("group", { name: "새 모델 선택" }).getByRole("button", { name: "대체 모델 · fixture-alt" });
+      const alternative = page.getByTestId("reassign-picker").getByRole("button", { name: /^Codex · 대체 모델 · fixture-alt/ });
       if (action === "changeModel") {
         await page.getByRole("button", { name: "모델 변경 후 재시도", exact: true }).click();
         await alternative.click();
+        await page.getByTestId("confirm-model-retry").click();
+        await expect(page.getByTestId("reassign-picker")).toHaveCount(0);
       } else {
         await page.getByTestId("task-retry").click();
       }
@@ -534,7 +536,7 @@ async function failedCliFixture(page: Page, action: "retry" | "changeModel" | "r
         await alternative.click();
         await expect.poll(() => calls.jsonValue()).toEqual(["reassign"]);
         await expect(title).toHaveAccessibleDescription(/^실행 대기(?: 계획 순서 · 1번째)?$/);
-        await expect(card).not.toContainText("fixture-alt");
+        await expect(card).toContainText("배정 모델 · Codex · openai · fixture-alt");
         await calls.dispose();
       }
     }

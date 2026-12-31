@@ -168,3 +168,21 @@ it("32 KiB 상한을 넘으면 읽지 않고 초기 초안 및 기록 없는 이
     expect(s.container.querySelector("dialog")).toBeNull();
   }
 });
+
+it("역할 지침 단추와 창 안의 닫기는 누르고 있는 Enter의 반복을 받지 않고, 새로 누른 Enter는 받는다", async () => {
+  const s = await setup();
+  // happy-dom은 keydown을 click으로 바꾸지 않아, 단추의 누름을 막았는지를 기본 동작 취소 여부로 본다.
+  const prevented = (element: Element, repeat: boolean) => {
+    const event = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true, repeat });
+    element.dispatchEvent(event);
+    return event.defaultPrevented;
+  };
+  expect(prevented(s.trigger(), true)).toBe(true);
+  expect(prevented(s.trigger(), false)).toBe(false);
+  click(s.trigger());
+  await flushAsync();
+  const close = s.container.querySelector<HTMLButtonElement>('dialog button[aria-keyshortcuts="Escape"]')!;
+  expect(prevented(close, true)).toBe(true);
+  expect(prevented(close, false)).toBe(false);
+  expect(s.container.querySelector("dialog")).not.toBeNull();
+});

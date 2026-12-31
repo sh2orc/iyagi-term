@@ -559,7 +559,7 @@ test("좁은 뷰포트로 바꿔도 프로젝트 모달과 이름 초안을 유�
 test("320px에서 한 줄에 들어가는 프로젝트 이름은 375px로 넓혀도 가로 스크롤 없이 읽을 수 있다", async ({ page }) => {
   const dialog = await projects(page, { width: 320, height: 568 });
   const name = dialog.getByLabel("프로젝트 이름");
-  await name.fill("워크스페이스-프로덕션-서버-마이그레이션-A");
+  await name.fill("워크스페이스-프로덕션-서버-이전작업");
   expect(await name.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
   expect(await dialog.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
   const create = dialog.getByRole("button", { name: "새 프로젝트 열기" });

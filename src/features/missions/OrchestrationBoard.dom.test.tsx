@@ -3,7 +3,7 @@ import { beforeEach, expect, it, vi } from "vitest";
 import type { TaskState } from "../../generated/TaskState";
 import { endTimeText } from "../automation/automationSpec";
 import { t } from "../../i18n";
-import { useWorkbenchStore } from "../../store/workbenchStore";
+import { selectActiveTab, useWorkbenchStore } from "../../store/workbenchStore";
 import { initialOfficeSelection } from "../../app/office/OfficeConversation";
 import { RpcClientError } from "../daemon/client";
 import { MissionPage } from "./MissionPage";
@@ -24,6 +24,103 @@ import { startMissionSync, syncMissionFromHint, upsertMissionSummaries, useMissi
 import { click, compatibleBinding, fakeCandidate, fakeDecision, fakeMessage, fakeMission, fakeRef, fakeRun, fakeTask, fakeVerification, flushAsync, installMockClient, pressKey, renderUi, resetAllMissionState, seedStore, setValue, uploadMockText } from "./testSupport";
 
 beforeEach(resetAllMissionState);
+
+it("한눈에 보기에서 실패 원인 좌석으로 이동하고 상세 관제의 검색 조건과 복구 요청을 유지한다", () => {
+  const mission = fakeMission();
+  const failed = fakeTask(mission.id, "failed", { ordinal: 5 });
+  const waiting = fakeTask(mission.id, "blocked", {
+    ordinal: 6, depends_on: [failed.id], blocked_code: "dependency_failed",
+  });
+  const recovery = fakeDecision(mission.id, {
+    kind: "recovery", affected_task_ids: [failed.id], options: [{ id: "stop_failed_mission", label: "중지" }],
+  });
+  const openDecision = vi.fn();
+  seedStore({ missions: [mission], tasks: [waiting, failed], decisions: [recovery] });
+  useMissionUiStore.getState().patchUi(mission.id, { boardQuery: "hidden" });
+  showMissionBoard(mission, { overview: true, focusTaskId: waiting.id });
+  const ui = renderUi(<OrchestrationBoard mission={mission} decisions={[recovery]} disconnected={false}
+    open={vi.fn()} openDecision={openDecision} openLead={vi.fn()} openTab={vi.fn()} />);
+  const selected = () => ui.container.querySelector("[data-overview-seat][aria-pressed=true]");
+  const action = () => ui.container.querySelector(".board-overview-selection button.primary");
+  try {
+    expect(ui.container.querySelector(".mission-flow, .team-talk, .board-task-list")).toBeNull();
+    expect(selected()?.getAttribute("data-overview-seat")).toBe(waiting.id);
+    expect(selected()?.getAttribute("data-tone")).toBe("waiting");
+    expect(action()?.textContent).toContain("#6");
+    click(action());
+    expect(selected()?.getAttribute("data-overview-seat")).toBe(failed.id);
+    expect(document.activeElement).toBe(selected());
+    expect(action()?.textContent).toContain(t("missions.office.retryOptions"));
+    expect(openDecision).not.toHaveBeenCalled();
+    click(action());
+    expect(openDecision).toHaveBeenCalledWith(recovery.id);
+    click(ui.container.querySelector('[data-testid="board-detailed"]'));
+    expect(ui.container.querySelector(".mission-flow")).not.toBeNull();
+    expect(ui.container.querySelector<HTMLInputElement>(".board-task-list input[type=search]")?.value).toBe("hidden");
+    click(ui.container.querySelector('[data-testid="board-overview"]'));
+    expect(selected()?.getAttribute("data-overview-seat")).toBe(failed.id);
+  } finally { ui.unmount(); }
+});
+
+it("한눈에 보기에서 확인이 필요한 좌석이 다음 페이지에 있어도 먼저 표시한다", () => {
+  const mission = fakeMission();
+  const done = Array.from({ length: 12 }, (_, ordinal) => fakeTask(mission.id, "succeeded", { ordinal }));
+  const failed = fakeTask(mission.id, "failed", { ordinal: 12 });
+  seedStore({ missions: [mission], tasks: [...done, failed] });
+  showMissionBoard(mission, { overview: true });
+  const ui = renderUi(<OrchestrationBoard mission={mission} decisions={[]} disconnected={false}
+    open={vi.fn()} openDecision={vi.fn()} openLead={vi.fn()} openTab={vi.fn()} />);
+  try {
+    expect(ui.container.querySelector("[data-overview-seat]")?.getAttribute("data-overview-seat")).toBe(failed.id);
+    click(ui.container.querySelector(".board-overview-pages button"));
+    expect(ui.container.querySelectorAll("[data-overview-seat]")).toHaveLength(12);
+    click(ui.container.querySelector('.board-overview-bar [data-tone="attention"]'));
+    expect(ui.container.querySelector("[data-overview-seat]")?.getAttribute("data-overview-seat")).toBe(failed.id);
+    expect(ui.container.querySelector(".orchestration-card")).toBeNull();
+  } finally { ui.unmount(); }
+});
+
+it("한눈에 보기의 상세 기록에 같은 좌석을 표시하고 핵심만 보면서 문제와 앞뒤 기록을 찾는다", async () => {
+  const mission = fakeMission();
+  const task = fakeTask(mission.id, "running", { ordinal: 3, role: "reviewer" });
+  const run = fakeRun(mission.id, task, "running");
+  const client = installMockClient({ resourceIntervalMs: 0 });
+  const body = await uploadMockText(client, [
+    "## 진행 상황", "[read:done] cat app.ts", "[review:approved] build",
+    "[command:failed] build · exit 1", "[files:done] ~ app.ts", "수정했습니다.",
+  ].join("\n"));
+  vi.spyOn(client, "missionActivity").mockResolvedValue({ body_ref: body, next_offset: body.bytes, complete: true });
+  const { syncMission } = useMissionStore.getState();
+  useMissionStore.setState({ syncMission: async () => undefined });
+  seedStore({ missions: [mission], tasks: [task], runs: [run] });
+  showMissionBoard(mission, { overview: true });
+  const ui = renderUi(<MissionPage missionId={mission.id} />);
+  try {
+    click(ui.container.querySelector(".board-overview-selection button:last-child"));
+    await flushAsync();
+    const record = ui.container.querySelector("[data-board-record]")!;
+    const seat = record.querySelector(".board-record-seat[data-role=reviewer]")!;
+    expect(seat.querySelector("b")?.textContent).toBe("#4");
+    const robot = seat.querySelector(".office-head use")?.getAttribute("href");
+    expect([...seat.querySelectorAll("symbol")].some(symbol => "#" + symbol.id === robot)).toBe(true);
+    const log = record.querySelector<HTMLElement>("[data-testid=activity-log]")!;
+    expect(log.textContent).toContain("cat app.ts");
+    click(record.querySelector("[data-activity-filter=highlights]"));
+    expect(log.textContent).not.toContain("cat app.ts");
+    expect(log.querySelector("[data-reading-row=heading]")?.textContent).toBe("진행 상황");
+    expect(log.querySelector("[data-event-kind=files]")?.textContent).toContain("~ app.ts");
+    pressKey(log, "F8");
+    expect(log.querySelector("[data-current-issue]")?.textContent).toContain("exit 1");
+    click(record.querySelector("[data-activity-context]"));
+    expect(log.querySelector("[data-event-kind=read]")?.classList.contains("mission-activity-context")).toBe(true);
+    click(record.querySelector(".mission-board-back"));
+    expect(document.activeElement).toBe(ui.container.querySelector(`[data-overview-seat="${task.id}"]`));
+  } finally {
+    ui.unmount();
+    useMissionStore.setState({ syncMission });
+    client.dispose();
+  }
+});
 
 it("에이전트의 기록·변경·검증에서 돌아올 때 목록 필터와 관계없이 같은 좌석으로 복귀한다", () => {
   const mission = fakeMission({ phase: "reviewing" });
@@ -253,6 +350,7 @@ it("현재 결과에서 해결되지 않은 최신 검증 실패를 열고 팀 �
   const ui = renderUi(<MissionPage missionId={mission.id} />);
   try {
     click(ui.container.querySelector('[data-testid="toggle-board"]'));
+    click(ui.container.querySelector('[data-testid="board-detailed"]'));
     const shortcut = ui.container.querySelector<HTMLButtonElement>(".mission-flow-header [data-flow-link]");
     expect(shortcut?.dataset.flowLink).toBe("verification:" + latest.id);
     click(shortcut);
@@ -1460,11 +1558,11 @@ it("팀 관제에서 직접 선택한 로봇의 대화와 오피스 복귀는 �
     expect(office()?.textContent).toBe(t("missions.office.continueInOffice") + " · #" + (task.ordinal + 1));
     expect(useMissionUiStore.getState().getUi(mission.id).officeReturn?.chat).toEqual({ taskId: task.id, runId: run.id });
     click(office());
-    expect(useWorkbenchStore.getState().modal).toMatchObject({ kind: "ai-office", missionId: mission.id, fromBoard: true });
+    expect(selectActiveTab(useWorkbenchStore.getState())).toMatchObject({ kind: "ai-office", missionId: mission.id, fromBoard: true });
     expect(fleetOfficeReturn(useWorkbenchStore.getState())).toMatchObject(scope);
     const reading = { taskId: task.id, runId: run.id, noteCursor: { id: "seen", latest: "latest" } };
     rememberOfficeChat(mission.id, reading);
-    act(() => useWorkbenchStore.getState().closeModal());
+    act(() => useWorkbenchStore.getState().setActiveTab(tabId));
     expect(missionListReturn(useWorkbenchStore.getState())?.dashboardPosition?.inspector?.chat).toEqual(reading);
     const retry = { ...task, attempt_count: task.attempt_count + 1 };
     const replacement = fakeRun(mission.id, retry, "running");
@@ -2547,6 +2645,7 @@ it("빈 보드는 초안에서 시작을 안내하고 실행 후 첫 계획이 �
   const ui = renderUi(<MissionPage missionId={mission.id} />);
   try {
     click(ui.container.querySelector('[data-testid="toggle-board"]'));
+    click(ui.container.querySelector('[data-testid="board-detailed"]'));
     const board = ui.container.querySelector(".orchestration-board")!;
     const start = ui.container.querySelector<HTMLButtonElement>('[data-testid="mission-start"]')!;
     const draftHint = t("missions.draft.empty", { start: start.textContent! });
@@ -2811,6 +2910,7 @@ it("새로고침 후 서버의 대기·실행 카드와 저장된 순차 대기�
         await act(async () => { await restoreMissionBatch(); });
         await flushAsync(4);
         click(ui.container.querySelector('[data-testid="toggle-board"]'));
+        click(ui.container.querySelector('[data-testid="board-detailed"]'));
         expect(ui.container.querySelectorAll("[data-board-task]")).toHaveLength(2);
         expect(ui.container.querySelector(`[data-lane="waiting"] [data-board-task="${waiting.id}"]`)?.textContent).toContain(waiting.title);
         expect(ui.container.querySelector(`[data-lane="running"] [data-board-task="${running.id}"]`)?.textContent).toContain("restored-model");
@@ -2975,7 +3075,7 @@ it("보드에서 마지막 대기 제외를 저장하지 못하면 미션 이름
     expect(document.activeElement).toBe(review);
     expect(localStorage.getItem(BATCH_KEY)).toBe(raw);
     click(review);
-    expect(useWorkbenchStore.getState().modal?.kind).toBe("mission-list");
+    expect(selectActiveTab(useWorkbenchStore.getState())?.kind).toBe("fleet");
     expect(control).not.toHaveBeenCalled();
   } finally {
     ui.unmount();
@@ -3036,7 +3136,7 @@ it("현재 순차 묶음의 대기 미션만 원래 실행 순서로 표시하�
     const review = ui.container.querySelector(".orchestration-queue > button")!;
     expect(review.getAttribute("aria-describedby")).toBe(alert.id);
     click(review);
-    expect(useWorkbenchStore.getState().modal?.kind).toBe("mission-list");
+    expect(selectActiveTab(useWorkbenchStore.getState())?.kind).toBe("fleet");
     expect(resume).not.toHaveBeenCalled();
     expect(batch.stopWaiting).not.toHaveBeenCalled();
     ui.rerender(board(fakeMission()));
@@ -4294,6 +4394,7 @@ it.each(["completed", "failed"] as const)("새로고침 후 %s 미션의 서버 
   try {
     await flushAsync();
     click(find("toggle-board"));
+    click(find("board-detailed"));
     const card = ui.container.querySelector(`[data-board-task="${task.id}"]`)!;
     const toggle = [...card.querySelectorAll("button")].find(b => b.textContent === t("missions.board.runResult"))!;
     expect(toggle.getAttribute("aria-label")).toBe(`${t("missions.board.runResult")} · ${task.title}`);

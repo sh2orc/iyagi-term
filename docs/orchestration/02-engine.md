@@ -121,7 +121,7 @@ tick은 기존 250ms scheduler 주기를 공유할 수 있지만 O1 ready 선택
 1. running mission 중 일시정지·전체 중단·전역 차단이 없는 것.
 2. mission 순환 round-robin. 같은 mission 안에서는 사용자가 답해 재개 가능한 작업 → 오래된 ready 순서, 동률 ordinal.
 3. dependency/decision/context/policy/binding 검증.
-4. global 8, mission `policy.max_parallel_runs`(기본 4, policy_ceiling 8까지 확대 가능 — §9), binding 2 run cap 검사. provider approval 대기 Run도 slot 사용.
+4. global 8, mission `policy.max_parallel_runs`(기본 4, policy_ceiling 8까지 확대 가능 — §9), binding 2 run cap 검사. provider approval 대기 Run도 slot 사용. 역할에 `pool_binding_ids`가 있으면 검사 전에, 자리가 찬 연결을 기다리는 미시작 할 일을 자리가 빈 pool 연결로 옮긴다. 사용자가 재배정한 할 일(`pending_binding_fingerprint`)은 옮기지 않는다.
 5. workspace writer lease 확인, OS resource admission과 원장 reservation.
 6. 동일 task live Run 없음 확인, prepared Run/outbox/start_count를 atomic 생성.
 7. actor가 durable outbox를 읽어 실행.
@@ -228,6 +228,8 @@ provider가 `blocked` 결과를 내면 Run은 succeeded, Task는 `blocked:provid
 기존 Run과 workspace를 보존한 채 Task를 blocked:transient_retry로 대기시키고, 시각이 지난 Running 미션만 Ready로 돌린다. 연결된 Exec가 있으면 같은 미션/Run의 Exited와 종료 시각을 확인해야 하며, missing/unfinished Exec에서는 자동·명시적 재시도 모두 막는다. 저장 실패 중에는 기존 상태/시각을 유지하고 새 provider를 시작하지 않는다. 일시정지·취소·재시작·모델 변경은 기다리는 시간을 없애지 않는다. 모델 변경은 다음 Run의 binding snapshot에만 반영한다. 이미 접수된 실행의 외부 영향 평가를 통한 자동 재시도는 별도 구현 범위다.
 
 AUTH/MODEL/POLICY/invalid plan/unknown outcome에는 blind retry 금지. 실패해도 독립 task는 계속된다. required task가 최종 실패하면 dependent는 blocked:dependency_failed; Lead에 허용된 repair 기회를 준 뒤 더 이상 경로가 없으면 live run 정리 후 mission failed.
+
+계획이 없으면 아무 작업도 시작할 수 없으므로 Lead의 Plan 작업에는 예외가 하나 있다(`plan_repair.rs`의 `reconcile_lead_backup`). 팀의 Lead 기본 연결이 계획을 끝내지 못하면 Recovery 결정을 만들기 전에 Lead의 `fallback_binding_ids`에서 쓸 수 있는 첫 연결로 새 Run을 한 번 시작한다. 대상은 CLI 쪽 실패(CAPABILITY/MODEL/AUTH/RATE_LIMITED/UNAVAILABLE/CONTEXT_TOO_LARGE/RESULT_INVALID/PLAN_CYCLE)이고, 같은 연결의 자동 재시도와 계획 형식 수리가 먼저다. 사용 한도에 걸렸을 때는 해제를 기다리지 않고 바로 넘긴다. 종료 확인, 허용 목록, 같은 인증 방식(구독 또는 로컬), 기능, 비용 검사는 그대로 적용한다. 네트워크를 허용한 미션에서는 요청 미전송이 확인된 실패만 넘긴다. 다른 연결이 이미 실행한 작업과 결정이 열린 작업은 넘기지 않는다. 팀 설정은 바꾸지 않으므로 다음 계획은 다시 기본 연결이 맡는다.
 
 필수 비계획 작업이 작업별 시도 한도에 도달하고 최신 Failed Run과 연결된 Exec의 종료가 확인되면 daemon은 Lead Plan을 한 번 생성한다. `Task.failure_repair_run_ids`로 정확한 실패 Run을 연결하며 이 필드는 provider가 제출할 수 없다. 원래 진단·계약·요구사항·Run/workspace를 보존해 Lead 문맥에 넣고, 계획은 실패 작업을 retire하며 그 요구사항을 모두 포함하는 required 대체 작업을 `replacement_of`로 연결해야 한다. 누락된 대체 계획은 적용하지 않고 제한된 형식 수리 조건을 검사한다. 정책·경로·모델·의존 관계 검증과 자동 계획 승인 설정은 그대로 적용한다.
 

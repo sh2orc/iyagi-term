@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use term_contracts::mission::{types::*, MissionErrorCode, MissionRpcError};
 use term_storage::mission::types::{OutboxOperation, OutboxState, OutboxUpdate};
 
-use super::{service::MissionService, workflow};
+use super::{execution::PatchCapture, service::MissionService, workflow};
 use crate::agent_runtime::{
     AdapterEvent, AgentAdapter, CancelReceipt, DeliveryReceipt, EventStream, RunProbe, RunStart,
 };
@@ -44,6 +44,7 @@ struct LiveRun {
     token: u64,
     starting: Option<std::thread::JoinHandle<Result<(), StartFailure>>>,
     activity: RunActivity,
+    capture: PatchCapture,
     /// Passes in a row whose event lost the revision race.
     conflicts: u32,
     /// Passes that asked the adapter to stop and got no confirmation.
@@ -68,6 +69,10 @@ impl LiveRun {
 /// right for one race. This many in a row is a commit that cannot win (a
 /// finished Run stayed `running` for hours that way): say so once.
 const CONFLICT_WARN_PASSES: u32 = 20;
+
+// Each worker reads Git blobs from a different leased worktree. Bound disk
+// contention even when many provider processes finish in the same tick.
+const MAX_CAPTURES: usize = 2;
 
 /// A stop is confirmed within seconds. After this many passes (a minute or
 /// more) the Run is still shown as running with nothing in the log: say so once.
@@ -153,32 +158,28 @@ impl RunActivity {
     }
 }
 
-struct VerificationWorker {
+struct CommandWorker<T> {
     mission_id: Id,
     workspace: Workspace,
     token: u64,
     cancel: Arc<AtomicBool>,
-    handle: std::thread::JoinHandle<Result<workflow::VerificationRunResult, MissionRpcError>>,
+    handle: std::thread::JoinHandle<Result<T, MissionRpcError>>,
 }
 
-struct IntegrationWorker {
-    mission_id: Id,
-    workspace: Workspace,
-    token: u64,
-    cancel: Arc<AtomicBool>,
-    handle: std::thread::JoinHandle<Result<(), MissionRpcError>>,
+fn before_submission(id: Id, token: u64, error: MissionRpcError) -> AdapterEvent {
+    AdapterEvent::FailedBeforeSubmission {
+        run_id: id,
+        fencing_token: token,
+        code: error.code,
+        message: error.message,
+        observed_at_unix_ms: crate::agent_runtime::rate_limits::unix_millis(),
+        retry_after_unix_ms: None,
+    }
 }
 
 fn deterministic_failure(id: Id, token: u64, error: MissionRpcError) -> AdapterEvent {
     if super::verification_exec::never_launched(&error) {
-        AdapterEvent::FailedBeforeSubmission {
-            run_id: id,
-            fencing_token: token,
-            code: error.code,
-            message: error.message,
-            observed_at_unix_ms: crate::agent_runtime::rate_limits::unix_millis(),
-            retry_after_unix_ms: None,
-        }
+        before_submission(id, token, error)
     } else {
         AdapterEvent::Failed {
             run_id: id,
@@ -189,10 +190,10 @@ fn deterministic_failure(id: Id, token: u64, error: MissionRpcError) -> AdapterE
     }
 }
 
-impl IntegrationWorker {
+impl<T> CommandWorker<T> {
     fn finish(self, id: Id) -> Option<PendingCompletion> {
         let event = match self.handle.join() {
-            Ok(Ok(())) => return None,
+            Ok(Ok(_)) => return None,
             Ok(Err(error)) => deterministic_failure(id, self.token, error),
             // A panic does not prove that a native process or its descendants
             // ended. Retain uncertain ownership for explicit reconciliation.
@@ -205,14 +206,16 @@ impl IntegrationWorker {
             mission_id: self.mission_id,
             workspace: self.workspace,
             event,
+            capture: PatchCapture::default(),
         })
     }
 }
 
-struct PendingCompletion {
-    mission_id: Id,
-    workspace: Workspace,
-    event: AdapterEvent,
+pub(super) struct PendingCompletion {
+    pub(super) mission_id: Id,
+    pub(super) workspace: Workspace,
+    pub(super) event: AdapterEvent,
+    pub(super) capture: PatchCapture,
 }
 
 pub struct MissionActor {
@@ -220,8 +223,8 @@ pub struct MissionActor {
     root: PathBuf,
     factory: AdapterFactory,
     live: HashMap<Id, LiveRun>,
-    verifications: HashMap<Id, VerificationWorker>,
-    integrations: HashMap<Id, IntegrationWorker>,
+    verifications: HashMap<Id, CommandWorker<workflow::VerificationRunResult>>,
+    integrations: HashMap<Id, CommandWorker<()>>,
     deliveries: HashMap<Id, (term_storage::mission::types::StoredOutbox, DeliveryReceipt)>,
     delivering: HashMap<Id, DeliveryWorker>,
     completions: HashMap<Id, PendingCompletion>,
@@ -352,6 +355,7 @@ impl MissionActor {
     }
 
     pub fn new(service: Arc<MissionService>, root: PathBuf, factory: AdapterFactory) -> Self {
+        let completions = service.saves.take_recovered();
         Self {
             service,
             root,
@@ -361,7 +365,7 @@ impl MissionActor {
             integrations: HashMap::new(),
             deliveries: HashMap::new(),
             delivering: HashMap::new(),
-            completions: HashMap::new(),
+            completions,
             dispatch_permitted: true,
             host_admission: None,
             verification_executor: None,
@@ -434,16 +438,18 @@ impl MissionActor {
     }
 
     fn tick_inner(&mut self) -> Result<(), MissionRpcError> {
-        self.service.checkpoint_time()?;
-        self.collect_deliveries();
         // Process ownership can end before a concurrent user mutation wins
         // CAS. Keep the terminal evidence until its projection is committed.
         for id in self.completions.keys().cloned().collect::<Vec<_>>() {
-            let completion = &self.completions[&id];
+            if self.service.saves.waiting(&id) {
+                continue;
+            }
+            let completion = self.completions.get_mut(&id).expect("pending completion");
             match self.service.apply_adapter_event_outcome(
                 &completion.mission_id,
                 &completion.event,
                 Some(&completion.workspace),
+                Some(&mut completion.capture),
             ) {
                 Ok(outcome) => {
                     // Only once the projection is committed (11 §7): a lost
@@ -452,12 +458,45 @@ impl MissionActor {
                     if let Some(update) = &outcome.run_evidence {
                         self.service.record_run_evidence(update);
                     }
+                    self.service.saves.clear(&id);
                     self.completions.remove(&id);
                 }
-                Err(e) if e.code == MissionErrorCode::RevisionConflict => {}
+                Err(e)
+                    if matches!(
+                        e.code,
+                        MissionErrorCode::RevisionConflict | MissionErrorCode::StorageUnavailable
+                    ) =>
+                {
+                    let failures = self.service.saves.postpone(
+                        &completion.mission_id,
+                        &id,
+                        e.code,
+                        completion.capture.save_stage(),
+                    );
+                    if failures.is_power_of_two() {
+                        tracing::warn!(run_id = %id, failures, code = ?e.code,
+                            "retrying retained result without launching an adapter");
+                    }
+                }
+                Err(e)
+                    if completion.capture.journaled()
+                        && matches!(&completion.event, AdapterEvent::Result { .. }) =>
+                {
+                    // Evidence changed before publication. Never publish it or
+                    // leave the actor blocked behind an invalid result.
+                    self.service.saves.clear(&id);
+                    completion.event = AdapterEvent::Failed {
+                        run_id: id.clone(),
+                        fencing_token: completion.event.fencing_token(),
+                        code: e.code,
+                        message: e.message,
+                    };
+                }
                 Err(e) => return Err(e),
             }
         }
+        self.service.checkpoint_time()?;
+        self.collect_deliveries();
         let delivery_ids: Vec<_> = self.deliveries.keys().cloned().collect();
         for id in delivery_ids {
             let (intent, receipt) = &self.deliveries[&id];
@@ -480,9 +519,14 @@ impl MissionActor {
         // Consume a bounded number per actor pass. Pending events stay in
         // memory until their DB commit succeeds, including CAS conflicts.
         let ids: Vec<Id> = self.live.keys().cloned().collect();
+        let mut capturing = self.live.values().filter(|run| run.capture.busy()).count();
         for id in ids {
             let mut remove = false;
             if let Some(live) = self.live.get_mut(&id) {
+                if live.capture.busy() || self.service.saves.waiting(&id) {
+                    continue;
+                }
+                live.capture.collect();
                 if live
                     .starting
                     .as_ref()
@@ -503,15 +547,7 @@ impl MissionActor {
                             // No provider start was attempted. The local CLI
                             // version helper has already completed cleanup.
                             live.closed = true;
-                            live.pending = Some(AdapterEvent::FailedBeforeSubmission {
-                                run_id: id.clone(),
-                                fencing_token: live.token,
-                                code: error.code,
-                                message: error.message,
-                                observed_at_unix_ms: crate::agent_runtime::rate_limits::unix_millis(
-                                ),
-                                retry_after_unix_ms: None,
-                            });
+                            live.pending = Some(before_submission(id.clone(), live.token, error));
                         }
                         Ok(Err(StartFailure::Provider(error))) => {
                             live.closed = matches!(live.adapter.inspect(&id), RunProbe::Absent)
@@ -612,11 +648,34 @@ impl MissionActor {
                             break;
                         }
                     }
+                    let patch = matches!(
+                        &event,
+                        AdapterEvent::Result {
+                            result: ProviderResult::Patch { .. },
+                            ..
+                        }
+                    );
+                    // A claimed stop consumes no capture slot: the service
+                    // projects cancellation before entering the Git path.
+                    if patch
+                        && live.interrupted.is_none()
+                        && !live.capture.started()
+                        && capturing >= MAX_CAPTURES
+                    {
+                        live.pending = Some(event);
+                        break;
+                    }
                     match self.service.apply_adapter_event_outcome(
                         &live.mission_id,
                         &event,
                         Some(&live.workspace),
+                        Some(&mut live.capture),
                     ) {
+                        Ok(outcome) if outcome.capture_pending => {
+                            capturing += 1;
+                            live.pending = Some(event);
+                            break;
+                        }
                         Ok(outcome) => {
                             live.conflicts = 0;
                             if matches!(event, AdapterEvent::ApprovalRequested { .. }) {
@@ -637,10 +696,24 @@ impl MissionActor {
                             }
                         }
                         Err(error) if error.code == MissionErrorCode::RevisionConflict => {
-                            live.conflicts += 1;
-                            if live.conflicts == CONFLICT_WARN_PASSES {
+                            live.conflicts = live.conflicts.saturating_add(1);
+                            if terminal {
+                                self.service.saves.postpone(
+                                    &live.mission_id,
+                                    &id,
+                                    error.code,
+                                    live.capture.save_stage(),
+                                );
+                            }
+                            // Report persistent save conflicts early and then
+                            // sparsely, without logging any provider content.
+                            if (terminal && live.conflicts >= 4 && live.conflicts.is_power_of_two())
+                                || (!terminal && live.conflicts == CONFLICT_WARN_PASSES)
+                            {
                                 tracing::warn!(run_id = %id, mission_id = %live.mission_id, terminal,
                                     passes = live.conflicts,
+                                    current_revision = ?error.details.current_revision,
+                                    patch_captured = live.capture.candidate().is_some(),
                                     "adapter event keeps losing the mission revision race; still retrying");
                             }
                             live.pending = Some(event);
@@ -680,11 +753,26 @@ impl MissionActor {
                             );
                             break;
                         }
+                        Err(error) if terminal => {
+                            // A storage outage for one completed run must not
+                            // starve the remaining teams or start a new run.
+                            let failures = self.service.saves.postpone(
+                                &live.mission_id,
+                                &id,
+                                error.code,
+                                live.capture.save_stage(),
+                            );
+                            if failures.is_power_of_two() {
+                                tracing::warn!(run_id = %id, mission_id = %live.mission_id,
+                                    attempts = failures, code = ?error.code,
+                                    "run result still pending; retrying without relaunch");
+                            }
+                            live.pending = Some(event);
+                            break;
+                        }
                         Err(error) => {
-                            // Pending events stay in memory until their commit
-                            // succeeds: a terminal or approval event that hit
-                            // StorageUnavailable is retried on the next pass,
-                            // never dropped (the adapter will not resend it).
+                            // Keep nonterminal events such as approval requests
+                            // in order. The adapter will not resend them.
                             live.pending = Some(event);
                             return Err(error);
                         }
@@ -695,6 +783,7 @@ impl MissionActor {
                 // cancellation fallback.
                 if !remove
                     && !deferred_terminal
+                    && !live.closed
                     && live
                         .interrupted
                         .is_some_and(|at| at.elapsed() >= Duration::from_secs(10))
@@ -723,7 +812,26 @@ impl MissionActor {
                 }
             }
             if remove {
+                self.service.saves.clear(&id);
                 self.live.remove(&id);
+            } else if self.live.get(&id).is_some_and(|live| {
+                live.closed
+                    && live.capture.journaled()
+                    && matches!(&live.pending, Some(AdapterEvent::Result { .. }))
+            }) {
+                // A validated, journaled result needs no adapter. Give it
+                // the same priority as one restored on startup, before
+                // unrelated timing, messaging and scheduling work.
+                let mut live = self.live.remove(&id).expect("closed writer");
+                self.completions.insert(
+                    id,
+                    PendingCompletion {
+                        mission_id: live.mission_id,
+                        workspace: live.workspace,
+                        event: live.pending.take().expect("pending result"),
+                        capture: live.capture,
+                    },
+                );
             }
         }
 
@@ -737,21 +845,8 @@ impl MissionActor {
             .collect();
         for id in finished {
             let worker = self.verifications.remove(&id).expect("finished worker");
-            let result = worker.handle.join().unwrap_or_else(|_| {
-                Err(MissionRpcError::new(
-                    MissionErrorCode::Internal,
-                    "verification worker panicked",
-                ))
-            });
-            if let Err(error) = result {
-                self.completions.insert(
-                    id.clone(),
-                    PendingCompletion {
-                        mission_id: worker.mission_id,
-                        workspace: worker.workspace,
-                        event: deterministic_failure(id, worker.token, error),
-                    },
-                );
+            if let Some(completion) = worker.finish(id.clone()) {
+                self.completions.insert(id, completion);
             }
         }
         let finished: Vec<_> = self
@@ -785,6 +880,7 @@ impl MissionActor {
             if !self.live.contains_key(run_id)
                 && !self.verifications.contains_key(run_id)
                 && !self.integrations.contains_key(run_id)
+                && !self.completions.contains_key(run_id)
             {
                 continue;
             }
@@ -800,9 +896,12 @@ impl MissionActor {
                     fencing_token: intent.fencing_token,
                 }],
             )?;
+            self.service.saves.clear(run_id);
             if let Some(live) = self.live.get_mut(run_id) {
                 if live.interrupted.is_none() {
-                    let _ = live.adapter.interrupt(run_id);
+                    if !live.closed {
+                        let _ = live.adapter.interrupt(run_id);
+                    }
                     live.interrupted = Some(Instant::now());
                 }
             }
@@ -817,7 +916,7 @@ impl MissionActor {
         self.service
             .reconcile_task_failures(&mut deferred_questions)?;
         self.service.route_messages()?;
-        if !self.dispatch_permitted {
+        if !self.dispatch_permitted || self.service.shutting_down() {
             return Ok(());
         }
         self.service
@@ -830,6 +929,9 @@ impl MissionActor {
             .mission_outbox()
             .map_err(MissionService::store_error)?;
         for intent in intents {
+            if self.service.shutting_down() {
+                break;
+            }
             if intent.state != OutboxState::Prepared {
                 continue;
             }
@@ -891,7 +993,7 @@ impl MissionActor {
                 });
                 self.verifications.insert(
                     id,
-                    VerificationWorker {
+                    CommandWorker {
                         mission_id,
                         workspace,
                         token,
@@ -922,7 +1024,7 @@ impl MissionActor {
                         });
                         self.integrations.insert(
                             id,
-                            IntegrationWorker {
+                            CommandWorker {
                                 mission_id,
                                 workspace,
                                 token,
@@ -969,6 +1071,7 @@ impl MissionActor {
                         PendingCompletion {
                             mission_id: prepared.mission_id,
                             workspace: prepared.workspace,
+                            capture: PatchCapture::default(),
                             event: AdapterEvent::Failed {
                                 run_id: id,
                                 fencing_token: prepared.start.fencing_token,
@@ -987,8 +1090,16 @@ impl MissionActor {
             let worker = std::thread::Builder::new()
                 .name(format!("mission-start-{id}"))
                 .spawn(move || {
+                    // A claim can commit just before shutdown. Only this
+                    // worker knows whether adapter.start was ever called.
+                    start_service
+                        .check_launch(&prepared.start.mission_id)
+                        .map_err(StartFailure::Preflight)?;
                     start_service
                         .validate_runtime_before_start(&prepared.start)
+                        .map_err(StartFailure::Preflight)?;
+                    start_service
+                        .check_launch(&prepared.start.mission_id)
                         .map_err(StartFailure::Preflight)?;
                     starter
                         .start(prepared.start)
@@ -1021,6 +1132,7 @@ impl MissionActor {
                     token,
                     starting,
                     activity: RunActivity::default(),
+                    capture: PatchCapture::default(),
                     conflicts: 0,
                     unclosed: 0,
                 },
@@ -1113,21 +1225,10 @@ impl MissionActor {
             _ => format!("{:?}", error.code),
         });
         let mut entities = Vec::new();
-        // Nothing was launched, so the lease is released without exit evidence;
-        // otherwise cleanup reports the workspace busy forever (04 §2, §8).
-        if let Some(mut workspace) = snapshot
-            .workspaces
-            .iter()
-            .find(|w| {
-                Some(&w.id) == run.workspace_id.as_ref()
-                    && w.writer_run_id.as_ref() == Some(&run.id)
-            })
-            .cloned()
-        {
-            workspace.writer_run_id = None;
-            workspace.state = WorkspaceState::Retained;
-            entities.push(Entity::Workspace(Box::new(workspace)));
-        }
+        entities.extend(super::outbox::release_unsent_workspace(
+            &run,
+            &snapshot.workspaces,
+        ));
         entities.insert(0, Entity::Task(Box::new(task)));
         entities.insert(0, Entity::Run(Box::new(run)));
         self.service.commit_actor(
@@ -1249,13 +1350,84 @@ impl MissionActor {
         Ok(())
     }
 
+    // A final result may still be waiting for a capture slot or its DB
+    // commit. Reuse the same capture and recheck the run fence on retry.
+    fn save_on_shutdown(
+        service: &MissionService,
+        mission_id: &Id,
+        workspace: &Workspace,
+        event: &AdapterEvent,
+        capture: &mut PatchCapture,
+    ) {
+        let mut retries = 2;
+        loop {
+            capture.collect();
+            match service.apply_adapter_event_outcome(
+                mission_id,
+                event,
+                Some(workspace),
+                Some(&mut *capture),
+            ) {
+                Ok(outcome) if outcome.capture_pending => continue,
+                Ok(outcome) => {
+                    if let Some(update) = &outcome.run_evidence {
+                        service.record_run_evidence(update);
+                    }
+                    return;
+                }
+                Err(error)
+                    if retries > 0
+                        && matches!(
+                            error.code,
+                            MissionErrorCode::RevisionConflict
+                                | MissionErrorCode::StorageUnavailable
+                        ) =>
+                {
+                    retries -= 1
+                }
+                Err(error) => {
+                    tracing::warn!(run_id = %event.run_id(), code = ?error.code,
+                        "shutdown result awaits recovery");
+                    return;
+                }
+            }
+        }
+    }
+
     pub fn shutdown(&mut self) {
+        for worker in self.verifications.values() {
+            worker.cancel.store(true, Ordering::Release);
+        }
+        for worker in self.integrations.values() {
+            worker.cancel.store(true, Ordering::Release);
+        }
+        // Join existing captures before starting any that were queued.
+        for live in self.live.values_mut() {
+            live.capture.collect();
+        }
         for (id, live) in &mut self.live {
             if let Some(starter) = live.starting.take() {
                 let _ = live.adapter.interrupt(id);
-                let _ = starter.join();
+                if let Ok(Err(StartFailure::Preflight(error))) = starter.join() {
+                    live.closed = true;
+                    live.pending = Some(before_submission(id.clone(), live.token, error));
+                }
             }
-            let confirmed = matches!(live.adapter.close(id), CancelReceipt::Confirmed { .. });
+            let confirmed =
+                live.closed || matches!(live.adapter.close(id), CancelReceipt::Confirmed { .. });
+            MissionActor::flush_activity(&self.service, live, id);
+            if confirmed {
+                if let Some(event) = live.pending.as_ref().filter(|event| event.is_terminal()) {
+                    Self::save_on_shutdown(
+                        &self.service,
+                        &live.mission_id,
+                        &live.workspace,
+                        event,
+                        &mut live.capture,
+                    );
+                    continue;
+                }
+            }
             let event = if confirmed {
                 AdapterEvent::Failed {
                     run_id: id.clone(),
@@ -1271,12 +1443,13 @@ impl MissionActor {
                     fencing_token: live.token,
                 }
             };
-            // Flush buffered display text before the terminal projection so
-            // a graceful shutdown persists the final window (audit F1).
-            MissionActor::flush_activity(&self.service, live, id);
-            let _ =
-                self.service
-                    .apply_adapter_event(&live.mission_id, &event, Some(&live.workspace));
+            Self::save_on_shutdown(
+                &self.service,
+                &live.mission_id,
+                &live.workspace,
+                &event,
+                &mut live.capture,
+            );
         }
         self.live.clear();
         for (_, worker) in self.delivering.drain() {
@@ -1289,25 +1462,24 @@ impl MissionActor {
         for (_, (intent, receipt)) in self.deliveries.drain() {
             let _ = self.service.record_delivery(&intent, &receipt);
         }
-        for worker in self.verifications.values() {
-            worker.cancel.store(true, Ordering::Release);
-        }
-        for worker in self.integrations.values() {
-            worker.cancel.store(true, Ordering::Release);
-        }
-        for (_, worker) in self.verifications.drain() {
-            let _ = worker.handle.join();
+        for (id, worker) in self.verifications.drain() {
+            if let Some(completion) = worker.finish(id.clone()) {
+                self.completions.insert(id, completion);
+            }
         }
         for (id, worker) in self.integrations.drain() {
-            if let Some(completion) = worker.finish(id) {
-                if let Err(error) = self.service.apply_adapter_event(
-                    &completion.mission_id,
-                    &completion.event,
-                    Some(&completion.workspace),
-                ) {
-                    tracing::warn!(code=?error.code, "integration shutdown result awaits recovery");
-                }
+            if let Some(completion) = worker.finish(id.clone()) {
+                self.completions.insert(id, completion);
             }
+        }
+        for (_, mut completion) in self.completions.drain() {
+            Self::save_on_shutdown(
+                &self.service,
+                &completion.mission_id,
+                &completion.workspace,
+                &completion.event,
+                &mut completion.capture,
+            );
         }
         if let Err(error) = self.service.flush_time() {
             tracing::warn!(code=?error.code,"mission time flush failed during shutdown");
@@ -1470,6 +1642,9 @@ pub fn spawn(state: Arc<crate::state::DaemonState>) -> Option<std::thread::JoinH
             // a wake from another thread can move a revision, and an idle actor skips passes:
             // listing every mission on each 250 ms loop was a constant cost of an idle daemon.
             let epoch = service.idle.epoch();
+            if *shutdown.borrow() {
+                break;
+            }
             if ran || epoch != notified_epoch {
                 notified_epoch = epoch;
                 let mut cursor=None;

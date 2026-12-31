@@ -9,6 +9,7 @@ import { formatDuration } from "../schedule/scheduleText";
 import { useNow } from "../terminal/lastOutput";
 import { refreshSubscriptionUsage, SUBSCRIPTION_REFRESH_EVENT } from "./client";
 import type { ProviderUsage, UsageWindow } from "./types";
+import { useObservedUsage } from "./observedUsage";
 import { quotaGauges, type QuotaGauge } from "./quotaGauges";
 import { autoRefreshAllowed, SUBSCRIPTION_MIN_GAP_MS, SUBSCRIPTION_POLL_MS } from "./autoRefresh";
 
@@ -71,6 +72,7 @@ export function SubscriptionUsageIndicator(): JSX.Element {
       if (sequence !== refreshSequence.current) return;
       refreshSequence.current++;
       refreshTimeout.current = undefined;
+      useObservedUsage.setState({ providers: [] });
       setFailed(true);
       setLoading(false);
     }, REFRESH_TIMEOUT_MS);
@@ -78,10 +80,12 @@ export function SubscriptionUsageIndicator(): JSX.Element {
       const result = await refreshSubscriptionUsage({ force });
       if (sequence !== refreshSequence.current) return;
       setProviders(result);
+      useObservedUsage.setState({ providers: result });
       setGaugeNow(Date.now());
       setFailed(false);
     } catch {
       if (sequence !== refreshSequence.current) return;
+      useObservedUsage.setState({ providers: [] });
       setFailed(true);
     } finally {
       if (sequence === refreshSequence.current) {

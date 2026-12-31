@@ -1,6 +1,6 @@
 //! A provider `blocked` result ends its Run successfully but leaves the Task
 //! waiting for a resolution. Automatic missions may first send an implementation
-//! dead end to the Lead. Other blocks get one current Recovery decision so
+//! dead end, or a task to divide, to the Lead. Other blocks get one current Recovery decision so
 //! the mission never stalls silently. Answers reuse the existing retry,
 //! reassignment, and Lead planning paths; attempt, start, time, binding, and
 //! capability rules are checked again when the answer is committed.
@@ -19,6 +19,10 @@ pub(super) const RETRY_WITH_INSTRUCTION: &str = "retry_with_instruction";
 pub(super) const CHANGE_MODEL: &str = "change_model";
 pub(super) const REPLAN: &str = "replan";
 pub(super) const STOP_MISSION: &str = "stop_mission";
+/// A writer reports that its task is several tasks: the Lead divides it.
+const SPLIT: &str = "task_split";
+/// Told only to a writer whose split the engine will carry out ([`MissionService::can_split`]).
+pub(super) const SPLIT_RULE: &str = " If this task is too large for one run and separates into two or more parts that can be written at the same time in different files, do not edit anything: return blocked with code task_split and list in report_text each part, its files and any order between the parts. The Lead turns the parts into parallel tasks. Never split small or tightly coupled work, and never after you changed files.";
 /// Bound for report/instruction text embedded into a follow-up context, well
 /// inside `max_context_bytes` together with the goal and task list.
 pub(super) const MAX_EMBEDDED_BYTES: usize = 65_536;
@@ -56,6 +60,14 @@ fn reason(
             reason_code: Some(reason_code.into()),
             ..Default::default()
         },
+    )
+}
+
+/// Work the Lead may replan without asking the user.
+fn replannable(kind: TaskKind) -> bool {
+    matches!(
+        kind,
+        TaskKind::Implement | TaskKind::TestAuthor | TaskKind::Document
     )
 }
 
@@ -235,9 +247,27 @@ impl MissionService {
         }
     }
 
+    /// Whether a writer may hand its task back to be divided. Each division
+    /// adds a `replacement_of` link, which bounds how deep the work is split.
+    pub(super) fn can_split(&self, snapshot: &MissionEntities, task: &Task) -> bool {
+        let policy = &snapshot.mission.policy;
+        let max = self.limits.max_delegation_depth as usize;
+        let depth = std::iter::successors(task.replacement_of.as_ref(), |id| {
+            let earlier = snapshot.tasks.iter().find(|t| &t.id == *id)?;
+            earlier.replacement_of.as_ref()
+        })
+        .take(max)
+        .count();
+        policy.allow_automatic_plan_apply
+            && policy.max_parallel_runs > 1
+            && replannable(task.kind)
+            && depth < max
+    }
+
     // Never answer a user decision or enlarge a budget. The normal scheduler
     // checks the Lead's capabilities and remaining cost again at dispatch.
-    fn automatic_replan_cycle(&self, snapshot: &MissionEntities) -> Option<u32> {
+    // Dividing work repairs nothing, so it leaves the repair budget alone.
+    fn automatic_replan_cycle(&self, snapshot: &MissionEntities, split: bool) -> Option<u32> {
         let mission = &snapshot.mission;
         if mission.state != MissionState::Running
             || mission.phase != Phase::Implementing
@@ -255,6 +285,9 @@ impl MissionService {
             .map(|t| t.repair_cycle)
             .max()
             .unwrap_or(0);
+        if split {
+            return Some(cycle);
+        }
         (cycle < mission.policy.max_repair_cycles).then(|| cycle + 1)
     }
 
@@ -308,11 +341,9 @@ impl MissionService {
                     continue;
                 }
                 let (code, report_ref) = self.blocked_report(snapshot, task, run);
-                if code == "implementation_dead_end"
-                    && matches!(
-                        task.kind,
-                        TaskKind::Implement | TaskKind::TestAuthor | TaskKind::Document
-                    )
+                let split = code == SPLIT && self.can_split(snapshot, task);
+                if (split || code == "implementation_dead_end")
+                    && replannable(task.kind)
                     && report_ref.is_some()
                 {
                     // Link the immutable result as a plan input. This survives a
@@ -330,7 +361,7 @@ impl MissionService {
                         continue;
                     }
                     if let Some(cycle) = self
-                        .automatic_replan_cycle(snapshot)
+                        .automatic_replan_cycle(snapshot, split)
                         .filter(|_| previous.is_none())
                     {
                         if lead_plan_in_progress(snapshot) {
@@ -552,6 +583,11 @@ impl MissionService {
             }
             None => (None, false),
         };
+        let (title, instruction_text) = if code == SPLIT {
+            ("Divide task", "The agent of the task below reported that it separates into parts that can run at the same time. Divide it: retire the task with retire_task_ids and add one task per part, each linked with replacement_of to the divided task. Give parts that can run at the same time disjoint allowed_paths, and use depends_on_keys only for real inputs. Together the parts must cover the requirements, files and outputs of the divided task. Do not add the same undivided task again.")
+        } else {
+            ("Alternative plan for blocked task", "An agent reported that the task below is blocked. Propose an alternative plan that still satisfies the original requirements: retire the blocked task with retire_task_ids and add replacement tasks linked with replacement_of, or return a question/blocked result if no safe alternative exists. Do not repeat the blocked approach unchanged.")
+        };
         let objective = workflow::store_artifact(
             &self.artifacts,
             &snapshot.mission.id,
@@ -559,7 +595,7 @@ impl MissionService {
             json!({
                 "kind": "provider_blocked_replan",
                 "version": 1,
-                "instruction": "An agent reported that the task below is blocked. Propose an alternative plan that still satisfies the original requirements: retire the blocked task with retire_task_ids and add replacement tasks linked with replacement_of, or return a question/blocked result if no safe alternative exists. Do not repeat the blocked approach unchanged. Stay within the mission's allowed roles, models, verification commands and workspace policy.",
+                "instruction": format!("{instruction_text} A retired task cannot keep dependents: also retire every unfinished task that depends on it, directly or through another task, and add those again after the new tasks. Stay within the mission's allowed roles, models, verification commands and workspace policy."),
                 "blocked_task_id": task.id,
                 "blocked_task_title": task.title,
                 "blocked_run_id": run.id,
@@ -576,7 +612,7 @@ impl MissionService {
             &snapshot.tasks,
             TaskKind::Plan,
             Some(Role::Lead),
-            format!("Alternative plan for blocked task '{}'", task.title),
+            format!("{title} '{}'", task.title),
             objective,
             Some(binding.clone()),
         );

@@ -82,7 +82,9 @@ pub fn run(state: Arc<DaemonState>) {
     let shutdown = state.shutdown.subscribe();
     let mut notices = FailureNotices::default();
     crate::terminal_project::expire_deleted(&state);
-    std::thread::sleep(INITIAL_DELAY);
+    // 시험은 스윕을 기다리지 않게 주기를 줄인다(config.rs `retention_sweep`). 없으면 제품 주기 그대로다.
+    let tick = state.config.retention_sweep.unwrap_or(TICK);
+    std::thread::sleep(INITIAL_DELAY.min(tick));
     while !*shutdown.borrow() {
         sweep(&state);
         // 고정·활성 저널뿐이라 수위 아래로 내리지 못했으면 재확인 간격만
@@ -90,7 +92,7 @@ pub fn run(state: Arc<DaemonState>) {
         // 그사이 끝난 세션은 축출 대상이 된다.
         let mut pressure_stuck = !relieve_space_pressure(&state);
         // 종료 신호를 TICK 전에 반응할 수 있게 1초씩 잘게 잔다.
-        for second in 1..=TICK.as_secs() {
+        for second in 1..=tick.as_secs() {
             if *shutdown.borrow() {
                 return;
             }
@@ -103,7 +105,7 @@ pub fn run(state: Arc<DaemonState>) {
             } else {
                 PRESSURE_CHECK
             };
-            if second.is_multiple_of(every.as_secs()) && second < TICK.as_secs() {
+            if second.is_multiple_of(every.as_secs()) && second < tick.as_secs() {
                 pressure_stuck = !check(&state, &mut notices);
             }
         }
@@ -149,6 +151,21 @@ fn sweep(state: &Arc<DaemonState>) {
     // 종료된 미션의 오래된 작업공간을 같은 조건으로 자동 정리한다.
     if let Some(missions) = &state.missions {
         missions.sweep_stale_workspaces(WORKSPACE_IDLE);
+        // 어떤 기록도 가리키지 않는 저장 사본과 중복 결과 참조도 같은 기한 뒤 지운다.
+        match missions.sweep_leftovers(WORKSPACE_IDLE) {
+            Ok(swept) if swept == Default::default() => {}
+            Ok(swept) => tracing::info!(?swept, "mission leftovers removed"),
+            Err(error) => tracing::warn!(%error, "mission leftovers sweep failed"),
+        }
+        // 끝난 AI 작업의 본문은 보존 기간 뒤 만료한다(01 §6).
+        let cutoff = term_storage::time::iso8601_days_ago(MISSION_CONTENT_DAYS);
+        match missions.expire_ended_content(&cutoff) {
+            Ok((0, _)) => {}
+            Ok((artifacts, bytes)) => {
+                tracing::info!(artifacts, bytes, "ended missions' content expired")
+            }
+            Err(error) => tracing::warn!(%error, "ended missions' content expiry failed"),
+        }
     }
     // 미션 진행 화면이 남긴 표시용 사본(`mission.activity` 창)도 지운다.
     if let Some(missions) = &state.missions {
@@ -866,6 +883,9 @@ const COMPRESS_IDLE: Duration = Duration::from_secs(60 * 60);
 /// 종료된 미션의 작업공간을 자동 정리하는 기준(소유자 결정 2026-12-22).
 /// 감시·삭제 조건은 수동 정리 버튼과 같다(`workspace_cleanup.rs`).
 const WORKSPACE_IDLE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+/// 끝난 AI 작업의 본문 보존 기간. `docs/orchestration/defaults.json`의
+/// `mission_content_retention_days`와 같다.
+const MISSION_CONTENT_DAYS: u32 = 30;
 /// 한 번의 스윕에서 압축에 들이는 원본 바이트 상한. 나머지는 다음 스윕이
 /// 이어서 한다 — 스윕 스레드를 시간 단위로 오래 붙잡지 않기 위해서다.
 const COMPRESS_BUDGET_BYTES: u64 = 256 * 1024 * 1024;
@@ -1610,6 +1630,77 @@ mod tests {
         // 개수 상한은 목록 응답 상한(200건)보다 넉넉해야 한다.
         use term_contracts::agent_session::limits;
         const { assert!(AGENT_SESSION_KEEP_AT_MOST > limits::LIST_MAX) };
+    }
+
+    /// 끝난 AI 작업의 본문은 문서에 적힌 기간이 지난 스윕에서만 만료한다(01 §6).
+    #[test]
+    fn sweep_expires_mission_content_after_the_documented_period() {
+        use crate::mission::{artifacts::ArtifactStore, workflow::store_artifact};
+        let defaults: serde_json::Value =
+            serde_json::from_str(include_str!("../../../docs/orchestration/defaults.json"))
+                .unwrap();
+        let days = defaults["mission_content_retention_days"].as_i64().unwrap();
+        assert_eq!(days, i64::from(MISSION_CONTENT_DAYS));
+
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let state = crate::Daemon::start(dir.path().into(), runtime.handle().clone())
+            .unwrap()
+            .state;
+        let store = ArtifactStore::new(state.storage.clone(), state.paths.missions_dir());
+        let db = rusqlite::Connection::open(state.paths.db()).unwrap();
+        let now = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let ended_ago = |seconds: i64| {
+            let id = term_contracts::mission::types::Id::generate();
+            let ended = term_storage::time::iso8601_from_unix(now - seconds, 0);
+            let mission = serde_json::json!({
+                "id": id, "revision": "1", "state": "cancelled", "phase": "planning", "title": "ended",
+                "repository_path": "/fixture", "repository_id": id, "base_oid": "a".repeat(40),
+                "goal_ref": {"id": id, "sha256": "a".repeat(64), "bytes": "1", "media_type": "text/plain"},
+                "requirements": [], "policy": {
+                    "max_parallel_runs": 1, "max_attempts_per_task": 1, "max_repair_cycles": 0,
+                    "max_automatic_starts": 1, "active_time_limit_ms": "1", "run_time_limit_ms": "1",
+                    "max_cost_usd_micros": null, "unknown_cost": "allow_with_notice", "allow_network": false,
+                    "allow_automatic_plan_apply": true, "allow_recovery_of_unsent": true,
+                    "allowed_binding_ids": [], "allowed_roles": [], "allowed_verification_ids": [],
+                    "require_independent_review": false, "require_enforced_verification": false
+                }, "role_bindings": [], "plan_revision": 1, "candidate_id": null, "open_decision_count": 0,
+                "active_time_ms": "0", "automatic_start_count": 0, "created_at": ended, "updated_at": ended,
+                "archived_at": null, "accepted_at": null, "failure_code": null
+            });
+            db.execute(
+                "INSERT INTO orch_missions VALUES (?1, 1, 1, 'cancelled', ?2, ?3, ?3, NULL)",
+                rusqlite::params![id.as_str(), mission.to_string(), ended],
+            )
+            .unwrap();
+            let body = store_artifact(&store, &id, "text/plain", b"report")
+                .unwrap()
+                .id;
+            db.execute(
+                "UPDATE orch_artifacts SET created_at = '2020-01-01T00:00:00.000Z' WHERE id = ?1",
+                [body.as_str()],
+            )
+            .unwrap();
+            store.body_path(&body)
+        };
+        let period = days * 24 * 60 * 60;
+        let (kept, due) = (ended_ago(period - 60), ended_ago(period + 60));
+        // 이름 없는 본문을 지우는 7일 정리가 대신 지우지 않게 기록에 이름을 남긴다.
+        for path in [&kept, &due] {
+            let id = path.file_name().unwrap().to_str().unwrap();
+            db.execute(
+                "UPDATE orch_missions SET document_json = json_set(document_json, '$.goal_ref.id', ?1)
+                 WHERE id = (SELECT mission_id FROM orch_artifacts WHERE id = ?1)",
+                [id],
+            )
+            .unwrap();
+        }
+        sweep(&state);
+        assert!(kept.is_file(), "a minute before the period ends");
+        assert!(!due.exists(), "a minute after it");
     }
 
     /// L3: 종료됐고 뷰가 없는 세션은 레지스트리에 남아 있어도 스윕 대상이다.

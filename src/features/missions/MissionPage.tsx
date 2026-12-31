@@ -1,6 +1,7 @@
 /** Team navigation and a single, full-size execution workspace. */
 
 import { lazy, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type RefObject } from "react";
+import { ignoreHeldEnter, ignoreSecondClick } from "../../app/confirmGestures";
 import { cyclePanelTab, modalControls } from "../../app/dialogFocus";
 import { flushSync } from "react-dom";
 import { useShallow } from "zustand/react/shallow";
@@ -83,6 +84,7 @@ import { selectFirstRunAwaitingExit, selectSlotHoldingRunCount } from "./runReco
 import { formatElapsedTime, newRequestId, useArtifactText } from "./viewUtils";
 import "./missions.css";
 import "./missionPage.css";
+import "./boardRecord.css";
 
 const ResultReview = lazy(() => import("./ResultReview").then(m => ({ default: m.ResultReview })));
 const TERMINAL_MISSION_STATES = new Set(["completed", "failed", "cancelled"]);
@@ -646,6 +648,7 @@ function MissionPageView(props: { missionId: string }): JSX.Element {
     guarded(
       <RunDetail
         key={waitingId ? task.id : undefined}
+        boardRecord={fromBoard}
         mission={mission}
         teamModels={models ?? null}
         task={task}
@@ -769,7 +772,12 @@ function MissionPageView(props: { missionId: string }): JSX.Element {
           {t("missions.workspace.team")}
         </button>
         <button type="button" data-testid="toggle-board" aria-pressed={rightPane === "board"}
-          onClick={fromBoard ? backToBoard : () => chooseRightPane(missionId, "board")}>
+          onClick={fromBoard ? backToBoard : () => {
+            if (rightPane !== "board" && effectiveUi.boardOverview === undefined) {
+              patchUi(missionId, { boardOverview: true });
+            }
+            chooseRightPane(missionId, "board");
+          }}>
           {paneLabels.board}
         </button>
         <button type="button" data-testid="toggle-lead" aria-pressed={rightPane === "lead"} onClick={() => {
@@ -831,6 +839,7 @@ function MissionPageView(props: { missionId: string }): JSX.Element {
         ) : null}
         {showContent ? (
           <main className="mission-workspace-content" data-testid="right-bottom" tabIndex={-1}
+            data-board-record={fromBoard || undefined}
             aria-label={rightPane === "detail" ? selectedTaskLive?.title : paneLabels[rightPane]}
             onKeyDown={(event) => {
               if (mode === "narrow" && rightPane === "detail" && event.key === "Escape"
@@ -890,14 +899,17 @@ function MissionPageView(props: { missionId: string }): JSX.Element {
                   ) : null}
                 </div>
                 {selectedTaskLive && effectiveUi.selectedRunId ? (
-                  <AttemptRecord key={effectiveUi.selectedRunId} task={selectedTaskLive} runId={effectiveUi.selectedRunId} />
+                  <AttemptRecord key={effectiveUi.selectedRunId} task={selectedTaskLive} runId={effectiveUi.selectedRunId}
+                    boardRecord={fromBoard} />
                 ) : selectedTaskLive ? runDetail(selectedTaskLive) : (
                   <p className="muted mission-detail-empty">
                     {mission.state === "draft"
                       ? t("missions.draft.empty", { start: t("missions.draft.start") })
                       : hasTasks
                         ? t("missions.detail.noSelection")
-                        : t("missions.detail.noTasks", { lead: t("missions.workspace.lead") })}
+                        : syncStatus && !syncStatus.hasSnapshot
+                          ? t(disconnected || syncError !== null ? "missions.sync.failed" : "missions.sync.loading")
+                          : t("missions.detail.noTasks", { lead: t("missions.workspace.lead") })}
                   </p>
                 )}
                 {fleetGuide}
@@ -967,7 +979,7 @@ function SyncNotice(props: {
   );
 }
 
-type HeaderControl = Extract<MissionControlAction, "start" | "pause" | "resume" | "cancel" | "archive">;
+type HeaderControl = Exclude<MissionControlAction, "unarchive">;
 
 /** 시작이 거절됐을 때 같은 목표로 새 작업을 만들어야 하는 사유(저장소·기준 커밋이 바뀜). */
 const RECREATE_REASONS: ReadonlySet<string> = new Set(["base_changed", "repository_changed"]);
@@ -979,11 +991,15 @@ function controlAllowed(mission: Mission, action: HeaderControl): boolean {
     case "pause":
       return mission.state === "running";
     case "resume":
-      return mission.state === "paused";
+      return mission.state === "paused" || mission.state === "pausing";
     case "cancel":
       return !TERMINAL_MISSION_STATES.has(mission.state) && mission.state !== "stopping";
     case "archive":
       return TERMINAL_MISSION_STATES.has(mission.state) && mission.archived_at === null;
+    case "pin":
+      return !mission.content_pinned_at;
+    case "unpin":
+      return !!mission.content_pinned_at;
   }
 }
 
@@ -1033,7 +1049,7 @@ function MissionHeader(props: {
   const waitingRuns = useMissionStore((s) => selectSlotHoldingRunCount(s, mission.id));
   const firstWaitingRunId = useMissionStore((s) => selectFirstRunAwaitingExit(s, mission.id));
   const [menuOpen, setMenuOpen] = useState(false);
-  const [confirm, setConfirm] = useState<"cancel" | "archive" | "delete-draft" | null>(null);
+  const [confirm, setConfirm] = useState<"cancel" | "archive" | "unpin" | "delete-draft" | null>(null);
   const [limitsOpen, setLimitsOpen] = useState(false);
   const [repositoryOpen, setRepositoryOpen] = useState(false);
   const [teamOpen, setTeamOpen] = useState(false);
@@ -1140,9 +1156,13 @@ function MissionHeader(props: {
     controlPending.current = true;
     setBusy(true);
     setError(null);
+    let sent = false;
     try {
-      const result = await mutateWithResync(mission.id, (current) =>
-        controlAllowed(current, action) && (action !== "start" ||
+      const result = await mutateWithResync(mission.id, (current) => {
+        // 재개가 충돌했다면 그사이 재개했다 다시 멈췄는지 알 수 없다. 새 일시정지를 되돌리지 않게 다시 보내지 않는다.
+        if (action === "resume" && sent) return null;
+        sent = true;
+        return controlAllowed(current, action) && (action !== "start" ||
           (current.repository_id === mission.repository_id && current.repository_path === mission.repository_path &&
             current.base_oid === mission.base_oid))
           ? client.missionControl({
@@ -1151,8 +1171,8 @@ function MissionHeader(props: {
               expected_revision: current.revision,
               action,
             })
-          : null,
-      );
+          : null;
+      });
       setConfirm(null);
       // 변경 이벤트가 누락돼도 응답보다 오래된 화면은 기존 동기화 경로로 갱신한다.
       if (client === getMissionClient()) {
@@ -1163,7 +1183,7 @@ function MissionHeader(props: {
       setConfirm(null);
       if (action === "archive" && client !== getMissionClient()) return;
       // 제어는 처리되고 응답만 유실될 수 있으므로 재시도를 제시하기 전에 상태를 확인한다.
-      if ((action === "start" || action === "cancel" || action === "pause" || action === "resume") && client === getMissionClient()) {
+      if (action !== "archive" && client === getMissionClient()) {
         const { missions, syncMission } = useMissionStore.getState();
         if (missions[mission.id] && controlAllowed(missions[mission.id], action)) {
           await syncMission(mission.id);
@@ -1263,7 +1283,7 @@ function MissionHeader(props: {
     event.preventDefault();
     event.stopPropagation();
     if (event.currentTarget.getAttribute("role") === "dialog") closeEditor();
-    else dismissConfirm(confirm === "archive" ? "mission-archive" : confirm === "delete-draft" ? "mission-draft-delete" : "mission-control");
+    else dismissConfirm(confirm === "archive" ? "mission-archive" : confirm === "unpin" ? "mission-pin" : confirm === "delete-draft" ? "mission-draft-delete" : "mission-control");
   };
 
   // 메뉴 항목을 교체할 때 한 번만 진입한다. 수정 중 다시 그려져도 초점을 유지한다.
@@ -1279,8 +1299,8 @@ function MissionHeader(props: {
       setConfirm(deleteRetry);
       return;
     }
-    // 중단·보관은 다시 확인을 받는다.
-    if (action === "cancel" || action === "archive") {
+    // 중단·보관·본문 고정 해제는 다시 확인을 받는다.
+    if (action === "cancel" || action === "archive" || action === "unpin") {
       setError(null);
       setConfirm(action);
       return;
@@ -1305,6 +1325,9 @@ function MissionHeader(props: {
           {t(waitKey ?? missionStateLabelKey(mission.state))}
         </span>
         {!draft && !terminal && !waitKey && <span className="muted" role="status">· {t(phaseLabelKey(mission.phase))}</span>}
+        {mission.content_pinned_at && (
+          <span className="muted" title={t("missions.control.pinHint")} data-testid="mission-content-pinned">{t("missions.control.pinned")}</span>
+        )}
         <span className="muted mission-elapsed" data-testid="mission-elapsed" title={t("missions.time.definition")}>
           {t("missions.time.budget", { elapsed: formatElapsedTime(mission.active_time_ms) })}
         </span>
@@ -1315,17 +1338,26 @@ function MissionHeader(props: {
           {pendingAction === "resume" && controlAllowed(mission, "resume") && t("missions.control.resumePending")}
           {pendingAction === "cancel" && canCancel && <>{t("missions.control.cancelPending")} · ID · <bdi>{mission.id}</bdi></>}
           {pendingAction === "archive" && t("missions.control.archivePending")}
+          {pendingAction === "pin" && t("missions.control.pinPending")}
+          {pendingAction === "unpin" && t("missions.control.unpinPending")}
           {pendingAction === "delete-draft" && t("missions.draft.deleting")}
         </span>
       </div>
-      <div className="mission-header-actions" ref={menuRef}>
-        {mission.state === "running" || mission.state === "paused" ? (
+      {/* 누르면 상태나 초점이 바뀌어 반대 조작이 그 자리에 온다. 길게 누른 Enter와 더블클릭의 둘째 누름은 새 조작이 아니다. */}
+      <div className="mission-header-actions" ref={menuRef} onKeyDownCapture={ignoreHeldEnter}>
+        {settling ? (
+          <span className="muted mission-quick-wait" role="status">
+            {t("missions.control.waitingRuns", { count: waitingRuns })}
+          </span>
+        ) : null}
+        {mission.state === "running" || controlAllowed(mission, "resume") ? (
           <>
             <button
               type="button"
               className="mission-quick-toggle"
               disabled={blocked || confirm !== null || limitsOpen || teamOpen}
               data-testid="mission-quick-toggle"
+              onClickCapture={ignoreSecondClick}
               onClick={() => {
                 controlButton.current?.focus();
                 void control(mission.state === "running" ? "pause" : "resume");
@@ -1334,14 +1366,10 @@ function MissionHeader(props: {
               {t(mission.state === "running" ? "missions.control.pause" : "missions.control.resume")}
             </button>
             <button type="button" className="mission-quick-stop" disabled={blocked || limitsOpen || teamOpen}
-              data-testid="mission-quick-stop" onClick={() => askToStop("mission-quick-stop")}>
+              data-testid="mission-quick-stop" onClickCapture={ignoreSecondClick} onClick={() => askToStop("mission-quick-stop")}>
               {t("missions.control.stopShort")}
             </button>
           </>
-        ) : settling ? (
-          <span className="muted mission-quick-wait" role="status">
-            {t("missions.control.waitingRuns", { count: waitingRuns })}
-          </span>
         ) : null}
         <button
           ref={controlButton}
@@ -1389,14 +1417,15 @@ function MissionHeader(props: {
                   </button>
                 ) : null}
               </>
-            ) : (
+            ) : null}
+            {mission.state !== "stopping" ? (
               <>
                 {mission.state === "running" ? (
                   <button type="button" role="menuitem" disabled={blocked} onClick={() => void control("pause")} data-testid="mission-pause">
                     {t("missions.control.pause")}
                   </button>
                 ) : null}
-                {mission.state === "paused" ? (
+                {controlAllowed(mission, "resume") ? (
                   <button type="button" role="menuitem" disabled={blocked} onClick={() => void control("resume")} data-testid="mission-resume">
                     {t("missions.control.resume")}
                   </button>
@@ -1412,7 +1441,7 @@ function MissionHeader(props: {
                   {t("missions.control.cancel")}
                 </button>
               </>
-            )}
+            ) : null}
             {draft && !mission.archived_at && !mission.base_snapshot && !mission.follow_up_of &&
               mission.plan_revision === 0 && !runs.length && (
               <button type="button" role="menuitem" disabled={blocked || confirm !== null}
@@ -1494,6 +1523,22 @@ function MissionHeader(props: {
             </button>
           </div>
         ) : null}
+        {confirm === "unpin" ? (
+          <div className="mission-inline-confirm" role="alertdialog" aria-labelledby={`unpin-title-${mission.id}`}
+            aria-describedby={`unpin-body-${mission.id}`} onKeyDown={panelKeys} data-testid="mission-unpin-confirm">
+            <h4 id={`unpin-title-${mission.id}`}>{t("missions.control.unpinTitle")}</h4>
+            <p id={`unpin-body-${mission.id}`}>{t("missions.control.unpinBody")}</p>
+            <button type="button" className="danger" disabled={blocked} onClick={() => {
+              dismissConfirm("mission-pin");
+              void control("unpin");
+            }} data-testid="mission-unpin-ok">
+              {t("missions.control.unpin")}
+            </button>
+            <button type="button" autoFocus onClick={() => dismissConfirm("mission-pin")}>
+              {t("missions.common.cancel")}
+            </button>
+          </div>
+        ) : null}
         {editingRepository && <DraftRepositoryEditor key={mission.id} mission={mission}
           disconnected={props.disconnected} close={() => {
             setRepositoryOpen(false);
@@ -1569,6 +1614,28 @@ function MissionHeader(props: {
             </button>
           </div>
         ) : null}
+        {terminal ? (
+          <button
+            type="button"
+            disabled={startRequested || props.disconnected}
+            aria-disabled={blocked}
+            aria-busy={busy}
+            title={t("missions.control.pinHint")}
+            onClickCapture={ignoreSecondClick}
+            onClick={() => {
+              if (blocked) return;
+              if (!mission.content_pinned_at) {
+                void control("pin");
+                return;
+              }
+              setError(null);
+              setConfirm("unpin");
+            }}
+            data-testid="mission-pin"
+          >
+            {t(mission.content_pinned_at ? "missions.control.unpin" : "missions.control.pin")}
+          </button>
+        ) : null}
         {terminal && mission.archived_at === null ? (
           <button
             type="button"
@@ -1591,6 +1658,8 @@ function MissionHeader(props: {
               retryDisabled={blocked || (lastAction.current === "start" && savingDraftTeam)} onAction={props.onErrorAction}
               heading={lastAction.current === "start" ? t("missions.create.startFailedLead")
                 : lastAction.current === "archive" ? t("missions.control.archiveFailed")
+                : lastAction.current === "pin" ? t("missions.control.pinFailed")
+                : lastAction.current === "unpin" ? t("missions.control.unpinFailed")
                 : lastAction.current === "cancel" ? `${t("missions.control.cancelFailed")} · ID · ${mission.id}`
                 : lastAction.current === "pause" || lastAction.current === "resume"
                   ? t("missions.detail.controlFailed", {

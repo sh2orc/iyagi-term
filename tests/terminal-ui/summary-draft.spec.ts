@@ -101,8 +101,11 @@ test("키보드로 새로 생성한 긴 제안의 끝까지 확인하고 입력�
   const target = await item.locator("header strong").innerText() || await item.getAttribute("data-session-id");
   await expect.soft(preview).toHaveRole("group", { timeout: 500 });
   await expect.soft(preview).toHaveAccessibleName(`AI 명령 제안 — ${target}`, { timeout: 500 });
-  await page.keyboard.press("End");
-  await expect.poll(() => preview.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop)).toBeLessThanOrEqual(1);
+  // CPU가 바쁜 Chromium은 End의 부드러운 스크롤을 움직이지 않은 채 끝내기도 한다(scrollend만 온다). 끝에 닿을 때까지 다시 누른다.
+  await expect(async () => {
+    await page.keyboard.press("End");
+    await expect.poll(() => preview.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop), { timeout: 1000 }).toBeLessThanOrEqual(1);
+  }).toPass({ timeout: 10_000 });
   await page.keyboard.press(tab);
   const insert = item.getByRole("button", { name: "입력창에 넣기" });
   await expect(insert).toBeFocused();
@@ -261,6 +264,33 @@ test("a reviewed summary draft reaches the terminal only through the guarded sen
     unguarded: [],
     guarded: [{ text: "echo reviewed\r", outcome: "sent" }, { text: "echo safe\r", outcome: "OUTPUT_CHANGED" }],
   });
+});
+
+test("요약 행이 만들어지는 순간 초점을 받아도 초점이 나간 뒤 그대로 보이고 눌린다", async ({ page }) => {
+  // WebKit은 첫 화면 갱신 전에 초점을 받은 content-visibility: auto 행을 초점이 안에 있을 때만 그렸다.
+  await page.addInitScript(() => {
+    const observer = new MutationObserver(() => {
+      // 행은 요약을 받기 전에 먼저 만들어진다. 그때부터 있는 체크박스에 초점을 준다.
+      const control = document.querySelector<HTMLInputElement>(".summary-item input");
+      if (!control) return;
+      observer.disconnect();
+      // Tab 이동과 자동화 도구처럼 스타일을 계산한 뒤 초점을 준다.
+      void getComputedStyle(control).display;
+      control.focus();
+    });
+    observer.observe(document, { subtree: true, childList: true });
+  });
+  await openSuggestion(page);
+  const panel = page.locator(".summary-panel");
+  const insert = panel.getByRole("button", { name: "입력창에 넣기" });
+  await expect(panel.locator(".summary-item input")).toBeFocused();
+  await insert.waitFor();
+  await panel.getByRole("button", { name: "요약 닫기" }).focus();
+  // 초점이 나간 결과는 다음 화면 갱신에 반영된다.
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  expect(await insert.evaluate(el => el.checkVisibility({ contentVisibilityAuto: true }))).toBe(true);
+  await insert.click();
+  await expect(panel.getByRole("textbox", { name: "전송할 초안" })).toHaveValue("echo safe");
 });
 
 test("요약 생성 중 다른 터미널을 열고 원래 터미널을 종료하면 늦은 제안이 다시 나타나지 않는다", async ({ page }) => {

@@ -67,6 +67,7 @@ import { decodeResumeInfo, type AgentResumeInfo } from "../features/agentSession
 import type { SettingsGroupId } from "../features/settings/schema";
 import type { CliKind } from "../features/profiles/types";
 import { isFinishedWorkload } from "./workloadState";
+import { keptTabAfterNavigation } from "./keptWorkbench";
 
 export interface PaneExitInfo {
   code: number | null;
@@ -213,6 +214,8 @@ export function sameRelief(a: PaneRelief, b: PaneRelief): boolean {
  */
 export type TabState =
   | { kind: "terminal"; id: string; title: string; root: SplitNode | null; titleEdited?: boolean }
+  | { kind: "fleet"; id: string; title: string; visit: number }
+  | { kind: "ai-office"; id: string; title: string; visit: number; missionId?: string; fromBoard?: boolean; seat?: OfficeSeat }
   | { kind: "mission"; id: string; title: string; missionId: string }
   | { kind: "agent-view"; id: string; title: string; missionId: string; taskId: string };
 
@@ -221,8 +224,8 @@ export const MAX_MISSION_TABS = 16;
 
 export type ModalState =
   | { kind: "close-panes"; leafIds: string[]; tabId?: string; closeAllTabs?: boolean; targetKey?: string }
-  /** 앱 종료 확인 — `sessions`는 살아 있는 터미널(작업) 수. */
-  | { kind: "quit"; sessions: number }
+  /** 앱 종료 확인 — `sessions`는 살아 있는 터미널(작업) 수. `draftLoss`면 그에 앞선 초안 손실 경고다(내용은 싣지 않는다). */
+  | { kind: "quit"; sessions: number; draftLoss?: true }
   | { kind: "about"; version: string }
   | { kind: "memory-diagnostics"; report: string }
   | { kind: "palette" }
@@ -235,7 +238,6 @@ export type ModalState =
   /** 최근 에이전트 세션 목록(04-ui §5) — 이동·이어서 열기·기록 제거. */
   | { kind: "agent-sessions" }
   | { kind: "terminal-overview" }
-  | { kind: "ai-office"; missionId?: string; fromBoard?: boolean; seat?: OfficeSeat }
   /**
    * 끝난 에이전트 대화 여러 개를 한 번에 되살리기 전 확인(대기열 "모두 재개").
    * 한 번에 프로세스 여러 개를 띄우므로 개수를 보이고 확인을 받는다.
@@ -666,7 +668,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
           missionCreate,
         };
       }
-      if (s.tabs.filter((t) => t.kind !== "terminal").length >= MAX_MISSION_TABS) {
+      if (s.tabs.filter((t) => t.kind === "mission" || t.kind === "agent-view").length >= MAX_MISSION_TABS) {
         // 상한 초과: mission 생성/실행을 취소하지 않고 안내만(05 §2).
         return toastUpdate(s, t("missions.tabLimit", { count: MAX_MISSION_TABS }));
       }
@@ -692,7 +694,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         focusedTabId = existing.id;
         return { ...showTabsPage(s), activeTabId: existing.id, focusedLeafId: null };
       }
-      if (s.tabs.filter((t) => t.kind !== "terminal").length >= MAX_MISSION_TABS) {
+      if (s.tabs.filter((t) => t.kind === "mission" || t.kind === "agent-view").length >= MAX_MISSION_TABS) {
         return toastUpdate(s, t("missions.tabLimit", { count: MAX_MISSION_TABS }));
       }
       const tabId = newTabId();
@@ -716,7 +718,8 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       if (s.activeTabId === tabId && focusedLeafId === s.focusedLeafId) return s;
       // Explicit tab navigation leaves the full-width composer. Its draft is saved separately.
       // 뒤로 가기·앞으로 가기 복원도 같은 탭이면 이 경로로 들어온다 — 탭이 실제로 바뀔 때만 닫는다.
-      return { activeTabId: tabId, focusedLeafId, missionCreate: null };
+      // 좁은 창에서 붙잡힌 화면을 떠나는 이동이면 옮겨 간 탭을 붙잡는다 — 아니면 고른 탭 대신 모바일 홈이 뜬다(keptWorkbench.ts).
+      return { activeTabId: tabId, focusedLeafId, missionCreate: null, overviewTargetTabId: keptTabAfterNavigation(s, tabId) };
     }),
 
   cycleTab: (delta, wrap) => {
@@ -1438,7 +1441,8 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     page, modal: null, settingsGroup: null, settingsBindingId: null, settingsBindingOrigin: null, renamingTabId: null,
     overviewTargetTabId: page === "terminal" && (s.modal?.kind === "terminal-overview" ||
       (s.modal?.kind === "mission-list" && s.tabs.some(tab => tab.id === s.activeTabId && tab.kind === "terminal")))
-      ? s.activeTabId : null,
+      // 이미 그 화면이면 바뀌는 것이 없다. 방금 고른 탭의 표시를 지우면 좁은 창에서 모바일 홈이 뜬다(keptWorkbench.ts).
+      ? s.activeTabId : page === s.page ? s.overviewTargetTabId : null,
   })),
   openSettings: (group, bindingId, origin) => set(s => ({
     page: "settings", modal: null, settingsGroup: group, renamingTabId: null,
@@ -1575,7 +1579,7 @@ if (typeof window !== "undefined") {
 }
 
 /** mission 계열 탭의 id — 열림 시점에 store 스스로 만든다(호출자 uuid 불필요). */
-function newTabId(): string {
+export function newTabId(): string {
   return typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
     ? crypto.randomUUID()
     : `tab-${Date.now()}-${Math.random().toString(16).slice(2)}`;

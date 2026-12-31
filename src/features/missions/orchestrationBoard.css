@@ -374,7 +374,7 @@
   .mission-flow-tasks button, .mission-flow-parents button, .mission-flow-parents summary,
   .orchestration-board > p > button,
   .orchestration-board > .orchestration-summary :is(button, input, select),
-  .board-task-list :is(summary, input, select),
+  .board-task-list :is(summary, input, select, p > button),
   .orchestration-card button, .orchestration-card summary { min-height: 44px; }
 }
 

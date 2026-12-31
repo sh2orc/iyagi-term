@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { deferTerminalPaints } from "./paintGate";
+import { deferTerminalPaints, skipPausedSelectionPaints } from "./paintGate";
 
 describe("covered terminal painting", () => {
   it("paints all skipped rows with the latest grid after uncovering, then permits partial paints", () => {
@@ -65,5 +65,57 @@ describe("covered terminal painting", () => {
     const gate = deferTerminalPaints(term, () => true);
     expect(() => gate.dispose()).not.toThrow();
     expect(term.refresh).not.toHaveBeenCalled();
+  });
+});
+
+describe("selection redraw of a paused terminal", () => {
+  // The shape of xterm 6's RenderService: the renderer rebuilds every row on a selection change.
+  class RenderService {
+    _isPaused = false;
+    _needsFullRefresh = false;
+    _needsSelectionRefresh = false;
+    _selectionState: { start: unknown; end: unknown; columnSelectMode: boolean } = { start: undefined, end: undefined, columnSelectMode: false };
+    renderer = vi.fn();
+    handleSelectionChanged(start: unknown, end: unknown, columnSelectMode: boolean) {
+      Object.assign(this._selectionState, { start, end, columnSelectMode });
+      this.renderer(start, end, columnSelectMode);
+    }
+  }
+
+  it("keeps the selection and asks for a repaint on resume instead of drawing while paused", () => {
+    const service = new RenderService();
+    skipPausedSelectionPaints({ _core: { _renderService: service } });
+    service._isPaused = true;
+    // One call per scrolled write of a background terminal.
+    for (let line = 0; line < 30; line++) service.handleSelectionChanged([0, 40 - line], [5, 40 - line], false);
+    expect(service.renderer).not.toHaveBeenCalled();
+    expect(service._selectionState).toEqual({ start: [0, 11], end: [5, 11], columnSelectMode: false });
+    // xterm repaints rows on resume when _needsFullRefresh is set, then the selection.
+    expect(service._needsFullRefresh).toBe(true);
+    expect(service._needsSelectionRefresh).toBe(true);
+  });
+
+  it("draws at once while the terminal is on screen", () => {
+    const service = new RenderService();
+    skipPausedSelectionPaints({ _core: { _renderService: service } });
+    service.handleSelectionChanged([1, 2], [3, 2], true);
+    expect(service.renderer.mock.calls).toEqual([[[1, 2], [3, 2], true]]);
+    expect(service._needsFullRefresh).toBe(false);
+    expect(service._needsSelectionRefresh).toBe(false);
+    // Paused, then shown again: later changes draw directly once more.
+    service._isPaused = true;
+    service.handleSelectionChanged(undefined, undefined, false);
+    service._isPaused = false;
+    service.handleSelectionChanged([0, 0], [1, 0], false);
+    expect(service.renderer.mock.calls).toEqual([[[1, 2], [3, 2], true], [[0, 0], [1, 0], false]]);
+  });
+
+  it("leaves a terminal without these internals untouched", () => {
+    const handleSelectionChanged = vi.fn();
+    const unknown = { handleSelectionChanged };
+    skipPausedSelectionPaints({});
+    skipPausedSelectionPaints({ _core: {} });
+    skipPausedSelectionPaints({ _core: { _renderService: unknown } }); // no pause flag: another xterm version
+    expect(unknown.handleSelectionChanged).toBe(handleSelectionChanged);
   });
 });

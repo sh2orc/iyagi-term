@@ -93,7 +93,9 @@ Current Claude mission runs allow `Read/Glob/Grep`, adding `Edit/Write` for writ
 
 ## Saved OpenCode connections
 
-Automated OpenCode runs use a daemon-owned connection, separate from global CLI authentication. Build the development CLI with `cargo build -p iyagi-termd`. Use the same `--data-dir` as the app if it uses a custom directory. Supply a key on stdin from your secret manager; do not put it in an argument or shell command. For example, on macOS with a key already copied:
+Automated OpenCode runs use a daemon-owned connection, separate from global CLI authentication, so register a key with the daemon once. In the desktop app, open **Settings → AI missions → Manual entry (advanced)**, choose the key type, paste the key under **API key** and select **Register key**. The app runs the command below for you (the key travels on stdin only) and fills in both references. API key connections for Codex and Claude Code work the same way.
+
+To register from a terminal, build the development CLI with `cargo build -p iyagi-termd`. Use the same `--data-dir` as the app if it uses a custom directory. Supply a key on stdin from your secret manager; do not put it in an argument or shell command. For example, on macOS with a key already copied:
 
 ```sh
 pbpaste | ./target/debug/iyagi-termd connection add --preset zai-coding --key-stdin
@@ -226,7 +228,9 @@ Tasks with previous runs, open decisions and automatic verification tasks are ex
 
 ## Waiting for an automatic retry
 
-When a transient connection failure is confirmed before submission, the daemon schedules up to two short retries after cleanup. A provider usage rejection with a valid retry time can schedule a later retry even after these two attempts. Open task details for the scheduled time. The daemon checks the model and cost policy again. It never automatically resends a request the provider may have accepted.
+When a transient connection failure is confirmed before submission, the daemon schedules up to two short retries after cleanup. A provider usage rejection with a valid retry time can schedule a later retry even after these two attempts. Open task details for the scheduled time. The daemon checks the model and cost policy again.
+
+**Waiting to restart after CLI exit** means the first Codex or Claude Code attempt ended with exit code zero and no final result. Once the daemon confirms process termination, it schedules one fresh attempt after five seconds. The first request may still incur charges. This restart excludes pending result saves, runs with approval requests, network or full access, integration and verification tasks, rate limits and exhausted attempt or start limits. If the second attempt ends the same way, review the previous run and choose how to proceed.
 
 Each retry creates a new Run and workspace while preserving the previous failure, model snapshot, and workspace. Changing the model affects the next attempt and keeps the waiting time. Paused missions wait for resume; cancelling the task cancels its retry. Restarting the daemon or retrying a database save does not move the deadline.
 
@@ -316,7 +320,7 @@ Acceptance records that result as the mission's completed result. It does not me
 
 ## How workspace cleanup works
 
-`workspace.usage` reads each mission's workspace count, size, and whether it can be cleaned; `workspace.cleanup` runs only when you click. Nothing is deleted automatically. If usage cannot be read, the screens hide it quietly. Cleanup is rejected for an active mission (`mission_active`) or a mission with a run whose exit is unconfirmed (`run_unreconciled`). The response lists the number removed, the space freed, and kept items with reasons (`dirty`, `run_active`, `not_daemon_owned`, `quarantined`, `unregistered_worktree`, `repository_unavailable`, `status_unavailable`, `deferred`, `remove_failed`). `quarantined` workspaces belong to a run whose outcome was uncertain or confirmed by you, and are kept for inspection. `deferred` items were skipped for time; cleaning up again continues with them.
+`workspace.usage` reads each mission's workspace count, size, and whether it can be cleaned; `workspace.cleanup` runs when you click. The daemon also cleans the workspaces of an ended mission, under the same conditions, 7 days after they last changed. If usage cannot be read, the screens hide it quietly. Cleanup is rejected for an active mission (`mission_active`) or a mission with a run whose exit is unconfirmed (`run_unreconciled`). The response lists the number removed, the space freed, and kept items with reasons (`dirty`, `run_active`, `not_daemon_owned`, `quarantined`, `unregistered_worktree`, `repository_unavailable`, `status_unavailable`, `deferred`, `remove_failed`). `quarantined` workspaces belong to a run whose outcome was uncertain or confirmed by you, and are kept for inspection. `deferred` items were skipped for time; cleaning up again continues with them.
 
 ## Implementation and evidence
 

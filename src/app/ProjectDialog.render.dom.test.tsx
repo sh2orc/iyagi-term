@@ -1,11 +1,14 @@
 import { act, Profiler } from "react";
 import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vitest";
-import { t } from "../i18n";
+import { resolveLanguage, t, useI18nStore } from "../i18n";
 import { useWorkbenchStore } from "../store/workbenchStore";
 import type { SessionController } from "../features/terminal/sessionController";
 import { ControllerContext } from "./controllerContext";
 import { ProjectDialog } from "./ProjectDialog";
+
+// 대화상자는 날짜를 시스템 로캘이 아니라 앱 언어로 적는다.
+const appLanguage = () => resolveLanguage(useI18nStore.getState().language);
 
 function warnsOnUnload() {
   return !window.dispatchEvent(new Event("beforeunload", { cancelable: true }));
@@ -147,7 +150,7 @@ it.each([16, 1000])("프로젝트 %i개에서 검색·이름 입력 중 복구 �
     deleted[0] = { ...deleted[0], id: "0", expires_ms: deleted[0].expires_ms + 60_000 };
     await act(async () => host.querySelector<HTMLButtonElement>("#project-full ~ button")!.click());
     expect(host.querySelector("#undo-rev-0")?.textContent).toContain(t("project.undoIdConflict"));
-    expect(host.querySelector("#undo-rev-0")?.textContent).toContain(new Date(deleted[0].expires_ms).toLocaleTimeString());
+    expect(host.querySelector("#undo-rev-0")?.textContent).toContain(new Date(deleted[0].expires_ms).toLocaleTimeString(appLanguage()));
   } finally {
     act(() => root.unmount());
     format.mockRestore();
@@ -202,7 +205,7 @@ it.each([16, 17, 100, 1000])("동일한 프로젝트 %i개를 새로고침하거
 
     rows[size - 1].name = "Updated";
     rows[size - 1].updated_ms = 86_400_000;
-    const updatedDate = new Date(rows[size - 1].updated_ms).toLocaleString();
+    const updatedDate = new Date(rows[size - 1].updated_ms).toLocaleString(appLanguage());
     format.mockClear();
     await act(async () => refresh.click());
     expect(host.querySelector("li:last-child strong")?.textContent).toBe("Updated");
@@ -392,5 +395,55 @@ it("저장 실패 후에도 연속 검색의 빈 결과를 알리고 검색어�
     act(() => root.unmount());
     host.remove();
     vi.unstubAllGlobals();
+  }
+});
+
+it("프로젝트 목록의 날짜와 복구 기한은 시스템 로캘이 아니라 앱 언어로 적는다 — 언어를 바꾸면 다시 적고, 조회 중에 바꿔도 새 날짜까지 그 언어다", async () => {
+  const saved = useI18nStore.getState().language;
+  const rows = [
+    { id: "0", name: "Current", revision: "1", tabs: 1, bytes: 1024, updated_ms: Date.UTC(2026, 11, 24, 7, 38, 30) },
+    { id: "1", name: "Other", revision: "1", tabs: 2, bytes: 1024, updated_ms: Date.UTC(2026, 11, 23, 7, 38, 30) },
+  ];
+  // 살아 있는 프로젝트와 ID가 겹치는 복구 항목이 있으면 새로고침 단추가 보인다.
+  const deleted = [{ id: "1", revision: "rev-old", name: "Old", expires_ms: Date.now() + 300_000 }];
+  const projects = {
+    id: "0", name: "Current", failed: () => false, subscribe: () => () => undefined,
+    list: vi.fn(async (onDeleted: (items: typeof deleted) => void) => { onDeleted(deleted.slice()); return rows.map(row => ({ ...row })); }),
+  };
+  const host = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(host);
+  const date = (language: "ko" | "en", row = 1) => new Date(rows[row].updated_ms).toLocaleString(language);
+  const until = (language: "ko" | "en") => new Date(deleted[0].expires_ms).toLocaleTimeString(language);
+  const details = (row = 1) => host.querySelector(`#project-details-${row}`)?.textContent ?? "";
+  try {
+    // 두 언어의 표기가 달라야 아래 확인이 언어를 가린다.
+    expect(date("en")).not.toBe(date("ko"));
+    expect(until("en")).not.toBe(until("ko"));
+    act(() => useI18nStore.getState().setLanguage("en"));
+    await act(async () => root.render(
+      <ControllerContext.Provider value={{ projects } as unknown as SessionController}>
+        <ProjectDialog />
+      </ControllerContext.Provider>,
+    ));
+    for (const language of ["en", "ko", "en"] as const) {
+      act(() => useI18nStore.getState().setLanguage(language));
+      expect(details()).toContain(date(language));
+      expect(host.querySelector("#undo-rev-old")?.textContent).toContain(until(language));
+    }
+
+    let reply!: (value: typeof rows) => void;
+    projects.list.mockImplementationOnce(() => new Promise(resolve => { reply = resolve; }));
+    await act(async () => [...host.querySelectorAll("button")].find(button => button.textContent === t("project.refresh"))!.click());
+    expect(projects.list).toHaveBeenCalledTimes(2);
+    act(() => useI18nStore.getState().setLanguage("ko"));
+    // 목록에 없던 시각이어야 새로 적는다 — 다른 줄과 같은 시각이면 이미 적어 둔 표시를 다시 쓴다.
+    rows[1] = { ...rows[1], updated_ms: rows[1].updated_ms + 2 * 86_400_000 };
+    await act(async () => reply(rows.map(row => ({ ...row }))));
+    expect(details()).toContain(date("ko"));
+    expect(details(0)).toContain(date("ko", 0));
+  } finally {
+    act(() => root.unmount());
+    host.remove();
+    act(() => useI18nStore.getState().setLanguage(saved));
   }
 });

@@ -1164,7 +1164,10 @@ mod tests {
     }
     #[test]
     fn admit_reserves_counts_and_reports_guard_info() {
-        let ledger = ReservationLedger::new(config(8));
+        let ledger = ReservationLedger::new(AdmissionConfig {
+            managed_concurrency: 2,
+            ..config(8)
+        });
         let guard = ledger
             .try_admit_and_reserve(&healthy_host(16 * GIB, 10 * GIB), id(1), request())
             .expect("empty host admits");
@@ -1981,7 +1984,10 @@ mod tests {
 
     #[test]
     fn hundred_racing_launches_hit_the_concurrency_cap_exactly() {
-        let ledger = ReservationLedger::new(config(8));
+        let ledger = ReservationLedger::new(AdmissionConfig {
+            managed_concurrency: 2,
+            ..config(8)
+        });
         let host = healthy_host(16 * GIB, 10 * GIB);
         let admits = AtomicUsize::new(0);
         let denials: Mutex<Vec<QueueReason>> = Mutex::new(Vec::new());

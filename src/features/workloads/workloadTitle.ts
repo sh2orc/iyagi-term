@@ -13,7 +13,7 @@
 import type { WorkloadSummary } from "../../generated/WorkloadSummary";
 import type { PaneMeta } from "../../store/workbenchStore";
 import { isShellExitTitle, rememberedWorkload, workloadHostId, type WorkloadMemory } from "../../store/workloadMemory";
-import { persistedTitle } from "../terminal/osc";
+import { persistedTitle, withoutStatusGlyph } from "../terminal/osc";
 import { terminalDisplayTitle } from "../terminal/shellEnvironment";
 import { normalizeHostId } from "../bridge/hostKeys";
 
@@ -42,6 +42,15 @@ export function displayTitle(workload: ListedWorkload, memory: WorkloadMemory, l
   const title = liveTitle ?? rememberedWorkload(memory, workload.workload_id, workloadHostId(workload))?.title ?? workload.title;
   // 실행 중인 제목과 기억한 제목 모두 스피너 프레임을 제거하되 고정 접두사는 남긴다.
   return terminalDisplayTitle(persistedTitle(title));
+}
+
+/**
+ * 화면 낭독기가 읽는 작업 이름: 보이는 제목에서 맨 앞 상태 글리프를 뗀다 — 스피너의 어느 프레임이든 같은 이름이라
+ * 프레임마다 바뀌지 않는다(저장용 목록에 없는 스피너 글리프도). 글리프뿐이라 남는 이름이 없으면 실행 제목으로
+ * 부른다. 보이는 제목은 바꾸지 않는다(스피너가 그대로 돈다).
+ */
+export function spokenTitle(shown: string, workload: ListedWorkload): string {
+  return withoutStatusGlyph(shown).trim() || displayTitle(workload, {});
 }
 
 /** 대기열 전체에서 공유한다. 작업 ID와 세션 ID가 서로 다른 창에 맞으면 먼저 나온 유효한 제목을 쓴다. */

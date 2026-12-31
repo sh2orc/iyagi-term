@@ -26,6 +26,7 @@ import { useI18n } from "../../i18n";
 import { createVisibleTicker } from "../visibleTicker";
 import { useMissionStore, type MissionStoreState } from "./store";
 import { useHostWaitText } from "./hostWait";
+import { useResultSaveStatus } from "./lastOutput";
 import { useEditWaits } from "./useEditWaits";
 import { useReplyDrafts } from "./decisionAnswers";
 import { EditOwnerContact, EditWaitLinks, WaitingDecision } from "./TaskPrerequisites";
@@ -93,6 +94,12 @@ export function TeamList(props: TeamListProps): JSX.Element {
   const i18n = useI18n();
   const { t } = i18n;
   const tasks = useMissionStore(useShallow((s) => selectTaskList(s, props.missionId)));
+  // Before the first snapshot, no tasks means not read yet, not an empty mission.
+  const unread = useMissionStore(s => {
+    const sync = s.sync[props.missionId];
+    if (tasks.length || !sync || sync.hasSnapshot) return null;
+    return props.disconnected || sync.error !== null ? "missions.sync.failed" : "missions.sync.loading";
+  });
   const liveRuns = useMissionStore((s) => selectLiveRunCount(s, props.missionId));
   const doneTasks = useMissionStore((s) => selectSucceededTaskCount(s, props.missionId));
   const openDecisions = useMissionStore(useShallow(s => selectOpenDecisions(s, props.missionId)));
@@ -248,11 +255,11 @@ export function TeamList(props: TeamListProps): JSX.Element {
       <header className="mission-team-header">
         <div className="mission-team-title-row">
           <h3 className="mission-team-title">{t("missions.page.teamTitle")}</h3>
-          <span className="mission-team-counters" data-testid="team-counters">
+          {!unread && <span className="mission-team-counters" data-testid="team-counters">
             <span className="counter-live">{t("missions.team.liveCount", { count: liveRuns })}</span>
             <span className="counter-done">{t("missions.team.doneCount", { count: doneTasks - repairs.applying.size })}</span>
             <span className="counter-decisions">{t("missions.team.decisionCount", { count: openDecisions.length })}</span>
-          </span>
+          </span>}
         </div>
         <div className="mission-team-filters" role="group" aria-label={t("missions.list.filterAria")}>
           {FILTERS.map((filter) => (
@@ -309,7 +316,7 @@ export function TeamList(props: TeamListProps): JSX.Element {
       </header>
       <p className={rows.length === 0 ? "mission-team-empty muted" : "mission-sr-only"}>
         <span id={statusId} role="status">
-          {rows.length === 0 && t(tasks.length === 0 ? "missions.team.empty" : "missions.team.noMatch")}
+          {rows.length === 0 && t(unread ?? (tasks.length === 0 ? "missions.team.empty" : "missions.team.noMatch"))}
         </span>
         {rows.length === 0 && tasks.length > 0 && <>{" "}
           <button type="button" onClick={() => {
@@ -407,7 +414,9 @@ const TeamRow = memo(function TeamRow(props: {
     : taskStatusDisplay(task, liveRunState, props.decision?.kind === "approval");
   const dependencyWait = waitsForDependency(task) || (!!repairOwner && task.state === "blocked");
   const automatic = automaticWaitKey(task);
-  const stateClass = display.labelKey === "missions.taskStatus.awaitingInput" || (applying && props.decision)
+  const saving = useResultSaveStatus(task.state === "running" && primaryRun?.id === task.active_run_id &&
+    display.labelKey !== "missions.taskStatus.awaitingInput" ? primaryRun : null);
+  const stateClass = saving ? "saving" : display.labelKey === "missions.taskStatus.awaitingInput" || (applying && props.decision)
     ? "awaiting_input" : dependencyWait || automatic || repairOwner || applying ? "planned" : task.state;
   const decision = props.decision;
   const action = decision && t(applying && decision.kind === "plan" ? "missions.requiredRepair.review"
@@ -432,7 +441,7 @@ const TeamRow = memo(function TeamRow(props: {
         data-testid="team-row"
       >
         <span className={`mission-task-status status-${stateClass}`} aria-hidden="true">
-          {display.glyph}
+          {saving ? "◷" : display.glyph}
         </span>
         <span className="mission-task-title">{task.title}</span>
         <span className="mission-task-meta">
@@ -451,7 +460,7 @@ const TeamRow = memo(function TeamRow(props: {
           ) : null}
         </span>
         <span className={`mission-task-state-label state-${stateClass}`}>
-          {t(props.editWait ? "missions.team.editWait" : automatic ? "missions.flow.waiting" : display.labelKey)}
+          {t(saving ?? (props.editWait ? "missions.team.editWait" : automatic ? "missions.flow.waiting" : display.labelKey))}
         </span>
       </button>
       {/* 보조 정보(05 §5 상태표의 추가 정보 열) */}
@@ -476,7 +485,7 @@ const TeamRow = memo(function TeamRow(props: {
           <span className="muted" data-testid="ready-reason">{props.readyReason}</span>}
         {props.onOpenInstructions && (task.active_run_id ? liveRunState : taskMatchesFilter(task.state, "waiting")) &&
           <TaskDeliveryLink task={task} open={props.onOpenInstructions} />}
-        {task.state === "running" && primaryRun && liveRunState && stateClass !== "awaiting_input" ? (
+        {!saving && task.state === "running" && primaryRun && liveRunState && stateClass !== "awaiting_input" ? (
           <RunningActivity run={primaryRun} />
         ) : null}
         {showHistory ? (
@@ -508,7 +517,7 @@ const TeamRow = memo(function TeamRow(props: {
                 onClick={() => props.onOpenAttempt?.(run)}>{t("missions.team.attempt", { n: run.attempt })} ↗</button>
                 : t("missions.team.attempt", { n: run.attempt })}
               {model && <> · {model}</>}
-              <span className="muted"> · {report ? t(report) : runStateLabel(t, run.state)}</span>
+              <span className="muted"> · {report ? t(report) : saving && run.id === primaryRun?.id ? t(saving) : runStateLabel(t, run.state)}</span>
             </li>;
           })}
         </ul>

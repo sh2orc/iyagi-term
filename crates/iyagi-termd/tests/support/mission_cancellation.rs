@@ -245,6 +245,58 @@ fn late_approval_or_disconnect_does_not_revive_a_cancelled_task() {
     }
 }
 
+/// A start the provider reported just before the cancel can be committed just
+/// after it. That commit loses as a conflict (it once panicked the actor), and
+/// the retry on the cancelled state changes no state.
+#[test]
+fn a_start_that_raced_a_cancel_conflicts_and_its_retry_revives_nothing() {
+    let rig = Rig::new(true, &["status", "--porcelain"]);
+    let _ = prepared_exec(&rig);
+    let read = rig.snapshot();
+    let (mut run, task) = (read.runs[0].clone(), read.tasks[0].clone());
+    assert_eq!(task.state, TaskState::Running);
+    run.state = RunState::Running;
+    control(&rig, "cancel");
+    let states = || {
+        let s = rig.snapshot();
+        (s.mission.state, s.tasks[0].state, s.runs[0].state)
+    };
+    let cancelled = (
+        MissionState::Stopping,
+        TaskState::Cancelled,
+        RunState::Stopping,
+    );
+    assert_eq!(states(), cancelled);
+    let late = workflow::commit_upserts(
+        &rig.service,
+        read.mission,
+        "engine.adapter_event",
+        "late start",
+        MissionEventType::Changed,
+        vec![
+            Entity::Run(Box::new(run.clone())),
+            Entity::Task(Box::new(task)),
+        ],
+    );
+    assert_eq!(late.unwrap_err().code, MissionErrorCode::RevisionConflict);
+    assert_eq!(states(), cancelled);
+    rig.service
+        .apply_adapter_event(
+            &rig.id,
+            &AdapterEvent::Started {
+                run_id: run.id.clone(),
+                fencing_token: run.fencing_token.get(),
+                provider_session_id: Some("late-session".into()),
+                provider_turn_id: None,
+            },
+            None,
+        )
+        .unwrap();
+    assert_eq!(states(), cancelled);
+    let stored = rig.snapshot().runs[0].clone();
+    assert_eq!(stored.provider_session_id.as_deref(), Some("late-session"));
+}
+
 /// Stopping through one decision retires the others, and a finished mission
 /// takes no late answers (a "revise" would otherwise add work to it).
 #[test]
@@ -824,4 +876,51 @@ fn optional_unstarted_work_is_not_silently_skipped_at_integration() {
     assert_eq!(rig.snapshot().mission, before.mission);
     accept(&rig);
     actor.shutdown();
+}
+
+#[test]
+fn cancelling_an_unsent_run_releases_the_workspace_prepared_for_it() {
+    for whole_mission in [false, true] {
+        let rig = Rig::new(true, &["status", "--porcelain"]);
+        rig.service.dispatch_tick().unwrap();
+        // The lease is recorded before Git runs, so a pause, a restart or a Git
+        // failure in between leaves an unsent run that owns a workspace.
+        let root = rig.dir.path().join("missions");
+        let blocker = root.join(rig.id.as_str()).join("workspaces");
+        std::fs::create_dir_all(blocker.parent().unwrap()).unwrap();
+        std::fs::write(&blocker, "").unwrap();
+        let intent = rig.storage.mission_outbox().unwrap().remove(0);
+        assert!(rig.service.prepare_run(&intent, &root).is_err());
+        std::fs::remove_file(&blocker).unwrap();
+        let held = rig.snapshot();
+        assert_eq!(held.runs[0].dispatch_state, RunDispatchState::Unsent);
+        assert_eq!(
+            held.workspaces[0].writer_run_id.as_ref(),
+            Some(&held.runs[0].id)
+        );
+        if whole_mission {
+            rpc(
+                &rig.service,
+                &rig.conn,
+                "mission.control",
+                json!({"request_id":Id::generate(),"mission_id":rig.id,
+                    "expected_revision":held.mission.revision,"action":"cancel"}),
+            );
+        } else {
+            cancel(&rig, &held.tasks[0]);
+        }
+        let cancelled = rig.snapshot();
+        assert_eq!(cancelled.runs[0].state, RunState::Cancelled);
+        assert_eq!(cancelled.workspaces[0].state, WorkspaceState::Retained);
+        assert!(cancelled.workspaces[0].writer_run_id.is_none());
+        if !whole_mission {
+            rpc(
+                &rig.service,
+                &rig.conn,
+                "mission.task.control",
+                task_params(&rig, &held.tasks[0], "retry"),
+            );
+            assert_eq!(rig.snapshot().tasks[0].state, TaskState::Ready);
+        }
+    }
 }

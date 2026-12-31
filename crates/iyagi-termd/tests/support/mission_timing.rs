@@ -101,6 +101,80 @@ fn checkpoint_pause_resume_and_request_replay_account_only_active_intervals() {
 }
 
 #[test]
+fn exited_process_waiting_for_result_stops_checkpoints_but_keeps_its_slot() {
+    let (rig, clock) = rig();
+    let mut actor = rig.actor(hold());
+    rig.tick_until(&mut actor, |s| {
+        s.runs.iter().any(|r| r.state == RunState::Running)
+    });
+    let snapshot = rig.snapshot();
+    let mut run = snapshot.runs[0].clone();
+    let ended_at = "2026-12-21T18:12:12.928Z";
+    let exec = ExecRecord {
+        id: Id::generate(),
+        mission_id: rig.id.clone(),
+        run_id: run.id.clone(),
+        state: ExecState::Exited,
+        identity: None,
+        group_kind: None,
+        group_reference: None,
+        group_identity: None,
+        resource_policy: run
+            .binding_snapshot
+            .as_ref()
+            .unwrap()
+            .resource_policy
+            .clone(),
+        launch_manifest_ref: workflow::store_artifact(
+            &ArtifactStore::new(rig.storage.clone(), rig.dir.path().join("missions")),
+            &rig.id,
+            "application/json",
+            b"{}",
+        )
+        .unwrap(),
+        owner_daemon_id: Id::generate(),
+        started_at: run.started_at.clone(),
+        ended_at: Some(ended_at.into()),
+        exit_code: Some(0),
+    };
+    run.exec_id = Some(exec.id.clone());
+    advance(&clock, Duration::from_millis(1200));
+    workflow::commit_upserts(
+        &rig.service,
+        snapshot.mission,
+        "fixture.exec_exit",
+        "exit",
+        MissionEventType::Changed,
+        vec![Entity::Exec(Box::new(exec)), Entity::Run(Box::new(run))],
+    )
+    .unwrap();
+    let saved = rig.snapshot();
+    assert_eq!(saved.mission.active_time_ms.get(), 1200);
+    assert_eq!(saved.runs[0].active_time_ms.get(), 1200);
+    advance(&clock, Duration::from_secs(3600));
+    actor.tick().unwrap();
+    let after = rig.snapshot();
+    assert_eq!(after.mission.revision, saved.mission.revision);
+    assert_eq!(after.runs[0].state, RunState::Running);
+    assert_eq!(
+        after.tasks[0].active_run_id.as_ref(),
+        Some(&after.runs[0].id)
+    );
+    let progress = rpc(
+        &rig.service,
+        &rig.conn,
+        "mission.progress",
+        json!({"mission_ids": [rig.id]}),
+    );
+    let row = &progress["items"][0];
+    assert_eq!(row["running"], 0);
+    assert_eq!(row["finalizing"], 1);
+    assert_eq!(row["finalizing_since"], ended_at);
+    assert_eq!(row["done"], 0);
+    assert_eq!(row["running_binding_ids"], json!([]));
+}
+
+#[test]
 fn parallel_runs_and_pausing_do_not_multiply_mission_time() {
     let (rig, clock) = rig();
     let mut snapshot = rig.snapshot();
@@ -435,7 +509,7 @@ fn a_commit_outside_the_state_table_panics_but_a_test_seed_does_not() {
     task.state = term_contracts::mission::types::TaskState::Succeeded;
     workflow::commit_upserts(
         &rig.service,
-        snapshot.mission,
+        snapshot.mission.clone(),
         "fixture.state",
         "seed",
         MissionEventType::Changed,
@@ -443,6 +517,16 @@ fn a_commit_outside_the_state_table_panics_but_a_test_seed_does_not() {
     )
     .unwrap();
     task.state = term_contracts::mission::types::TaskState::Ready;
+    // The same edge on an older revision only lost a race: a conflict, not a panic.
+    let late = workflow::commit_upserts(
+        &rig.service,
+        snapshot.mission,
+        "engine.reopen",
+        "late",
+        MissionEventType::Changed,
+        vec![Entity::Task(Box::new(task.clone()))],
+    );
+    assert_eq!(late.unwrap_err().code, MissionErrorCode::RevisionConflict);
     let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         workflow::commit_upserts(
             &rig.service,

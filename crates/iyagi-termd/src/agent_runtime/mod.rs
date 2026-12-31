@@ -159,6 +159,13 @@ pub enum AdapterEvent {
         code: MissionErrorCode,
         message: String,
     },
+    // End of a started CLI stream with no final envelope. The mission service
+    // separately checks the supervised process exit before scheduling a retry.
+    ExitedWithoutResult {
+        run_id: Id,
+        fencing_token: u64,
+        message: String,
+    },
     // A completed provider answer rejected by the result schema/plan validator.
     // Transport, authentication and local preparation errors never use this.
     InvalidResult {
@@ -195,6 +202,7 @@ impl AdapterEvent {
             | AdapterEvent::RateLimited { run_id, .. }
             | AdapterEvent::Result { run_id, .. }
             | AdapterEvent::Failed { run_id, .. }
+            | AdapterEvent::ExitedWithoutResult { run_id, .. }
             | AdapterEvent::InvalidResult { run_id, .. }
             | AdapterEvent::FailedBeforeSubmission { run_id, .. }
             | AdapterEvent::Disconnected { run_id, .. } => run_id,
@@ -212,6 +220,7 @@ impl AdapterEvent {
             | AdapterEvent::RateLimited { fencing_token, .. }
             | AdapterEvent::Result { fencing_token, .. }
             | AdapterEvent::Failed { fencing_token, .. }
+            | AdapterEvent::ExitedWithoutResult { fencing_token, .. }
             | AdapterEvent::InvalidResult { fencing_token, .. }
             | AdapterEvent::FailedBeforeSubmission { fencing_token, .. }
             | AdapterEvent::Disconnected { fencing_token, .. } => *fencing_token,
@@ -223,6 +232,7 @@ impl AdapterEvent {
             self,
             AdapterEvent::Result { .. }
                 | AdapterEvent::Failed { .. }
+                | AdapterEvent::ExitedWithoutResult { .. }
                 | AdapterEvent::InvalidResult { .. }
                 | AdapterEvent::FailedBeforeSubmission { .. }
                 | AdapterEvent::Disconnected { .. }

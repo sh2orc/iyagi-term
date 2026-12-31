@@ -30,6 +30,8 @@ use crate::orchestrator::{self, LaunchOutcome};
 use crate::sessions::{self, SessionEntry, ViewEntry};
 use crate::state::{ConnRole, DaemonState};
 
+mod mission_lane;
+
 /// What the connection loop should do after routing one request.
 pub enum Outcome {
     /// Send this encoded response frame.
@@ -498,6 +500,16 @@ pub async fn route(
                     RpcError::new(ErrorCode::InvalidArgument, "invalid palette request")
                 })?;
                 encode(&crate::automation::palette::request(&state, input)?).map(Some)
+            })
+            .await
+        }
+        methods::TERMINAL_LINK => {
+            let params = request.params.clone();
+            run_blocking(move || {
+                let input = serde_json::from_value(params).map_err(|_| {
+                    RpcError::new(ErrorCode::InvalidArgument, "invalid terminal link request")
+                })?;
+                encode(&crate::automation::links::request(&state, input)?).map(Some)
             })
             .await
         }
@@ -1632,7 +1644,12 @@ fn schedule_create(
     params
         .validate(now)
         .map_err(|message| RpcError::new(ErrorCode::InvalidArgument, message))?;
-    if state.session(&params.session_id).is_none() {
+    // 끝난 세션의 기록은 보관 링에 남아 있어 조회된다 — 종료 훅이 이미 지나갔으니 받지 않는다.
+    // shortcut: 종료 훅과 actor_finalized 사이 몇 ms에 온 요청은 pending으로 남는다(만료 때 session-gone), 문제가 되면 훅을 플래그 뒤로 옮기고 저장 뒤에 다시 본다.
+    if state
+        .session(&params.session_id)
+        .is_none_or(|session| session.actor_finalized.load(Ordering::Acquire))
+    {
         return Err(RpcError::new(
             ErrorCode::InvalidArgument,
             "session not found",
@@ -4090,12 +4107,15 @@ mod tests {
         let reply = reply.await;
         assert_eq!(reply["id"], "probe");
         assert!(reply.get("error").is_some(), "no such binding: {reply}");
-        // Every other mission RPC is still answered in wire order.
+        // Every other mission RPC is answered off the loop too, in wire order among
+        // themselves (`mission_lane`).
         let list = RpcRequest::new("list", "mission.list", serde_json::json!({}));
-        assert!(matches!(
-            route(state, &conn, ConnRole::Control, None, &list, &mut 0).await,
-            Outcome::Reply(_)
-        ));
+        let Outcome::Deferred(reply) =
+            route(state, &conn, ConnRole::Control, None, &list, &mut 0).await
+        else {
+            panic!("mission.list held the connection's request loop");
+        };
+        assert_eq!(reply.await["id"], "list");
     }
 
     /// 셸 pid가 재사용되면(같은 pid, 다른 시작 토큰) 그 프로세스의 hook 보고를
@@ -4857,6 +4877,7 @@ mod tests {
             methods::AUTOMATION_VERSIONS,
             methods::AUTOMATION_HEALTH,
             methods::TERMINAL_PALETTE,
+            methods::TERMINAL_LINK,
             methods::TERMINAL_PROJECT,
             methods::AUTOMATION_FIELDS,
             methods::AUTOMATION_CONTEXT,
@@ -4878,7 +4899,7 @@ mod tests {
             methods::AUTOMATION_AI_MODELS,
             methods::DAEMON_SHUTDOWN,
         ];
-        assert_eq!(all.len(), 50, "every spec method is routed");
+        assert_eq!(all.len(), 51, "every spec method is routed");
     }
 }
 
@@ -4947,6 +4968,20 @@ async fn dispatch_mission(
             methods::BINDING_PROBE | methods::RUNTIME_DETECT
         )
     };
+    // `workspace.usage` only reads, and walks sizes and asks Git for up to 3 s: it is answered
+    // off the loop as well (`tests/workspace_usage_off_loop.rs`).
+    let off_loop = starts_cli || method == term_contracts::mission::rpc::methods::WORKSPACE_USAGE;
+    // Every other mission RPC is answered off the loop as well, in wire order among themselves:
+    // its place is taken here, while dispatching (`tests/workspace_usage_off_loop.rs`).
+    let turn = (!off_loop).then(|| mission_lane::enter(&conn));
+    let refused = serde_json::json!({
+        "v": term_contracts::rpc::PROTOCOL_VERSION,
+        "id": request.id,
+        "error": MissionRpcError::new(
+            MissionErrorCode::Internal,
+            "this connection's mission requests were interrupted before this one finished",
+        ),
+    });
     let admission = state.clone();
     let work = move || {
         // Control, cancellation and recovery must remain available at capacity.
@@ -4958,10 +4993,23 @@ async fn dispatch_mission(
             None
         };
         let handle = || service.handle(&conn, &method, &params);
-        match &_lease {
+        let handled = match &_lease {
             Some(call) => call.measure_result(handle),
             None => handle(),
+        };
+        // Off the request loop a connection can close before its request ends, and what the
+        // request then caches for it (`mission.snapshot`) would never be released.
+        // `remove_connection` forgets the connection first and releases its cache after, so
+        // a cache entry that missed that release is caught here.
+        let closed = !admission
+            .connections
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains_key(&conn);
+        if closed {
+            service.drop_connection(&conn);
         }
+        handled
     };
     let reply = async move {
         // They used to queue on the request loop. Keep one at a time: each asks
@@ -5001,12 +5049,17 @@ async fn dispatch_mission(
             }),
         }
     };
-    if starts_cli {
+    let Some(turn) = turn else {
         // Running a CLI takes over a second. Awaited inline it held every later
         // request on this connection, typed input included (see `defer_blocking`).
-        Outcome::Deferred(Box::pin(reply))
+        return Outcome::Deferred(Box::pin(reply));
+    };
+    let crowded = turn.crowded;
+    let ordered = async move { mission_lane::run(turn, reply).await.unwrap_or(refused) };
+    if crowded {
+        Outcome::Reply(ordered.await)
     } else {
-        Outcome::Reply(reply.await)
+        Outcome::Deferred(Box::pin(ordered))
     }
 }
 

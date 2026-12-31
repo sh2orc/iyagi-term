@@ -115,6 +115,8 @@
   color: inherit;
   overflow-wrap: anywhere;
   line-height: 1.5;
+  /* 창은 pane 머리글 안에 그려져 머리글의 nowrap을 물려받는다 — 긴 제목 끝의 터미널 이름이 창 밖으로 밀리지 않게 줄을 바꾼다. */
+  white-space: normal;
 }
 .pane-review-dialog::backdrop { background: rgb(0 0 0 / 60%); }
 .pane-review-dialog h2 { margin: 0 0 12px; font-size: 16px; }

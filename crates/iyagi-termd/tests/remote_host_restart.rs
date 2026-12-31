@@ -4,7 +4,8 @@
 //!
 //! The device keeps its pairing (no new code) and the host its identity, the
 //! remote listener reopens by itself, a revoked device stays revoked, and the
-//! terminal that ran before the restart is reported as interrupted.
+//! terminal that ran before the restart is reported as interrupted under the
+//! session id it had, so a device can still open its output.
 //!
 //! The app keeps one QUIC connection per host (`IrohTransport`). A phone that
 //! was connected during the restart must get back through it at once: a
@@ -301,6 +302,21 @@ async fn restart_under_a_paired_phone(stop: Stop) -> Restart {
         .cloned()
         .expect("the old terminal is listed");
     assert_eq!(old_terminal["state"], "INTERRUPTED", "{old_terminal}");
+
+    // It keeps its session id: a device's saved pane opens what it printed.
+    assert_eq!(
+        old_terminal["session_id"],
+        session.as_str(),
+        "{old_terminal}"
+    );
+    let attached = call(
+        &tablet.control,
+        "session.attach",
+        json!({"session_id": session, "view_id": Uuid::new_v4().to_string(), "access": "reader"}),
+    )
+    .await;
+    assert_eq!(attached["exited"], true, "{attached}");
+    wait_for_text(&mut tablet.data_events, "before-42").await;
 
     // A new terminal works.
     let (_, session, epoch) = start_shell(&tablet).await;

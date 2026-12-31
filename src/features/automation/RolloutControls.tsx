@@ -86,7 +86,9 @@ export function RolloutStatus({ book, labelFor, busy, run, paused }: {
   // 서머타임 종료로 현지 시각이 반복될 수 있어 각 시점의 UTC 오프셋을 함께 표시한다.
   const formatTime = (ms: number) => new Date(ms).toLocaleString(language, { timeZoneName: "longOffset" });
   const deadline = pilot.started_at_ms + plan.observe_seconds * 1000;
-  return <section className="automation-rollout" aria-label={t("automation.roll.title")}>
+  // 누르고 있는 Enter의 반복은 받지 않는다: 확인을 연 Enter가 초점을 받은 취소를 누르고, 초점이 돌아온 단추가 확인을 다시 열었다.
+  return <section className="automation-rollout" aria-label={t("automation.roll.title")}
+    onKeyDown={event => { if (event.key === "Enter" && event.repeat) event.preventDefault(); }}>
     <h3>{t("automation.roll.title")} · v{pilot.stable} → v{pilot.candidate}</h3>
     <p aria-live="polite" aria-atomic="true">
       <strong>{t(`automation.roll.${phase}`)}</strong> {stopReason}

@@ -958,6 +958,60 @@ describe("RunDetail 활동", () => {
     return { ...ui, switchTab: (tab: "activity" | "changes") => ui.rerender(view(tab)) };
   }
 
+  it("읽기에서 붙은 진행 설명과 목록을 나누고 명령과 코드 블록을 보존한다", async () => {
+    const client = installMockClient({ resourceIntervalMs: 0 });
+    const text = [
+      "## 진행 상황", "확인했습니다.이제 **통합**합니다.", "", "- `main.rs` 수정",
+      "```sh", "echo **그대로**", "```", "[command:failed] echo `command`", "<img src=x>",
+    ].join("\n");
+    const body = await uploadMockText(client, text);
+    const activity = vi.spyOn(client, "missionActivity").mockResolvedValue({
+      body_ref: body, next_offset: body.bytes, complete: true,
+    });
+    const ui = openRunningActivity();
+    try {
+      await flushAsync();
+      const log = ui.container.querySelector("[data-testid=activity-log]")!;
+      expect(log.querySelector("[data-reading-row=heading]")?.textContent).toBe("진행 상황");
+      expect(log.querySelector("[data-reading-row=prose] br")).not.toBeNull();
+      expect(log.querySelector("b")?.textContent).toBe("통합");
+      expect(log.querySelector("[data-reading-row=bullet] code")?.textContent).toBe("main.rs");
+      expect(log.textContent).toContain("echo **그대로**");
+      expect(log.querySelector("[data-reading-row=problem]")?.textContent).toContain("echo `command`");
+      expect(log.querySelector("img")).toBeNull();
+      expect(log.textContent).toContain("<img src=x>");
+      click(ui.container.querySelector(".activity-presentation button:last-child"));
+      expect(log.querySelector(".activity-reader")).toBeNull();
+      expect(log.textContent).toContain("## 진행 상황\n확인했습니다.이제 **통합**합니다.");
+      expect(log.textContent).toContain("- `main.rs` 수정");
+      expect(activity).toHaveBeenCalledOnce();
+    } finally { ui.unmount(); client.dispose(); }
+  });
+
+  it("형식을 바꿔도 고정한 기록과 검색어를 유지하고 실행 중 가능한 조작만 표시한다", async () => {
+    const client = installMockClient({ resourceIntervalMs: 0 });
+    const body = await uploadMockText(client, "준비\n`update.ts` 확인\n진행 중");
+    vi.spyOn(client, "missionActivity")
+      .mockResolvedValueOnce({ body_ref: body, next_offset: body.bytes, complete: false })
+      .mockResolvedValue({ body_ref: null, next_offset: body.bytes, complete: false });
+    const ui = openRunningActivity();
+    try {
+      await flushAsync();
+      const controls = ui.container.querySelector(".mission-task-actions")!;
+      expect(controls.querySelector("[data-testid=instruct-toggle]")).not.toBeNull();
+      expect(controls.querySelector("[data-testid=task-cancel]")).not.toBeNull();
+      expect(controls.querySelector("[data-testid=task-reassign]")).toBeNull();
+      expect(controls.textContent).toContain(t("missions.detail.modelAfterStop"));
+      click(ui.container.querySelector("[data-testid=activity-pin]"));
+      const input = ui.container.querySelector<HTMLInputElement>(".mission-activity-search input")!;
+      setValue(input, "update.ts");
+      click(ui.container.querySelector(".activity-presentation button:last-child"));
+      expect(input.value).toBe("update.ts");
+      expect(ui.container.querySelector("[data-testid=activity-log]")?.textContent).toBe("`update.ts` 확인");
+      expect(ui.container.querySelector("[data-testid=activity-latest]")?.textContent).toBe(t("missions.detail.activityUnpin"));
+    } finally { ui.unmount(); client.dispose(); }
+  });
+
   async function setWindowHidden(value: boolean) {
     Object.defineProperty(document, "hidden", { configurable: true, value });
     await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
@@ -3324,6 +3378,46 @@ describe("RunDetail 제어", () => {
       expect(control).toHaveBeenCalledTimes(1);
       expect(control).toHaveBeenCalledWith(expect.objectContaining({ task_id: task.id, action: "retry" }));
     } finally {
+      ui.unmount();
+      useMissionStore.setState({ syncMission: originalSync });
+    }
+  });
+
+  it("오피스에서 미전송 실패 후 설치 확인만 세 번 하고 작업 재시도는 한 번 보낸다", async () => {
+    const client = installMockClient();
+    const mission = fakeMission();
+    const binding = { ...compatibleBinding(), runtime: "claude" as const, provider_id: "anthropic", model_id: "saved" };
+    mission.policy.allowed_binding_ids = [binding.id];
+    const task = fakeTask(mission.id, "failed", { binding_id: binding.id, ordinal: 5 });
+    const run = fakeRun(mission.id, task, "failed", {
+      binding_snapshot: binding, ended_at: mission.updated_at, failure_code: "CAPABILITY_UNSUPPORTED",
+      retry_evidence: { basis: "request_not_submitted", observed_at_unix_ms: "1", retry_after_unix_ms: null },
+    });
+    task.active_run_id = null;
+    seedStore({ missions: [mission], tasks: [task], runs: [run] });
+    const originalSync = useMissionStore.getState().syncMission;
+    useMissionStore.setState({ syncMission: async () => recordTaskSnapshot(mission) });
+    vi.spyOn(client, "bindingList").mockResolvedValue({ bindings: [binding] });
+    const probe = vi.spyOn(client, "bindingProbe")
+      .mockResolvedValueOnce({ installation: "timed_out", binding, models: [] })
+      .mockResolvedValueOnce({ installation: "failed", binding, models: [] })
+      .mockResolvedValue({ installation: "verified", binding, models: [] });
+    const control = vi.spyOn(client, "missionTaskControl").mockResolvedValue(result(mission));
+    const ui = renderUi(<RunDetail office officeRecovery={{ kind: "retry", showDetail: noop }}
+      mission={mission} task={task} detailTab="activity" onDetailTabChange={noop} />);
+    try {
+      await flushAsync();
+      vi.useFakeTimers();
+      click(ui.container.querySelector(".office-retry-now"));
+      await act(async () => { await vi.advanceTimersByTimeAsync(600); });
+      expect(probe).toHaveBeenCalledTimes(2);
+      expect(control).not.toHaveBeenCalled();
+      await act(async () => { await vi.advanceTimersByTimeAsync(1100); });
+      expect(probe).toHaveBeenCalledTimes(3);
+      expect(control).toHaveBeenCalledTimes(1);
+      expect(control.mock.calls[0][0]).toMatchObject({ task_id: task.id, action: "retry", binding_id: binding.id });
+    } finally {
+      vi.useRealTimers();
       ui.unmount();
       useMissionStore.setState({ syncMission: originalSync });
     }

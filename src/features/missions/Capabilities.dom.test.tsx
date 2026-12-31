@@ -1,5 +1,6 @@
 import { beforeEach, expect, it, vi } from "vitest";
 import { useI18nStore, t } from "../../i18n";
+import { RpcClientError } from "../daemon/client";
 import { newBinding } from "./configuration";
 import { bindingSupportsRole } from "./bindingSupport";
 import { CapabilityNotice } from "./CapabilityNotice";
@@ -37,6 +38,35 @@ it("실패 진단을 읽지 못하면 작업을 재실행하지 않고 진단만
     expect(details.textContent).not.toContain(t("missions.finding.bodyError"));
     expect(details.querySelector("button")).toBeNull();
     expect(ui.container.textContent).toContain(t("missions.compatibility.installationChanged"));
+  } finally {
+    ui.unmount();
+  }
+});
+
+it("보관 기간이 지난 실패 진단은 만료만 안내하고 일시 오류만 다시 읽는다", async () => {
+  const client = installMockClient();
+  const mission = fakeMission();
+  const task = fakeTask(mission.id, "failed");
+  const run = fakeRun(mission.id, task, "failed", {
+    failure_code: "CAPABILITY_UNSUPPORTED",
+    retry_evidence: { basis: "request_not_submitted", observed_at_unix_ms: "1", retry_after_unix_ms: null },
+    result_ref: await uploadMockText(client, "diagnostic"),
+  });
+  const read = vi.spyOn(client, "artifactRead").mockRejectedValueOnce(new RpcClientError("STORAGE_UNAVAILABLE", "busy", true))
+    .mockRejectedValue(new RpcClientError("CONTENT_EXPIRED", "expired"));
+  const change = vi.fn();
+  const ui = renderUi(<CapabilityNotice task={task} run={run} onChangeModel={change} />);
+  try {
+    await flushAsync();
+    const details = ui.container.querySelector("details")!;
+    details.open = true;
+    click(details.querySelector("button"));
+    await flushAsync();
+    expect(details.textContent).toContain(t("missions.error.code.contentExpired"));
+    expect(details.textContent).not.toContain(t("missions.finding.bodyError"));
+    expect(details.querySelector("button")).toBeNull();
+    expect(ui.container.querySelector("[data-testid=capability-change-model]")).not.toBeNull();
+    expect(read).toHaveBeenCalledTimes(2);
   } finally {
     ui.unmount();
   }

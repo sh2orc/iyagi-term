@@ -5,6 +5,8 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
+use serde::Serialize;
+use serde_json::{json, Value};
 use term_contracts::ids::{ConnectionId, U64String};
 use term_contracts::mission::rpc::MissionSnapshotParams;
 use term_contracts::mission::types::{Entity, Id, SnapshotPage};
@@ -22,6 +24,10 @@ const MAX_SNAPSHOT_BYTES: usize = 8 * 1024 * 1024;
 const PAGE_ITEMS: usize = 50;
 /// Envelope + page wrapper slack reserved under the frame cap.
 const ENVELOPE_RESERVE: usize = 512;
+/// Largest record that fits one response.
+pub(super) const MAX_RECORD_BYTES: usize = MAX_FRAME_BYTES - ENVELOPE_RESERVE;
+/// Record text in one part. JSON escaping at most doubles it, so a part always fits one frame.
+const PART_BYTES: usize = 24 * 1024;
 
 struct CachedSnapshot {
     snapshot_id: Id,
@@ -56,7 +62,7 @@ impl SnapshotCache {
         storage: &Storage,
         conn: &ConnectionId,
         params: &MissionSnapshotParams,
-    ) -> Result<SnapshotPage, MissionRpcError> {
+    ) -> Result<Value, MissionRpcError> {
         let now = std::time::Instant::now();
         if let Some(snapshot_id) = &params.snapshot_id {
             return self.page_from_cache(conn, snapshot_id, params, now);
@@ -96,7 +102,7 @@ impl SnapshotCache {
             created_at: now,
             expires_at,
         };
-        let page = build_page(&cached, 0);
+        let page = encode_page(&cached, 0, 0)?;
         if total_bytes <= MAX_SNAPSHOT_BYTES {
             let mut guard = self
                 .per_connection
@@ -118,7 +124,7 @@ impl SnapshotCache {
         snapshot_id: &Id,
         params: &MissionSnapshotParams,
         now: std::time::Instant,
-    ) -> Result<SnapshotPage, MissionRpcError> {
+    ) -> Result<Value, MissionRpcError> {
         let mut guard = self
             .per_connection
             .lock()
@@ -141,14 +147,14 @@ impl SnapshotCache {
                 format!("snapshot {snapshot_id} belongs to another mission"),
             ));
         }
-        let offset: usize = match params.cursor.as_deref() {
-            None => 0,
-            Some(raw) => raw.parse().map_err(|_| {
-                MissionRpcError::new(
-                    MissionErrorCode::InvalidArgument,
-                    "cursor is not a page index",
-                )
-            })?,
+        // `index`, or `index:offset` inside a record sent in parts.
+        let raw = params.cursor.as_deref().unwrap_or("0");
+        let (index, part) = raw.split_once(':').unwrap_or((raw, "0"));
+        let (Ok(offset), Ok(part)) = (index.parse::<usize>(), part.parse::<usize>()) else {
+            return Err(MissionRpcError::new(
+                MissionErrorCode::InvalidArgument,
+                "cursor is not a page index",
+            ));
         };
         if offset > entry.entities.len() {
             return Err(MissionRpcError::new(
@@ -156,8 +162,59 @@ impl SnapshotCache {
                 "cursor points past the snapshot",
             ));
         }
-        Ok(build_page(entry, offset))
+        encode_page(entry, offset, part)
     }
+}
+
+/// One piece of a record over one frame, which older daemons could save (01 §3): its JSON text
+/// from `offset`, and `part_cursor` for the next piece or, on the last one, `next_cursor`.
+/// These pages carry no record list, so a client that cannot join the pieces fails instead of
+/// showing the other records as if they were all.
+pub(super) fn record_part(
+    record: &impl Serialize,
+    offset: usize,
+    part_cursor: impl Fn(usize) -> String,
+    next_cursor: Option<String>,
+) -> Result<Value, MissionRpcError> {
+    let text = serde_json::to_string(record)
+        .map_err(|e| MissionRpcError::new(MissionErrorCode::Internal, e.to_string()))?;
+    let end = text.floor_char_boundary(offset.saturating_add(PART_BYTES));
+    let part = text.get(offset..end).ok_or_else(|| {
+        MissionRpcError::new(
+            MissionErrorCode::InvalidArgument,
+            "cursor points outside the record",
+        )
+    })?;
+    Ok(if end < text.len() {
+        json!({"part": part, "offset": offset, "part_cursor": part_cursor(end)})
+    } else {
+        json!({"part": part, "offset": offset, "next_cursor": next_cursor})
+    })
+}
+
+fn encode_page(
+    cached: &CachedSnapshot,
+    index: usize,
+    offset: usize,
+) -> Result<Value, MissionRpcError> {
+    let page = build_page(cached, index);
+    let mut value = serde_json::to_value(&page).unwrap_or(Value::Null);
+    // Only a record that alone exceeds the frame leaves a page before the end empty.
+    if let (true, Some(entity)) = (page.entities.is_empty(), cached.entities.get(index)) {
+        let next = index + 1;
+        let part = record_part(
+            entity,
+            offset,
+            |end| format!("{index}:{end}"),
+            (next < cached.entities.len()).then(|| next.to_string()),
+        )?;
+        if let (Value::Object(page), Value::Object(part)) = (&mut value, part) {
+            page.remove("entities");
+            page.remove("next_cursor");
+            page.extend(part);
+        }
+    }
+    Ok(value)
 }
 
 fn expired(snapshot_id: &Id) -> MissionRpcError {
@@ -177,8 +234,8 @@ fn expiry_string() -> String {
     term_storage::time::iso8601_from_unix(expires.as_secs() as i64, expires.subsec_millis())
 }
 
-fn encoded_len(entity: &Entity) -> usize {
-    serde_json::to_vec(entity)
+pub(super) fn encoded_len(record: &impl Serialize) -> usize {
+    serde_json::to_vec(record)
         .map(|bytes| bytes.len())
         .unwrap_or(0)
 }
@@ -187,7 +244,7 @@ fn build_page(cached: &CachedSnapshot, offset: usize) -> SnapshotPage {
     // Fill pages up to PAGE_ITEMS entities while the encoded page fits the
     // frame budget (01 §3: shrink the page rather than fail the snapshot).
     let mut end = offset;
-    let mut budget = MAX_FRAME_BYTES.saturating_sub(ENVELOPE_RESERVE);
+    let mut budget = MAX_RECORD_BYTES;
     while end < cached.entities.len() && end - offset < PAGE_ITEMS {
         let cost = encoded_len(&cached.entities[end]);
         if cost > budget {
@@ -250,7 +307,7 @@ mod tests {
                 created_at + Duration::from_secs(seconds),
             )
         };
-        assert_eq!(read(59).unwrap().expires_at, first.expires_at);
+        assert_eq!(read(59).unwrap()["expires_at"], first.expires_at);
         assert_eq!(
             read(60).unwrap_err().code,
             MissionErrorCode::SnapshotExpired

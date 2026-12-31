@@ -3,7 +3,7 @@
  * 부르는 동작의 계약:
  * 1) 대상 — 가드가 SUSPENDED로 표시한 작업만. 정지 중이 아닌 작업은 건드리지 않는다.
  * 2) 결과 — 건별 toast 대신 한 번에 알린다(패널이 닫혀 있어도 눌렀는지 알 수 있게).
- *    일부 실패도 같은 자리에서 개수로 알린다.
+ *    일부 실패도 같은 자리에서 개수와 함께 실패한 터미널의 이름·사유로 알린다.
  * 3) 조용한 no-op — 일시정지 중인 작업이 없으면 RPC도 toast도 없다.
  */
 
@@ -154,7 +154,7 @@ describe("resumeAllSuspended", () => {
     controller.dispose();
   });
 
-  it("일부 실패는 같은 자리에서 개수로 알린다(건별 toast 아님)", async () => {
+  it("일부 실패는 같은 자리에서 개수와 실패한 터미널의 이름·사유로 알린다(건별 toast 아님)", async () => {
     const { client, ids } = await seedSuspended(2);
     vi.spyOn(client, "workloadResume").mockImplementation(async (params) => {
       if (params.workload_id === ids[0]) throw new RpcClientError("INVALID_STATE", "이미 끝난 작업입니다.");
@@ -164,8 +164,9 @@ describe("resumeAllSuspended", () => {
     const controller = new SessionController({ client, registry: registry(), platform: "darwin" });
     await controller.resumeAllSuspended();
 
+    const title = useWorkbenchStore.getState().workloads.find((workload) => workload.workload_id === ids[0])!.title;
     expect(useWorkbenchStore.getState().toast).toBe(
-      t("terminal.workload.resumeAllPartial", { n: 1, failed: 1 }),
+      `${t("terminal.workload.resumeAllPartial", { n: 1, failed: 1 })}: ${title} — ${t("terminal.workload.resumeFailed")} (INVALID_STATE): 이미 끝난 작업입니다.`,
     );
     controller.dispose();
   });

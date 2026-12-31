@@ -26,6 +26,7 @@ const lines = (from: number, count: number) =>
 test("위로 올라가 있는 동안 온 출력을 알리고, 누르면 맨 아래로 가 키보드를 돌려준다", async ({ page }) => {
   await page.setViewportSize({ width: 1000, height: 640 });
   await prepare(page);
+  await expect(page.locator('.pane-body[data-phase="live"]')).toBeVisible();
   await expect.poll(() => firstSession(page)).not.toBeNull();
   const sessionId = (await firstSession(page))!;
   const terminal = page.locator(".terminal-view").first();

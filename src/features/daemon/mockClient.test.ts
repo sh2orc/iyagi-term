@@ -119,6 +119,18 @@ describe("mock schedule creation", () => {
     await create(last);
     expect((await client.scheduleList()).map(row => row.fire_at_ms)).toEqual([now + 1, last]);
   });
+
+  it("rejects a session that has already exited, like the daemon", async () => {
+    const now = Date.parse("2026-11-01T01:30:00-04:00");
+    const client = new MockDaemonClient({ resourceIntervalMs: 0, monotonicNow: () => now });
+    const session = await client.workloadLaunch(shellLaunch("ended"));
+    client.killSession(session.session_id!);
+    await expect(client.scheduleCreate({ session_id: session.session_id!, command: "true", fire_at_ms: now + 60_000 }))
+      .rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
+    // 받았다면 만료 시각까지 대기 중으로 남는다.
+    expect(await client.scheduleList()).toEqual([]);
+    client.dispose();
+  });
 });
 
 describe("mock schedule pages", () => {
@@ -487,6 +499,19 @@ describe("MockDaemonClient mission mutations", () => {
     const archived = await client.missionList({ cursor: null, limit: 50, archived: true });
     expect(active.items).toHaveLength(0);
     expect(archived.items.map((m) => m.id)).toEqual([missionId]);
+  });
+
+  it("pins and unpins a mission's content, refusing a repeat like the daemon", async () => {
+    const { client, missionId } = await seedMission();
+    const control = (action: "pin" | "unpin", revision: string) =>
+      client.missionControl({ request_id: `req-${action}-${revision}`, mission_id: missionId, expected_revision: revision, action });
+    const pinned = async () => (await client.missionList({ cursor: null, limit: 50, archived: false })).items[0].content_pinned_at;
+    await expect(control("unpin", "1")).rejects.toMatchObject({ code: "INVALID_STATE" });
+    await control("pin", "1");
+    expect(await pinned()).toEqual(expect.any(String));
+    await expect(control("pin", "2")).rejects.toMatchObject({ code: "INVALID_STATE" });
+    await control("unpin", "2");
+    expect(await pinned()).toBeNull();
   });
 });
 

@@ -1,6 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
 import type { MockDaemonClient } from "../../src/features/daemon/mockClient";
-import { prepare, seedAndOpen } from "./helpers";
+import { prepare, seedAndOpen, tabTo } from "./helpers";
 
 async function openTeam(page: Page, missingBuilder = false) {
   await prepare(page);
@@ -118,8 +118,11 @@ test("필수 배정이 빠진 첫 역할에 초점과 오류 안내를 제공하
 
 async function editTeam(page: Page) {
   const { control, first, second, current, fixture, key } = await openTeam(page);
+  await expect(page.getByTestId("team-common")).toBeFocused();
+  await tabTo(page, page.getByRole("button", { name: /역할별 모델과 대체 모델/ }));
+  await key("Enter");
   const lead = page.getByTestId("team-pick-lead");
-  await expect(lead).toBeFocused();
+  await tabTo(page, lead);
   await expect(lead).toHaveValue(first);
   await key("c"); // 두 항목 모두 Codex로 시작하므로 다음 항목을 선택한다.
   await expect(lead).toHaveValue(second);
@@ -150,8 +153,7 @@ test("저장 전 팀 배정은 새로고침과 다른 문서 이동을 취소하
 test("320px에서 팀 변경 실패 후 키보드로 선택을 유지해 재시도하고 닫는다", async ({ page }) => {
   const { control, lead, first, second, current, fixture, key } = await editTeam(page);
   const save = page.getByTestId("team-save");
-  for (let i = 0; i < 3; i++) await key("Tab");
-  await expect(save).toBeFocused();
+  await tabTo(page, save);
   await key("Enter");
   const alert = page.getByTestId("mission-team-editor").getByRole("alert");
   await expect(alert).toBeInViewport();

@@ -99,7 +99,11 @@ test("a long terminal menu stays inside a short window and scrolls to keyboard a
   expect(await menu.evaluate(el => el.scrollHeight > el.clientHeight)).toBe(true);
 
   const last = menu.locator('[data-id="close"]');
+  await menu.hover();
   await page.keyboard.press("End");
+  await expect(last).toBeFocused();
+  // 목록이 스크롤돼 멈춰 있는 포인터 밑에 다른 항목이 와도 키보드로 고른 항목을 유지한다.
+  await page.waitForTimeout(300);
   await expect(last).toBeFocused();
   await expect.poll(() => last.evaluate(el => {
     const item = el.getBoundingClientRect();

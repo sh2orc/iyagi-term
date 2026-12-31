@@ -90,3 +90,23 @@ it("바이트는 단위를 골라 소수점 한 자리까지", () => {
   expect(inputSize(1536)).toBe("1.5 KiB");
   expect(inputSize(5 * 1024 * 1024)).toBe("5.0 MiB");
 });
+
+it("단위 경계 바로 아래의 크기는 1024.0으로 적지 않고 다음 단위로 올린다 — 목록의 줄도 같다", async () => {
+  // 반올림하기 전의 값으로 단위를 골라 1 MiB에서 1바이트 모자란 양이 "1024.0 KiB"로 보였다.
+  expect(inputSize(1024 ** 2 - 1)).toBe("1.0 MiB");
+  expect(inputSize(1024 ** 3 - 1)).toBe("1.0 GiB");
+  expect(inputSize(1024 ** 4 - 1)).toBe("1.0 TiB");
+  // 적히는 값이 1024.0이 되는 첫 바이트부터 올리고, 그 아래는 그대로 둔다.
+  expect(inputSize(1_048_524)).toBe("1023.9 KiB");
+  expect(inputSize(1_048_525)).toBe("1.0 MiB");
+  expect(inputSize(1023)).toBe("1023 B");
+  expect(inputSize(1024)).toBe("1.0 KiB");
+  // 가장 큰 단위에서는 더 올릴 곳이 없다.
+  expect(inputSize(1024 ** 5)).toBe("1024.0 TiB");
+
+  const client = {
+    remoteInputSources: async () => ({ sources: [{ ...result.sources[0], bytes: 1024 ** 2 - 1 }] }),
+  } as unknown as DaemonClient;
+  await act(async () => { root.render(<InputHistory client={client} devices={devices} />); });
+  expect(host.querySelector("li")?.textContent).toContain(t("hosts.inputHistoryAmount", { inputs: "12", bytes: "1.0 MiB" }));
+});

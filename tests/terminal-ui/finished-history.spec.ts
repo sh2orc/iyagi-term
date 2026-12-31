@@ -4,9 +4,14 @@ import type { MockDaemonClient } from "../../src/features/daemon/mockClient";
 
 const SEPARATOR = /Previous output · continued in a new shell|이전 출력 · 새 셸에서 이어서/;
 
+// While a resize settles, a cover (.terminal-zoom-preview) holds a copy of the screen: a plain
+// ".xterm-rows" lookup then matches two elements. Look inside the pane's own screen only.
+const screenOf = (pane: Locator) => pane.locator(".xterm-screen:not(.terminal-zoom-preview *)");
+const rowsOf = (pane: Locator) => screenOf(pane).locator(".xterm-rows");
+
 async function scrollToFirstLine(page: Page, pane: Locator) {
-  const rows = pane.locator(".xterm-rows");
-  await pane.locator(".xterm-screen").hover();
+  const rows = rowsOf(pane);
+  await screenOf(pane).hover();
   // xterm normalizes wheel deltas on macOS. Wait for each batch to paint.
   await expect(async () => {
     if (!(await rows.textContent())?.includes("history line 0")) {
@@ -16,7 +21,7 @@ async function scrollToFirstLine(page: Page, pane: Locator) {
   }).toPass({ timeout: 12_000, intervals: [50] });
 }
 
-async function finishWithHistory(page: Page) {
+async function openWithHistory(page: Page) {
   // This test reads xterm's DOM rows. Select that renderer before the registry is created.
   await page.addInitScript(() => {
     localStorage.setItem("iyagi.terminal-preferences.v1", JSON.stringify({ state: { gpuRenderer: false }, version: 0 }));
@@ -35,7 +40,12 @@ async function finishWithHistory(page: Page) {
     return id;
   });
 
-  await expect(pane.locator(".xterm-rows")).toContainText("history line 79");
+  await expect(rowsOf(pane)).toContainText("history line 79");
+  return { pane, id };
+}
+
+async function finishWithHistory(page: Page) {
+  const { id } = await openWithHistory(page);
   // A nonzero exit leaves the pane open for inspection.
   await page.evaluate(id => (window.__mockDaemon!.client as MockDaemonClient).killSession(id, 1), id);
 
@@ -61,7 +71,7 @@ test("finished terminal keeps history visible and scrollable, and connecting it 
   await page.locator(".finished-row button").first().click();
   const continued = page.locator('.pane-body[data-phase="live"]').first();
   await expect(continued).toBeVisible();
-  await expect(continued.locator(".xterm-rows")).toContainText(SEPARATOR);
+  await expect(rowsOf(continued)).toContainText(SEPARATOR);
   // The continued terminal is a running workload again, so the row leaves the finished list.
   await expect(page.locator(".finished-row")).toHaveCount(0);
   await scrollToFirstLine(page, continued);
@@ -87,7 +97,7 @@ test("retrying a failed shell launch keeps the replayed output of a finished ter
   await connect.press("Enter");
   const failed = page.locator('.pane-body[data-phase="failed"]');
   await expect(failed.getByRole("alert")).toContainText("mock launch failed");
-  await expect(failed.locator(".xterm-rows")).toContainText("history line 79");
+  await expect(rowsOf(failed)).toContainText("history line 79");
   await expect(connect).toBeVisible();
   const retry = failed.getByRole("button", { name: /Retry|재시도|다시 시도/ });
   for (let i = 0; i < 30 && !await retry.evaluate(el => el.matches(":focus")); i++) {
@@ -97,9 +107,33 @@ test("retrying a failed shell launch keeps the replayed output of a finished ter
   await page.keyboard.press("Enter");
 
   const continued = page.locator('.pane-body[data-phase="live"]');
-  await expect(continued.locator(".xterm-rows")).toContainText(SEPARATOR);
-  await expect(continued.locator(".xterm-helper-textarea")).toBeFocused();
+  await expect(rowsOf(continued)).toContainText(SEPARATOR);
+  await expect(screenOf(continued).locator(".xterm-helper-textarea")).toBeFocused();
   await expect(page.locator(".finished-row")).toHaveCount(0);
   expect(await launches.evaluate(count => count())).toBe(2);
   await scrollToFirstLine(page, continued);
+});
+
+test("a resize cover's copy of the screen does not double the row, screen and input lookups", async ({ page }) => {
+  const { pane } = await openWithHistory(page);
+  // The cover stays up until the resize is applied: hold the reply and look while it is up.
+  const release = await page.evaluateHandle(() => {
+    const client = window.__mockDaemon!.client;
+    const resize = client.sessionResize.bind(client);
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    client.sessionResize = async request => {
+      await held;
+      return resize(request);
+    };
+    return release;
+  });
+  await page.setViewportSize({ width: 1040, height: 720 });
+  await expect(pane.locator(".terminal-zoom-preview .xterm-rows")).toHaveCount(1);
+  await expect(pane.locator(".xterm-rows")).toHaveCount(2);
+  await expect(rowsOf(pane)).toContainText("history line 79");
+  await screenOf(pane).hover();
+  await expect(screenOf(pane).locator(".xterm-helper-textarea")).toBeFocused();
+  await release.evaluate(open => open());
+  await expect(pane.locator(".xterm-rows")).toHaveCount(1);
 });

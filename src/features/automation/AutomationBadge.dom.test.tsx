@@ -129,7 +129,8 @@ it("AI 작성·검토·초안 상태를 현재 터미널에만 알리고 전환 
 
 it.each([
   "ai-empty-reply", "ai-error", "ai-rate-limited", "ai-not-configured", "write-failed", "input-blocked", "cli-not-reading",
-  "ai-cancelled", "ai-input-cancelled", "ai-turn-cancelled",
+  "ai-cancelled", "ai-input-cancelled", "ai-turn-cancelled", "ai-focus-changed",
+  "ai-input-changed", "ai-owner-changed", "ai-shell-changed",
 ] as const)(
   "터미널의 AI 작성 실패·취소 시 배지에 키보드 초점과 대상별 안내를 유지한다 (%s)", reason => {
     vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
@@ -156,7 +157,9 @@ it.each([
     const live = host.querySelector('[role="status"][aria-live="polite"][aria-atomic="true"]')!;
     expect(live.textContent).toContain("AI 작성 중");
     const stopped = reason === "ai-cancelled";
-    const interrupted = reason === "ai-input-cancelled" || reason === "ai-turn-cancelled";
+    // 작성이 취소된 채 멈춰 사람의 재개·취소를 기다리는 사유다(데몬은 스스로 다시 시도하지 않는다).
+    const interrupted = reason === "ai-input-cancelled" || reason === "ai-turn-cancelled" || reason === "ai-focus-changed"
+      || reason === "ai-input-changed" || reason === "ai-owner-changed" || reason === "ai-shell-changed";
     (stopped ? badge : shortcut).focus();
     if (stopped) {
       show({ ...rule, status: "paused" });

@@ -100,7 +100,7 @@ function fakeDaemon(options: { protectedRule?: boolean; steps?: string[]; third?
     },
     update: vi.fn(async (params: AutomationUpdateParams) => {
       if (params.action === "fire_now") {
-        // 지금 보내기: 대상 목록이 없으면(텍스트 규칙) 보낼 수 있는 대상 전체를 예약한다.
+        // 지금 보내기: 적어 보낸 터미널을 예약한다(목록 없는 요청은 보낼 수 있는 대상 전체).
         const ready = rule.targets.filter(state => state.phase !== "done" && state.phase !== "paused" && !state.in_flight);
         const sessions = params.expected_session_ids ?? ready.map(state => state.session_id);
         for (const id of sessions) armed.add(id);
@@ -173,7 +173,7 @@ async function open(daemon: ReturnType<typeof fakeDaemon>) {
   const refresh = async () => { await act(async () => { await useAutomationStore.getState().refresh(client); }); await settle(); };
   /** 데몬에 간 요청 — 액션과 대상. */
   const requests = () => daemon.update.mock.calls.map(([params]) => {
-    // 설정 버전 없는 텍스트 규칙의 지금 보내기는 대상 목록 없이 간다 — "all"로 적는다.
+    // 지금 보내기는 누를 때 본, 받을 수 있는 터미널을 적어 보낸다 — 목록 없이 가면 "all"로 적는다.
     const sent = params.action === "fire_now" ? (params.expected_session_ids ?? []).join("+") || "all" : params.session_id;
     return `${params.action}:${sent}`;
   });
@@ -257,6 +257,20 @@ describe("한 글 텍스트 규칙의 전체 실행", () => {
       expect(h.hint()).toBe(t("automation.list.waitForTargets"));
       expect(daemon.rule.targets[1]).toMatchObject({ fires: 0, reason_code: reason });
     });
+
+  it("다른 터미널의 쓰기 결과를 모르면 받지 않은 터미널로 보고 다시 보내지 않는다 — 전체 실행도 막는다", async () => {
+    const daemon = fakeDaemon();
+    // 글이 뒤늦게 닿을 수 있다 — 받은 횟수는 0이지만 받지 않았다고 할 수 없다.
+    daemon.failed("delivery-unconfirmed");
+    const h = await open(daemon);
+
+    await pressAndRun(h, daemon);
+    expect(h.requests()).toEqual([]);
+    expect(textsFor(daemon, "sess-b")).toEqual([]);
+    expect(h.fire().disabled).toBe(true);
+    expect(h.label()).toBe(fireNow());
+    expect(h.hint()).toBe(t("automation.list.checkPartial"));
+  });
 
   it("보호 규칙의 쿨다운 보류는 예약을 유지하지 않으므로 전체 실행을 막는다", async () => {
     const daemon = fakeDaemon({ protectedRule: true });
@@ -356,7 +370,7 @@ describe("한 글 텍스트 규칙의 전체 실행", () => {
     expect(h.hint()).toContain("같은 글이 다시 들어갑니다");
 
     await h.click();
-    expect(h.requests()).toEqual(["fire_unreceived:sess-b", "fire_now:all"]);
+    expect(h.requests()).toEqual(["fire_unreceived:sess-b", "fire_now:sess-a+sess-b"]);
   });
 
   it("이전 데몬: 이어지는 두 번째 누름(두 번 누르기·Enter 길게)은 전체 실행으로 넘어가지 않는다 — 안내를 읽은 뒤의 누름만 전체를 보낸다", async () => {
@@ -379,18 +393,18 @@ describe("한 글 텍스트 규칙의 전체 실행", () => {
     // 잠금 시간이 지난 뒤의 누름은 확인으로 받는다.
     await h.tick();
     await h.clickAgain();
-    expect(h.requests()).toEqual(["fire_unreceived:sess-b", "fire_now:all"]);
+    expect(h.requests()).toEqual(["fire_unreceived:sess-b", "fire_now:sess-a+sess-b"]);
   });
 
-  it("이전 데몬: 확인 뒤 한 번만 전체를 보내고, 지금 보내기 스스로 전송 대상을 정하지 않는다", async () => {
+  it("이전 데몬: 확인 뒤 한 번만 전체를 보내고, 지금 보내기는 받을 수 있는 터미널 전체를 적어 보낸다", async () => {
     const daemon = fakeDaemon();
     daemon.legacy = true;
     const h = await open(daemon);
 
     await h.click();
     await h.click();
-    expect(h.requests()).toEqual(["fire_unreceived:sess-b", "fire_now:all"]);
-    expect(daemon.update.mock.calls[1][0]).toEqual({ rule_id: "r-1", action: "fire_now" });
+    expect(h.requests()).toEqual(["fire_unreceived:sess-b", "fire_now:sess-a+sess-b"]);
+    expect(daemon.update.mock.calls[1][0]).toEqual({ rule_id: "r-1", action: "fire_now", expected_session_ids: ["sess-a", "sess-b"] });
     // 확인은 한 번 쓰면 풀린다 — 다시 누르면 다시 받지 않은 터미널만 보내려 한다.
     expect(h.label()).toBe(fireUnreceived());
   });
@@ -424,7 +438,7 @@ describe("한 글 텍스트 규칙의 전체 실행", () => {
     expect(h.hint()).toBeNull();
 
     await h.click();
-    expect(h.requests()).toEqual(["fire_unreceived:sess-b", "fire_now:all"]);
+    expect(h.requests()).toEqual(["fire_unreceived:sess-b", "fire_now:sess-a+sess-b"]);
   });
 
   it("확인을 기다리는 사이 그 터미널이 입력 중이 되면 확인은 풀리고 전체 실행은 막힌다 — 보낼 수 없는 대상으로 요청하지 않는다", async () => {
@@ -498,7 +512,7 @@ describe("한 글 텍스트 규칙의 전체 실행", () => {
     expect(h.fire().disabled).toBe(false);
     expect(h.hint()).toBeNull();
     await pressAndRun(h, daemon);
-    expect(h.requests()).toEqual(["fire_now:all"]);
+    expect(h.requests()).toEqual(["fire_now:sess-a+sess-b"]);
     expect(textsFor(daemon, "sess-a")).toEqual(["make test"]);
     expect(textsFor(daemon, "sess-b")).toEqual(["make test"]);
   });
@@ -511,7 +525,7 @@ describe("한 글 텍스트 규칙의 전체 실행", () => {
     expect(h.label()).toBe(fireNow());
     expect(h.hint()).toBeNull();
     await h.click();
-    expect(h.requests()).toEqual(["fire_now:all"]);
+    expect(h.requests()).toEqual(["fire_now:sess-b"]);
   });
 
   it("대조: 비보호 규칙의 쿨다운 보류는 예약을 유지하므로 그 터미널만 보낸다", async () => {
@@ -535,7 +549,7 @@ describe("한 글 텍스트 규칙의 전체 실행", () => {
     expect(h.fire().disabled).toBe(false);
     expect(h.label()).toBe(fireNow());
     await pressAndRun(h, daemon);
-    expect(h.requests()).toEqual(["fire_now:all"]);
+    expect(h.requests()).toEqual(["fire_now:sess-a+sess-b"]);
     expect(textsFor(daemon, "sess-a")).toEqual(["make test"]);
   });
 
@@ -548,7 +562,7 @@ describe("한 글 텍스트 규칙의 전체 실행", () => {
     expect(h.fire().disabled).toBe(false);
     expect(h.label()).toBe(fireNow());
     await pressAndRun(h, daemon);
-    expect(h.requests()).toEqual(["fire_now:all"]);
+    expect(h.requests()).toEqual(["fire_now:sess-a+sess-b"]);
     expect(textsFor(daemon, "sess-a")).toEqual(["make test"]);
   });
 });

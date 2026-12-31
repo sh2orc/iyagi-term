@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { shallow } from "zustand/shallow";
 import type { Binding } from "../../generated/Binding";
+import type { BindingUsage } from "../../generated/BindingUsage";
 import type { Task } from "../../generated/Task";
 import { sha256Hex } from "../daemon/sha256";
 import { bindingSupportsTask, canAssignTask, installationCheckFailed } from "./bindingSupport";
@@ -167,7 +168,7 @@ export function useBindingCatalog(ids: readonly string[], refresh = 0, tasks?: r
   const blocks = useMemo(() => key ? bindingBlockKey(tasks, true) : "", [tasks, key]);
   const request = useMemo(() => ({ clientVersion, session, key, revision, refresh, blocks }),
     [clientVersion, session, key, revision, refresh, blocks]);
-  const [result, setResult] = useState<{ request: typeof request; models: Map<string, BindingName> | null }>();
+  const [result, setResult] = useState<{ request: typeof request; models: Map<string, BindingName> | null; usage?: BindingUsage[] | null }>();
   useEffect(() => {
     const client = getMissionClient();
     if (!client || request.session === null || !request.key || request.clientVersion !== getMissionClientVersion()) return;
@@ -179,7 +180,7 @@ export function useBindingCatalog(ids: readonly string[], refresh = 0, tasks?: r
       if (wanted.has(id)) setRevision(value => value + 1);
     };
     const unsubscribe = subscribeBindingCatalog(update);
-    void client.bindingList().then(({ bindings }) => {
+    void client.bindingList().then(({ bindings, usage }) => {
       if (!active || !connected()) return;
       const models = new Map<string, BindingName>();
       for (const binding of bindings) {
@@ -191,12 +192,12 @@ export function useBindingCatalog(ids: readonly string[], refresh = 0, tasks?: r
           estimated_run_cost_usd_micros: binding.estimated_run_cost_usd_micros, resource_policy: { ...binding.resource_policy } });
         models.set(id, name);
       }
-      setResult({ request, models });
+      setResult({ request, models, usage });
     }, () => { if (active && connected()) setResult({ request, models: null }); });
     return () => { active = false; unsubscribe(); };
   }, [request]);
   const models = result?.request === request ? result.models : undefined;
-  return { models: models ?? undefined, failed: models === null, retry: () => setRevision(value => value + 1) };
+  return { models: models ?? undefined, usage: models && result?.usage || undefined, failed: models === null, retry: () => setRevision(value => value + 1) };
 }
 
 export function usePendingBindings(ids: readonly string[]) {

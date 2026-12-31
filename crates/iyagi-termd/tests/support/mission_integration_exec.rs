@@ -1525,3 +1525,252 @@ fn candidate_commit_outage_retries_publication_without_rerunning_git_or_losing_c
         actor.shutdown();
     }
 }
+
+/// "c" needs the results of "a" and "b", which changed the same file. They cannot be combined for
+/// it, and a retry never changes that: the Lead replaces "c", then the Integrator settles the file.
+#[test]
+fn a_task_that_needs_two_conflicting_results_is_replanned_and_the_conflict_reaches_the_integrator()
+{
+    let rig = Rig::new(
+        true,
+        &["ls-files", "--error-unmatch", "shared.txt", "tail.txt"],
+    );
+    let (runtime, supervisor, _) = actor(&rig, 12 << 30);
+    let resolve = resolving_factory("resolve");
+    let mut worker = rig
+        .actor(Arc::new(move |run| {
+            let ctx = context(run);
+            if ctx["task_kind"] != "plan" {
+                return resolve(run);
+            }
+            let task = |key: &str, path: &str, needs: Value, replaces: &Value| {
+                serde_json::from_value(json!({
+                    "local_key": key, "title": key, "kind": "implement", "role": "builder",
+                    "required": true, "parent_key": null, "depends_on_keys": needs,
+                    "objective_text": "Create the assigned file",
+                    "requirement_ids": [ctx["requirements"][0]["id"]], "input_artifact_ids": [],
+                    "allowed_paths": [path], "expected_outputs": ["patch"], "verification_ids": [],
+                    "specialty": null, "binding_id": null, "replacement_of": replaces
+                }))
+                .unwrap()
+            };
+            let failed = &ctx["failure_repair"]["failed_tasks"];
+            let (tasks, retired) = if failed.is_null() {
+                let tasks = vec![
+                    task("a", "shared.txt", json!([]), &Value::Null),
+                    task("b", "shared.txt", json!([]), &Value::Null),
+                    task("c", "tail.txt", json!(["a", "b"]), &Value::Null),
+                ];
+                (tasks, vec![])
+            } else {
+                assert_eq!(failed.as_array().unwrap().len(), 1);
+                let diagnostic = failed[0]["diagnostic"].as_str().unwrap();
+                assert!(diagnostic.contains("shared.txt"), "{diagnostic}");
+                let old = &failed[0]["task"];
+                let needs = json!([old["depends_on"][0]]);
+                (
+                    vec![task("c2", "tail.txt", needs, &old["id"])],
+                    vec![serde_json::from_value(old["id"].clone()).unwrap()],
+                )
+            };
+            Ok(scripted(script(ProviderResult::Plan {
+                based_on_plan_revision: ctx["plan_revision"].as_u64().unwrap() as u32,
+                tasks,
+                retire_task_ids: retired,
+                rationale_text: "One task cannot start from two conflicting results".into(),
+            })))
+        }))
+        .with_deterministic_exec(supervisor.clone(), runtime.handle().clone());
+    let conflict = |s: &workflow::MissionEntities| {
+        s.decisions
+            .iter()
+            .find(|d| d.kind == DecisionKind::Conflict && d.state == DecisionState::Open)
+            .cloned()
+    };
+    rig.tick_until(&mut worker, |s| conflict(s).is_some());
+    let before = rig.snapshot();
+    let decision = conflict(&before).unwrap();
+    let mut affected: Vec<_> = before
+        .tasks
+        .iter()
+        .filter(|t| decision.affected_task_ids.contains(&t.id))
+        .map(|t| t.title.as_str())
+        .collect();
+    affected.sort_unstable();
+    assert_eq!(affected, ["a", "b", "c2"]);
+    assert_eq!(before.mission.open_decision_count, 1);
+    rpc(
+        &rig.service,
+        &rig.conn,
+        "mission.decision.answer",
+        json!({"request_id": Id::generate(), "mission_id": rig.id,
+            "expected_revision": before.mission.revision, "decision_id": decision.id,
+            "option_id": "resolve_and_reintegrate", "answer_ref": null}),
+    );
+    rig.tick_until(&mut worker, |s| {
+        s.mission.phase == Phase::AwaitingAcceptance
+    });
+    let after = rig.snapshot();
+    // The replaced task never started a CLI, and nothing chose a side before the Integrator did.
+    let old = after.tasks.iter().find(|t| t.title == "c").unwrap();
+    assert_eq!(old.state, TaskState::Superseded);
+    let runs: Vec<_> = after.runs.iter().filter(|r| r.task_id == old.id).collect();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].dispatch_state, RunDispatchState::Unsent);
+    assert_eq!(after.mission.open_decision_count, 0);
+    assert_eq!(supervisor.ledger().active_count(), 0);
+    assert_eq!(git(rig.repo.path(), &["rev-parse", "HEAD"]), rig.base);
+    assert_eq!(git(rig.repo.path(), &["status", "--porcelain"]), "");
+    worker.shutdown();
+}
+
+/// Git leaves the first version in place without any marker when a conflict is binary or one side
+/// deleted the file. An Integrator that touched nothing has not chosen that version.
+#[test]
+fn conflicts_without_markers_are_not_resolved_until_the_integrator_settles_each_file() {
+    const FIRST: &[u8] = b"\0\x01first\0";
+    let files = ["binary.dat", "deleted-first.txt", "deleted-second.txt"];
+    let rig = Rig::with_base_files(
+        true,
+        &["ls-files", "--error-unmatch", "binary.dat"],
+        &[
+            (files[0], b"\0\x01base\0"),
+            (files[1], b"base\n"),
+            (files[2], b"base\n"),
+        ],
+    );
+    let before = rig.snapshot();
+    let mut policy = before.mission.policy.clone();
+    policy.max_attempts_per_task = 5;
+    rpc(
+        &rig.service,
+        &rig.conn,
+        "mission.policy.update",
+        json!({"request_id": Id::generate(), "mission_id": rig.id,
+            "expected_revision": before.mission.revision, "policy": policy,
+            "role_bindings": before.mission.role_bindings}),
+    );
+    let (runtime, supervisor, _) = actor(&rig, 12 << 30);
+    let visits = Arc::new(Mutex::new(0));
+    let seen = visits.clone();
+    let mut worker = rig
+        .actor(Arc::new(move |run| {
+            let ctx = context(run);
+            let path = run.workspace.as_ref().unwrap();
+            let patch = |report: &str| ProviderResult::Patch {
+                report_text: report.into(),
+                verification_claims: vec![],
+            };
+            let result = match ctx["task_kind"].as_str().unwrap() {
+                "plan" => ProviderResult::Plan {
+                    based_on_plan_revision: 0,
+                    tasks: ["first", "second"].iter().map(|key| serde_json::from_value(json!({
+                        "local_key": key, "title": key, "kind": "implement", "role": "builder", "required": true,
+                        "parent_key": null, "depends_on_keys": [], "objective_text": "Change the assigned files",
+                        "requirement_ids": [ctx["requirements"][0]["id"]], "input_artifact_ids": [],
+                        "allowed_paths": files, "expected_outputs": ["patch"], "verification_ids": [],
+                        "specialty": null, "binding_id": null, "replacement_of": null})).unwrap()).collect(),
+                    retire_task_ids: vec![],
+                    rationale_text: "Two writers change the same files".into(),
+                },
+                "implement" => {
+                    let tasks = ctx["tasks"].as_array().unwrap();
+                    let own = tasks.iter().find(|t| t["id"] == ctx["task_id"]).unwrap();
+                    let first = own["title"] == "first";
+                    let (deleted, changed) = if first { (1, 2) } else { (2, 1) };
+                    let binary = if first { FIRST } else { b"\0\x01second\0" };
+                    std::fs::write(path.join(files[0]), binary).unwrap();
+                    std::fs::remove_file(path.join(files[deleted])).unwrap();
+                    std::fs::write(path.join(files[changed]), "changed\n").unwrap();
+                    patch("Writer result")
+                }
+                "integrate" => {
+                    let mut visits = seen.lock().unwrap();
+                    *visits += 1;
+                    if *visits == 2 {
+                        let notices =
+                            files.map(|file| std::fs::read_to_string(path.join(file)).unwrap());
+                        // Keeping the first version stays possible, once it is chosen.
+                        std::fs::write(path.join(files[0]), FIRST).unwrap();
+                        let first = git(path, &["hash-object", files[0]]);
+                        for (notice, line) in [
+                            (&notices[0], format!("applied: git cat-file blob {first} ")),
+                            (&notices[0], "change: git cat-file blob ".into()),
+                            (&notices[1], "applied: deleted\n".into()),
+                            (&notices[1], "change: git cat-file blob ".into()),
+                            (&notices[2], "applied: git cat-file blob ".into()),
+                            (&notices[2], "change: deleted\n".into()),
+                        ] {
+                            assert!(notice.contains(&line), "{line}: {notice}");
+                        }
+                        std::fs::remove_file(path.join(files[1])).unwrap();
+                        std::fs::remove_file(path.join(files[2])).unwrap();
+                    }
+                    patch("Every conflict is resolved")
+                }
+                "review" => {
+                    assert_eq!(std::fs::read(path.join(files[0])).unwrap(), FIRST);
+                    assert!(files[1..].iter().all(|file| !path.join(file).exists()));
+                    ProviderResult::Review {
+                        candidate_id: serde_json::from_value(ctx["candidate"]["id"].clone()).unwrap(),
+                        report_text: "Inspected the settled files".into(),
+                        findings: vec![],
+                    }
+                }
+                other => panic!("unexpected task {other}"),
+            };
+            Ok(scripted(script(result)))
+        }))
+        .with_deterministic_exec(supervisor.clone(), runtime.handle().clone());
+    let asks = |s: &workflow::MissionEntities, kind: DecisionKind| {
+        s.decisions
+            .iter()
+            .any(|d| d.kind == kind && d.state == DecisionState::Open)
+    };
+    rig.tick_until(&mut worker, |s| asks(s, DecisionKind::Conflict));
+    let asked = rig.snapshot();
+    let decision = asked
+        .decisions
+        .iter()
+        .find(|d| d.kind == DecisionKind::Conflict)
+        .unwrap();
+    assert_eq!(
+        body(&rig, &decision.question_ref)["conflict"]["paths"],
+        json!(files)
+    );
+    rpc(
+        &rig.service,
+        &rig.conn,
+        "mission.decision.answer",
+        json!({"request_id": Id::generate(), "mission_id": rig.id,
+            "expected_revision": asked.mission.revision, "decision_id": decision.id,
+            "option_id": "resolve_and_reintegrate", "answer_ref": null}),
+    );
+    rig.tick_until(&mut worker, |s| {
+        s.mission.candidate_id.is_some() || asks(s, DecisionKind::Recovery)
+    });
+    let refused = rig.snapshot();
+    assert_eq!(
+        refused.mission.candidate_id, None,
+        "nobody settled the files"
+    );
+    let run = internal_run(&refused).unwrap();
+    assert_eq!((run.attempt, run.state), (3, RunState::Failed));
+    assert_eq!(*visits.lock().unwrap(), 1);
+    rpc(
+        &rig.service,
+        &rig.conn,
+        "mission.task.control",
+        json!({"request_id": Id::generate(), "mission_id": rig.id,
+            "expected_revision": refused.mission.revision, "task_id": run.task_id,
+            "action": "retry", "binding_id": null}),
+    );
+    rig.tick_until(&mut worker, |s| {
+        s.mission.phase == Phase::AwaitingAcceptance
+    });
+    assert_eq!(rig.snapshot().mission.open_decision_count, 0);
+    assert_eq!(supervisor.ledger().active_count(), 0);
+    assert_eq!(git(rig.repo.path(), &["rev-parse", "HEAD"]), rig.base);
+    assert_eq!(git(rig.repo.path(), &["status", "--porcelain"]), "");
+    worker.shutdown();
+}

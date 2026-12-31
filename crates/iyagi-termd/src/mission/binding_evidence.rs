@@ -6,6 +6,7 @@ use sha2::{Digest, Sha256};
 use term_contracts::mission::{types::*, MissionErrorCode, MissionRpcError};
 
 use super::service::MissionService;
+use crate::agent_runtime::detection::installed_program;
 use crate::agent_runtime::installation;
 use crate::agent_runtime::installation_identity::ExecutableIdentity;
 
@@ -172,6 +173,23 @@ fn observation(document: &Value, binding: &Binding, allow_unpinned: bool) -> Opt
         && (observed.version.is_none() || observed.executable.is_some() || allow_unpinned)
         && !observed.checked_at.is_empty())
     .then_some(observed)
+}
+
+/// An updater replaced the CLI where it was installed: the same path, or paths
+/// that differ only in a folder named after the version (`2.1.356@…`). Without
+/// the new version, only the old names are compared.
+fn updated_in_place(old: (&str, &str), new: (&str, Option<&str>)) -> bool {
+    let named_after = |part: &std::path::Component<'_>, version: &str| {
+        let part = part.as_os_str().to_string_lossy();
+        part.strip_prefix(version)
+            .is_some_and(|rest| !rest.starts_with(|c: char| c == '.' || c.is_alphanumeric()))
+    };
+    let before: Vec<_> = std::path::Path::new(old.0).components().collect();
+    let after: Vec<_> = std::path::Path::new(new.0).components().collect();
+    before.len() == after.len()
+        && before.iter().zip(&after).all(|(a, b)| {
+            a == b || (named_after(a, old.1) && new.1.is_none_or(|version| named_after(b, version)))
+        })
 }
 
 /// Merge one `binding.probe` self-check into the binding's daemon-owned local
@@ -448,7 +466,82 @@ impl MissionService {
         } else {
             TaskKind::Research
         };
-        self.validate_launch_target(&start.binding, &[kind])
+        let checked = self.validate_launch_target(&start.binding, &[kind]);
+        if checked.is_err() && self.recheck_updated_cli(&start.binding, kind) {
+            // Nothing was launched, so the automatic retry starts a new Run on
+            // the connection as it is now.
+            return Err(MissionRpcError::new(
+                MissionErrorCode::ProviderUnavailable,
+                "the CLI installation was checked again before this task started; it can start now",
+            ));
+        }
+        checked
+    }
+
+    /// CLIs update themselves between Runs. Do the installation check the user
+    /// would have to ask for, and say whether this work can start now. A file in
+    /// another place is not run, and one with other bytes under the same version
+    /// is not accepted: those stay the user's decision.
+    fn recheck_updated_cli(&self, binding: &Binding, kind: TaskKind) -> bool {
+        // Runs that start together share one check.
+        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _one = ONE.lock().unwrap_or_else(|p| p.into_inner());
+        let current = |wanted: &Binding| {
+            let document = self.current_binding_document(&binding.id).ok()??;
+            let current = self.observed_binding(&document).ok()?;
+            let observed = observation(&document, &current, false)?;
+            (target(&current) == target(wanted)).then_some((current, observed))
+        };
+        let launches = |current: &Binding| self.validate_launch_target(current, &[kind]).is_ok();
+        let check = || {
+            self.handle(
+                &term_contracts::ids::ConnectionId::generate(),
+                term_contracts::mission::rpc::methods::BINDING_PROBE,
+                &serde_json::json!({ "binding_id": binding.id }),
+            )
+            .is_ok()
+        };
+        // That check replaces an asdf shim with the install behind it.
+        let mut replaced = binding.clone();
+        match installed_program(&binding.program) {
+            Some(program) => replaced.program = program,
+            None => return false,
+        }
+        if replaced.program != binding.program {
+            let ready = || current(&replaced).is_some_and(|(stored, _)| launches(&stored));
+            return ready()
+                || (!self.shutting_down() && current(binding).is_some() && check() && ready());
+        }
+        let Some((stored, observed)) = current(binding) else {
+            return false;
+        };
+        if launches(&stored) {
+            return true;
+        }
+        let (Some(file), Some(version)) = (&observed.executable, &observed.version) else {
+            return false;
+        };
+        let old = (file.canonical_path.as_str(), version.as_str());
+        let in_place = |path: &str, version| updated_in_place(old, (path, version));
+        if self.shutting_down()
+            || !std::fs::canonicalize(&binding.program)
+                .is_ok_and(|path| path.to_str().is_some_and(|path| in_place(path, None)))
+        {
+            return false;
+        }
+        let Ok(now) = (self.installation_probe)(&binding.program, binding.runtime, None) else {
+            return false;
+        };
+        if now.version == *version
+            || !now
+                .executable
+                .is_some_and(|file| in_place(&file.canonical_path, Some(&now.version)))
+        {
+            return false;
+        }
+        tracing::info!(binding_id = %binding.id, from = %version, to = %now.version,
+            "CLI updated itself; checking its installation again");
+        check() && current(binding).is_some_and(|(stored, _)| launches(&stored))
     }
 
     pub(super) fn validate_launch_target(
@@ -456,6 +549,13 @@ impl MissionService {
         target: &Binding,
         kinds: &[TaskKind],
     ) -> Result<(), MissionRpcError> {
+        // The repository can choose what an asdf shim starts, and it would get the user's key.
+        if installed_program(&target.program).as_ref() != Some(&target.program) {
+            return Err(MissionRpcError::new(
+                MissionErrorCode::CapabilityUnsupported,
+                "the connection names an asdf shim, not an installed CLI; check installation again",
+            ));
+        }
         let mut binding = target.clone();
         let current = self.current_binding_document(&binding.id)?;
         let observed = self.current_observation(current.as_ref(), &binding);
@@ -895,7 +995,7 @@ cat > /dev/null
         reopened.validate_runtime_before_start(&start).unwrap();
         std::fs::write(
             &program,
-            "#!/bin/sh\ntouch \"$0.executed\"; printf 'codex-cli 0.154.0\\n'\n",
+            "#!/bin/sh\n# replaced\nprintf 'codex-cli 0.154.0\\n'\n",
         )
         .unwrap();
         assert_eq!(
@@ -905,14 +1005,10 @@ cat > /dev/null
                 .code,
             MissionErrorCode::CapabilityUnsupported
         );
-        assert!(
-            !program.with_extension("executed").exists(),
-            "replacement must not even execute --version"
-        );
         assert_eq!(
             reopened.storage.mission_bindings().unwrap()[0],
             saved,
-            "preflight cannot overwrite the prior observation"
+            "other bytes under the same version are not an update"
         );
         assert_eq!(
             start.binding, binding,
@@ -952,6 +1048,233 @@ cat > /dev/null
         let mut new_start = start;
         new_start.binding = reopened.observed_binding(&same_time.document).unwrap();
         reopened.validate_runtime_before_start(&new_start).unwrap();
+    }
+
+    /// Claude Code keeps each version in its own folder behind one link.
+    #[test]
+    #[cfg(unix)]
+    fn an_updated_cli_is_checked_again_without_asking() {
+        use crate::agent_runtime::{RunStart, WorkspaceAccess};
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("codex");
+        let ran = dir.path().join("codex.ran");
+        let install = |folder: &str, version: &str| {
+            let home = dir.path().join(folder);
+            std::fs::create_dir_all(&home).unwrap();
+            let file = home.join("cli");
+            std::fs::write(
+                &file,
+                format!("#!/bin/sh\ntouch \"$0.ran\"\nprintf 'codex-cli {version}\\n'\n"),
+            )
+            .unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let _ = std::fs::remove_file(&link);
+            symlink(&file, &link).unwrap();
+            let _ = std::fs::remove_file(&ran);
+        };
+        install("versions/0.154.0@aa", "0.154.0");
+        let storage = Arc::new(term_storage::Storage::open(dir.path().join("state.db")).unwrap());
+        let mut service = MissionService::new(
+            storage.clone(),
+            ArtifactStore::new(storage, dir.path().join("artifacts")),
+        );
+        service.capability_registry = Box::new(|_, _, version| match version {
+            Some("0.154.0" | "0.155.0" | "0.157.0") => fake_binding().capabilities,
+            _ => capability_evidence::unclaimed(),
+        });
+        let mut binding = fake_binding();
+        binding.runtime = RuntimeKind::Codex;
+        binding.program = link.to_str().unwrap().into();
+        binding.runtime_version = None;
+        binding.checked_at = None;
+        let connection = term_contracts::ids::ConnectionId::generate();
+        service.handle(&connection, "binding.save", &serde_json::json!({"request_id":Id::generate(),"expected_revision":"0","binding":binding})).unwrap();
+        let probe = serde_json::json!({"binding_id":binding.id});
+        service
+            .handle(&connection, "binding.probe", &probe)
+            .unwrap();
+        let stored = || {
+            let document = service.storage.mission_bindings().unwrap()[0].clone();
+            service.observed_binding(&document).unwrap()
+        };
+        let start = |binding: Binding| RunStart {
+            task_kind: Some(TaskKind::Research),
+            mission_id: Id::generate(),
+            owner_daemon_id: Id::generate(),
+            workspace_access: WorkspaceAccess::ReadOnly,
+            allow_network: false,
+            run_id: Id::generate(),
+            fencing_token: 1,
+            binding,
+            context_path: dir.path().join("context"),
+            workspace: Some(dir.path().into()),
+            prompt_stdin: "test".into(),
+        };
+        let code = |start: &RunStart| {
+            let error = service.validate_runtime_before_start(start).unwrap_err();
+            error.code
+        };
+        let first = start(stored());
+        service.validate_runtime_before_start(&first).unwrap();
+
+        // An update: runs prepared before it end unsent, share one check, and
+        // the next Run starts.
+        install("versions/0.155.0@bb", "0.155.0");
+        std::thread::scope(|scope| {
+            let runs: Vec<_> = (0..4).map(|_| scope.spawn(|| code(&first))).collect();
+            for run in runs {
+                assert_eq!(run.join().unwrap(), MissionErrorCode::ProviderUnavailable);
+            }
+        });
+        let updated = stored();
+        assert_eq!(updated.runtime_version.as_deref(), Some("0.155.0"));
+        assert_eq!(
+            updated.revision.get(),
+            first.binding.revision.get() + 1,
+            "one check for four runs"
+        );
+        let second = start(updated);
+        service.validate_runtime_before_start(&second).unwrap();
+        assert!(ran.exists());
+
+        // A file somewhere else is not even asked for its version.
+        install("elsewhere/0.157.0@cc", "0.157.0");
+        assert_eq!(code(&second), MissionErrorCode::CapabilityUnsupported);
+        assert!(!ran.exists(), "a file in another place must not run");
+        // The folder has to name the version the file reports.
+        install("versions/0.156.0@dd", "0.157.0");
+        assert_eq!(code(&second), MissionErrorCode::CapabilityUnsupported);
+        assert_eq!(stored(), second.binding, "nothing was accepted");
+        // An update without the support this work needs stays with the user.
+        install("versions/0.156.0@ee", "0.156.0");
+        assert_eq!(code(&second), MissionErrorCode::CapabilityUnsupported);
+        // The user moved the connection to another model meanwhile.
+        install("versions/0.157.0@ff", "0.157.0");
+        let mut edited = stored();
+        edited.model_id = "another-model".into();
+        service.handle(&connection, "binding.save", &serde_json::json!({"request_id":Id::generate(),"expected_revision":edited.revision,"binding":edited})).unwrap();
+        service
+            .handle(&connection, "binding.probe", &probe)
+            .unwrap();
+        service
+            .validate_runtime_before_start(&start(stored()))
+            .unwrap();
+        assert_eq!(code(&second), MissionErrorCode::CapabilityUnsupported);
+    }
+
+    /// The repository's `.tool-versions` can point a shim at a program of its own.
+    #[test]
+    #[cfg(unix)]
+    fn a_connection_saved_with_an_asdf_shim_moves_to_the_install_behind_it() {
+        use crate::agent_runtime::{RunStart, WorkspaceAccess};
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let shim = dir.path().join("shims/codex");
+        let installed = dir.path().join("installs/nodejs/20.0.0/bin/codex");
+        let write = |path: &std::path::Path, text: &str| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        };
+        let cli = "#!/bin/sh\nprintf 'codex-cli 0.154.0\\n'\n";
+        let storage = Arc::new(term_storage::Storage::open(dir.path().join("state.db")).unwrap());
+        let mut service = MissionService::new(
+            storage.clone(),
+            ArtifactStore::new(storage, dir.path().join("artifacts")),
+        );
+        service.capability_registry = Box::new(|_, _, version| match version {
+            Some("0.154.0") => fake_binding().capabilities,
+            _ => capability_evidence::unclaimed(),
+        });
+        let mut binding = fake_binding();
+        binding.runtime = RuntimeKind::Codex;
+        binding.program = shim.to_str().unwrap().into();
+        binding.runtime_version = None;
+        binding.checked_at = None;
+        let connection = term_contracts::ids::ConnectionId::generate();
+        service.handle(&connection, "binding.save", &serde_json::json!({"request_id":Id::generate(),"expected_revision":"0","binding":binding})).unwrap();
+        let probe = || {
+            let id = serde_json::json!({"binding_id":binding.id});
+            let checked = service.handle(&connection, "binding.probe", &id).unwrap();
+            checked.result["installation"].clone()
+        };
+        // A plain CLI at that path leaves the record an earlier daemon made of the shim itself.
+        write(&shim, cli);
+        assert_eq!(probe(), "verified");
+        let shim_text = "#!/bin/sh\n# asdf-plugin: nodejs 20.0.0\n: > \"$0.ran\"\nprintf 'codex-cli 0.154.0\\n'\n";
+        write(&shim, shim_text);
+        let stored = || {
+            let document = service.storage.mission_bindings().unwrap()[0].clone();
+            service.observed_binding(&document).unwrap()
+        };
+        let start = |binding: Binding| RunStart {
+            task_kind: Some(TaskKind::Research),
+            mission_id: Id::generate(),
+            owner_daemon_id: Id::generate(),
+            workspace_access: WorkspaceAccess::ReadOnly,
+            allow_network: false,
+            run_id: Id::generate(),
+            fencing_token: 1,
+            binding,
+            context_path: dir.path().join("context"),
+            workspace: Some(dir.path().into()),
+            prompt_stdin: "test".into(),
+        };
+        let code = |start: &RunStart| {
+            let error = service.validate_runtime_before_start(start).unwrap_err();
+            error.code
+        };
+        let (first, second) = (start(stored()), start(stored()));
+
+        // Without an install behind it nothing starts and the connection stays as it is.
+        assert_eq!(code(&first), MissionErrorCode::CapabilityUnsupported);
+        assert_eq!(stored(), first.binding);
+
+        // Runs prepared on the shim end unsent and share one check; the retry starts the install.
+        write(&installed, cli);
+        assert_eq!(code(&first), MissionErrorCode::ProviderUnavailable);
+        let moved = stored();
+        assert_eq!(moved.program, installed.to_str().unwrap());
+        assert_eq!(moved.runtime_version.as_deref(), Some("0.154.0"));
+        assert_eq!(code(&second), MissionErrorCode::ProviderUnavailable);
+        assert_eq!(stored(), moved);
+        service
+            .validate_runtime_before_start(&start(moved.clone()))
+            .unwrap();
+
+        // Saved with the shim again, the user's own check does the same.
+        for (install, expected) in [(false, "not_found"), (true, "verified")] {
+            let mut again = stored();
+            again.program = shim.to_str().unwrap().into();
+            service.handle(&connection, "binding.save", &serde_json::json!({"request_id":Id::generate(),"expected_revision":again.revision,"binding":again})).unwrap();
+            let _ = std::fs::remove_file(&installed);
+            if install {
+                write(&installed, cli);
+            }
+            assert_eq!(probe(), expected);
+        }
+        assert_eq!(stored().program, moved.program);
+        assert!(!shim.with_extension("ran").exists(), "the shim never runs");
+    }
+
+    #[test]
+    fn an_update_stays_in_its_install_folder() {
+        let update = |old: &str, new: &str| {
+            updated_in_place((old, "2.1.35"), (new, Some("2.1.36")))
+                && updated_in_place((old, "2.1.35"), (new, None))
+        };
+        assert!(update("/n/codex/bin/codex.js", "/n/codex/bin/codex.js"));
+        assert!(update("/v/2.1.35@a/cli", "/v/2.1.36@b/cli"));
+        assert!(update(
+            "/Cask/codex/2.1.35/codex",
+            "/Cask/codex/2.1.36/codex"
+        ));
+        assert!(!update("/v/2.1.35/cli", "/v/2.1.36/other"));
+        assert!(!update("/v/2.1.35/cli", "/v/2.1.367/cli"));
+        assert!(!update("/v/2.1.351/cli", "/v/2.1.36/cli"));
+        assert!(!update("/v/2.1.35/cli", "/v/2.1.36/x/cli"));
+        assert!(!update("/v/2.1.35/cli", "/w/2.1.36/cli"));
     }
 
     #[test]

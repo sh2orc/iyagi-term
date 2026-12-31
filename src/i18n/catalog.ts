@@ -52,7 +52,7 @@ export function packCatalog(scope: "base" | "missionResult" | "startup" | "workb
         // 알림에서 쓰는 결정·대화 문구와 미션 목록의 제어 문구는 초기 사전에 남긴다.
         // 미션 목록의 함대·할당 보드는 작업 화면을 열지 않고 보이므로 거기서 쓰는 문구도 남긴다.
         const fleetShared = /^missions\.(outcome|quota|retry|workspace)\./.test(key)
-          || /^missions\.(banner\.open|detail\.model|draft\.start|notice\.(rateLimit|retry)|planRepair\.short|team\.(decisionCount|doneCount|liveCount|unassigned))$/.test(key);
+          || /^missions\.(banner\.open|detail\.model|draft\.start|notice\.(rateLimit|retry|exitRetry)|planRepair\.short|team\.(decisionCount|doneCount|liveCount|unassigned))$/.test(key);
         const missionOnly = !fleetShared
           && (resultOnly || /^missions\.(agentView|attest|banner|composer|detail|draft|finding|flow|followUp|instructions|limits|messageRecovery|notice|outcome|page|pending|planRepair|quota|retry|team|time|workspace)\./.test(key));
         if (scope === "base" || scope === "missionResult") {

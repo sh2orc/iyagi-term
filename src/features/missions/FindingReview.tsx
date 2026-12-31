@@ -34,13 +34,13 @@ function FindingBody({ source, retryLabel, focusItem }: {
 }): JSX.Element {
   const { t } = useI18n();
   const [attempt, setAttempt] = useState(0);
-  const { text, error } = useArtifactText(source, attempt);
+  const { text, error, expired } = useArtifactText(source, attempt);
   return <>
     <pre className="mission-finding-body" tabIndex={text ? 0 : undefined}
       aria-busy={!error && text === null} role={text === null ? "status" : undefined}>
-      {error ? t("missions.finding.bodyError") : text ?? t("missions.result.candidateLoading")}
+      {expired ? t("missions.error.code.contentExpired") : error ? t("missions.finding.bodyError") : text ?? t("missions.result.candidateLoading")}
     </pre>
-    {error ? <button type="button" onClick={() => {
+    {error && !expired ? <button type="button" onClick={() => {
       focusItem();
       setAttempt(current => current + 1);
     }}>{retryLabel}</button> : null}

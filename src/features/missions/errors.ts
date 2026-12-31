@@ -293,6 +293,13 @@ function formatMissionError(t: MissionTranslate, facts: ErrorFacts | null, retry
       message: t("missions.error.legacyBindingRevision"), detail, action: "open_daemon_settings" };
   }
 
+  // 본문 고정을 모르는 이전 데몬은 action 값에서 거절한다.
+  if (facts.code === "INVALID_ARGUMENT" && !facts.reasonCode &&
+      /^params mismatch: unknown variant `(?:un)?pin`(?:,|$)/.test(facts.message)) {
+    return { code: facts.code, reasonCode: "unsupported_content_pin",
+      message: t("missions.control.pinUnsupported"), detail, action: "open_daemon_settings" };
+  }
+
   // Older daemons checked mission-wide limits before accepting a replacement binding.
   // Providers also use BUDGET_EXCEEDED, so only recognize the daemon's exact messages.
   if (facts.code === "BUDGET_EXCEEDED" && !facts.reasonCode &&

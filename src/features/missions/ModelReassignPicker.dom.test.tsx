@@ -3850,6 +3850,29 @@ it.each([false, true])("모델 검색에서 이름과 Effort를 구분하고 일
   } finally { ui.unmount(); client.dispose(); }
 });
 
+it("오피스에서 후보가 두 개여도 CLI를 선택할 수 있고 필터 변경만으로는 재실행하지 않는다", async () => {
+  const client = installMockClient({ resourceIntervalMs: 0 });
+  const mission = fakeMission();
+  const codex = { ...compatibleBinding(), runtime: "codex" as const };
+  const claude = { ...compatibleBinding(), runtime: "claude" as const, provider_id: "anthropic" };
+  mission.policy.allowed_binding_ids = [codex.id, claude.id];
+  const task = fakeTask(mission.id, "failed", { active_run_id: null });
+  seedStore({ missions: [mission], tasks: [task] });
+  vi.spyOn(client, "bindingList").mockResolvedValue({ bindings: [codex, claude] });
+  const control = vi.spyOn(client, "missionTaskControl");
+  const ui = renderUi(<ModelReassignPicker mission={mission} task={task} action="retry" office onClose={vi.fn()} />);
+  try {
+    await flushAsync();
+    const cli = ui.container.querySelector<HTMLSelectElement>(".mission-model-cli select")!;
+    expect(ui.container.querySelector('input[type="search"]')).toBeNull();
+    setValue(cli, "claude");
+    expect(ui.container.querySelector('input[type="search"]')).toBeNull();
+    const choices = [...ui.container.querySelectorAll<HTMLElement>("[data-model-option]")];
+    expect(choices.map(item => item.dataset.modelOption)).toEqual([claude.id]);
+    expect(control).not.toHaveBeenCalled();
+  } finally { ui.unmount(); client.dispose(); }
+});
+
 it.each([false, true])("연결 이름과 관계없이 실제 CLI와 Effort를 골라 검색하며 조건 변경은 배정하지 않는다 (오피스 %s)", async office => {
   const client = installMockClient({ resourceIntervalMs: 0 });
   const mission = fakeMission();

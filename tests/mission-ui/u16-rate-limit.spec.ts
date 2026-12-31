@@ -18,7 +18,7 @@ async function openRateLimitDetail(page: Page, layout: "700" | "zoom200", height
   }, id);
   if (layout === "zoom200") await page.evaluate(() => { document.body.style.zoom = "2"; });
   await page.getByTestId("toggle-detail").click();
-  await expect(page.getByText("제공자 제한 대기 · 상세에서 해제 시각 확인", { exact: true })).toBeVisible();
+  await expect(page.getByTestId("team-row-extra").getByText(/^한도 대기 · .+ 해제 예정$/)).toBeVisible();
   await page.getByTestId("team-row").first().click();
   const notice = page.getByTestId("rate-limit-notice");
   await expect(notice).toContainText("알려진 해제 시각");
@@ -65,7 +65,7 @@ for (const layout of ["700", "zoom200"] as const) {
     await notice.scrollIntoViewIfNeeded();
     await expect(notice).toBeInViewport({ ratio: 0.99 });
     await expect(page.getByTestId("task-retry")).toHaveCount(0);
-    const reassign = page.getByTestId("task-reassign");
+    const reassign = notice.getByTestId("rate-limit-change-model");
     await expect(reassign).toBeEnabled();
     await reassign.scrollIntoViewIfNeeded();
     await expect(reassign).toBeInViewport({ ratio: 0.99 });

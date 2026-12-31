@@ -3,14 +3,17 @@
  * 문구는 `missions.process.*`에 둔다 — 작업 화면 사전을 읽지 않은 서랍에서도 번역된다.
  */
 
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { useShallow } from "zustand/react/shallow";
 import type { ExecRecord } from "../../generated/ExecRecord";
 import type { Run } from "../../generated/Run";
 import { createVisibleTicker } from "../visibleTicker";
 import { ownedExec } from "./runReconciliation";
+import { useMissionConnectionStore } from "./missionConnection";
 import { useMissionStore } from "./store";
 
 const subscribeLivenessClock = createVisibleTicker(5_000);
+const idleClock = () => () => {};
 
 /** 프로세스는 끝났는데 실행이 아직 "실행 중"인 구간이 이만큼 넘으면 결과 저장이 걸린 것으로 본다(정상은 1~2초). */
 export const STALLED_MS = 60_000;
@@ -46,9 +49,40 @@ export function lastOutputText(
     : t("missions.process.lastOutputHours", { h: Math.floor(minutes / 60), m: minutes % 60 });
 }
 
-/** 프로세스가 끝난 지 STALLED_MS가 넘었는데 실행이 아직 "실행 중"인가 — 결과 저장이 걸린 실행. */
+export type ResultSaveStatus = "missions.process.savingResult" | "missions.process.resultStalled";
+
+// Only the owned process can establish exit. Missing timestamps still establish
+// exit, but cannot start the delay warning. This is not a terminal task state.
+export function resultSaveStatus(at: number | null, now: number): ResultSaveStatus | undefined {
+  if (at === null) return undefined;
+  return now - at >= STALLED_MS ? "missions.process.resultStalled" : "missions.process.savingResult";
+}
+
+export function useResultSaveStates(runs: readonly (Run | null | undefined)[]) {
+  const offline = useMissionConnectionStore(s => s.status === "disconnected");
+  const exits = useMissionStore(useShallow(s => runs.map(run => {
+    if (offline || run?.state !== "running") return null;
+    const exec = ownedExec(s.execs, run);
+    return exec?.state === "exited" ? closedProcessAt(run, exec) : null;
+  })));
+  // 좌석 전체를 5초마다 다시 그리지 않고 저장 지연 기준을 넘을 때만 갱신한다.
+  const delayed = useSyncExternalStore(
+    exits.some(at => at !== null && Number.isFinite(at)) ? subscribeLivenessClock : idleClock,
+    () => {
+      const now = Date.now();
+      return exits.filter(at => resultSaveStatus(at, now) === "missions.process.resultStalled").length;
+    },
+  );
+  return useMemo(() => {
+    const now = Date.now();
+    return exits.map(at => resultSaveStatus(at, now));
+  }, [exits, delayed]);
+}
+
+export function useResultSaveStatus(run: Run | null | undefined) {
+  return useResultSaveStates([run])[0];
+}
+
 export function useRunStalled(run: Run | null | undefined): boolean {
-  const at = useMissionStore(s => run ? closedProcessAt(run, ownedExec(s.execs, run)) : Number.NaN);
-  const now = useLivenessNow(!Number.isNaN(at));
-  return now - at >= STALLED_MS;
+  return useResultSaveStatus(run) === "missions.process.resultStalled";
 }

@@ -23,7 +23,8 @@ export default defineConfig({
     trace: "off",
   },
   webServer: {
-    command: "npm run dev:frontend -- --port 5183 --strictPort",
+    // 실행 중인 개발 서버의 의존성 캐시(node_modules/.vite)를 다시 쓰지 않도록 이 서버만 캐시 폴더를 따로 쓴다.
+    command: "npm run dev:frontend -- --config scripts/vite.mission-ui.config.mjs --port 5183 --strictPort",
     url: "http://localhost:5183",
     reuseExistingServer: !process.env.CI,
     timeout: 120_000,

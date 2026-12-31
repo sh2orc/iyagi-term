@@ -37,6 +37,10 @@ export async function prepare(page: Page): Promise<void> {
       "iyagi.language.v1",
       JSON.stringify({ state: { language: "ko" }, version: 0 }),
     );
+    // 새 AI 작업은 CLI 스웜으로 열린다. 팀 선택을 다루는 시험은 지난번에 팀으로 시작한 상태에서 연다.
+    if (!window.localStorage.getItem("iyagi.missionCrew.v1")) {
+      window.localStorage.setItem("iyagi.missionCrew.v1", '{"templateId":null}');
+    }
   });
   await page.goto("/");
   await expect(page.getByTestId("new-tab-button")).toBeVisible({ timeout: 20_000 });
@@ -50,6 +54,22 @@ export async function expandRuleCard(scope: Locator | Page): Promise<void> {
   const toggle = scope.locator(".automation-rule-toggle").first();
   await expect(toggle).toBeVisible();
   if (await toggle.getAttribute("aria-expanded") === "false") await toggle.click();
+}
+
+/** 팀 관제는 한눈에 보기로 열린다. 할 일 카드는 상세 관제의 접힌 목록 안에 있다. */
+export async function openTaskCards(page: Page): Promise<void> {
+  await page.getByTestId("toggle-board").press("Enter");
+  await page.getByTestId("board-detailed").press("Enter");
+  await page.locator(".board-task-list > summary").press("Enter");
+}
+
+/** 사이에 있는 단추 수와 관계없이 `key`만 눌러 `target`까지 간다. 닿지 못하면 실패한다. */
+export async function tabTo(page: Page, target: Locator, key: "Tab" | "Shift+Tab" = "Tab"): Promise<void> {
+  for (let i = 0; i < 30; i++) {
+    await page.keyboard.press(key);
+    if (await target.evaluate(el => el === document.activeElement)) break;
+  }
+  await expect(target).toBeFocused({ timeout: 1500 });
 }
 
 interface HarnessApi {

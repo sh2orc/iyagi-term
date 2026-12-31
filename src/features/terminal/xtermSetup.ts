@@ -17,7 +17,7 @@
  */
 
 import type { SearchAddon, SerializeAddon } from "./xtermRuntime";
-import type { ILink, ILinkProvider, Terminal as ITerminal } from "@xterm/xterm";
+import type { IBufferCell, ILink, ILinkProvider, Terminal as ITerminal } from "@xterm/xterm";
 import type { FitAddonFactory, FitAddonLike, RegistryDeps, TerminalFactory, TerminalLike } from "./registry";
 import { DEFAULT_FONT_SIZE } from "./zoom";
 import { lineHeightForFont, resolveDefaultFontFamily } from "./defaultFont";
@@ -80,38 +80,225 @@ export interface SerializedTerminalState {
   rows: number;
 }
 
+/** 글자 모양(칸과 xterm 내부의 AttributeData가 같은 메서드를 가진다). */
+type Pen = Pick<IBufferCell, "isBold" | "isDim" | "isItalic" | "isUnderline" | "isBlink" | "isInverse" | "isInvisible"
+  | "isStrikethrough" | "isOverline" | "isFgRGB" | "isFgPalette" | "getFgColor" | "isBgRGB" | "isBgPalette" | "getBgColor">;
+type InternalPen = Pen & { fg: number; bg: number };
+
+/** 직렬화가 읽는 xterm 내부(버전별 접근이라 모두 없을 수 있다). */
+interface XtermCore {
+  coreMouseService?: { activeEncoding?: string };
+  coreService?: { isCursorHidden?: boolean };
+  _inputHandler?: {
+    _parser?: {
+      currentState?: number;
+      registerCsiHandler?(id: { prefix?: string; final: string }, handler: (params: { params: Int32Array }) => boolean): unknown;
+    };
+    _utf8Decoder?: { interim?: Uint8Array };
+    _curAttrData?: InternalPen;
+  };
+  /** 지금 보이는 버퍼. */
+  buffer?: {
+    scrollTop?: number;
+    scrollBottom?: number;
+    ybase?: number;
+    savedX?: number;
+    savedY?: number;
+    savedCurAttrData?: InternalPen;
+    tabs?: Record<number, boolean | undefined>;
+  };
+  _bufferService?: { buffers?: { normal?: { savedCurAttrData?: InternalPen } } };
+  _charsetService?: { glevel?: number; charset?: Record<string, string>; _charsets?: Array<Record<string, string> | undefined> };
+}
+
+/** 글자 모양을 처음부터 다시 세우는 SGR. SerializeAddon과 같은 표기다(16색은 30–37·90–97, 밑줄의 모양·색은 없다). */
+function penSequence(pen: Pen): string {
+  const sgr = [0];
+  const flags: Array<[number, number]> = [
+    [pen.isBold(), 1], [pen.isDim(), 2], [pen.isItalic(), 3], [pen.isUnderline(), 4], [pen.isBlink(), 5],
+    [pen.isInverse(), 7], [pen.isInvisible(), 8], [pen.isStrikethrough(), 9], [pen.isOverline(), 53],
+  ];
+  for (const [on, code] of flags) if (on) sgr.push(code);
+  const colour = (rgb: boolean, palette: boolean, value: number, base: number): void => {
+    if (rgb) sgr.push(base + 8, 2, (value >>> 16) & 0xff, (value >>> 8) & 0xff, value & 0xff);
+    else if (palette && value >= 16) sgr.push(base + 8, 5, value);
+    else if (palette) sgr.push((value & 8 ? base + 60 : base) + (value & 7));
+  };
+  colour(pen.isFgRGB(), pen.isFgPalette(), pen.getFgColor(), 30);
+  colour(pen.isBgRGB(), pen.isBgPalette(), pen.getBgColor(), 40);
+  return `\x1b[${sgr.join(";")}m`;
+}
+
+/**
+ * SerializeAddon이 옮기지 않는 상태 가운데 뒤이은 출력의 해석을 바꾸는 것을 되살리는 시퀀스: 탭 위치,
+ * 저장된 커서(DECSC), 스크롤 영역(DECSTBM), 원점 모드의 커서, 줄 끝에서 미뤄 둔 줄바꿈, 선 그리기 문자
+ * 집합. 화면에는 보이지 않지만 빠지면 복원 뒤의 출력이 다른 자리에 놓인다. 기본값인 상태는 내지 않는다:
+ * 흔한 화면에 붙는 것은 마지막의 커서 위치 하나다. 내부 값을 읽지 못하면 아무것도 붙이지 않는다.
+ * shortcut: 지금 보이는 버퍼의 것만 옮긴다, 대체 화면 아래의 일반 화면에 영역·탭을 남겨 두는 프로그램이 보이면 넓힌다.
+ */
+function interpretationState(term: ITerminal, core: XtermCore | undefined): string {
+  const buffer = core?.buffer;
+  const pen = core?._inputHandler?._curAttrData;
+  if (!buffer || !pen) return "";
+  const active = term.buffer.active;
+  const origin = term.modes.originMode;
+  const top = buffer.scrollTop ?? 0;
+  // 스크롤 영역을 세우기 전까지의 CUP는 원점 모드가 켜져 있어도 화면 기준이다(영역이 아직 화면 전체다).
+  let out = "";
+  let penChanged = false;
+
+  // 탭 위치: 기본(tabStopWidth마다)과 다를 때만.
+  const tabWidth = term.options.tabStopWidth ?? 8;
+  const stops: number[] = [];
+  let customTabs = false;
+  for (let x = 0; buffer.tabs && x < term.cols; x++) {
+    if (buffer.tabs[x]) stops.push(x);
+    if (!!buffer.tabs[x] !== (x % tabWidth === 0)) customTabs = true;
+  }
+  if (customTabs) out += `\x1b[3g${stops.map((x) => `\x1b[${x + 1}G\x1bH`).join("")}`;
+
+  // 저장된 커서: 그 자리와 글자 모양에서 DECSC를 다시 낸다. 행은 xterm의 restoreCursor처럼 센다.
+  // shortcut: 저장된 문자 집합은 옮기지 않는다, DECRC로 선 그리기를 되돌리는 프로그램이 보이면 더한다.
+  const saved = buffer.savedCurAttrData;
+  const savedRow = Math.max((buffer.savedY ?? 0) - (buffer.ybase ?? 0), 0);
+  if (buffer.savedX || savedRow || saved?.fg || saved?.bg) {
+    const savedPen = saved && (saved.fg !== pen.fg || saved.bg !== pen.bg) ? penSequence(saved) : "";
+    out += `\x1b[${savedRow + 1};${(buffer.savedX ?? 0) + 1}H${savedPen}\x1b7`;
+    penChanged = savedPen !== "";
+  }
+
+  // 끝의 빈 줄에 남은 배경색. SerializeAddon은 스크롤백이 없는 화면(대체 화면은 늘 그렇다)에서 마지막 글자 뒤의
+  // 줄을 내지 않아, 배경색을 켜고 지운 화면의 아랫부분이 기본색으로 돌아온다.
+  const cell = active.getNullCell();
+  const next = active.getNullCell();
+  for (let y = term.rows - 1; y >= 0; y--) {
+    const line = active.getLine(active.baseY + y);
+    if (!line || line.translateToString(true) !== "") break;
+    for (let x = 0, run = 1; x < term.cols; x += run) {
+      if (!line.getCell(x, cell)) break;
+      run = 1;
+      while (line.getCell(x + run, next) && next.getBgColorMode() === cell.getBgColorMode() && next.getBgColor() === cell.getBgColor()) run++;
+      if (cell.isBgDefault()) continue;
+      out += `\x1b[${y + 1};${x + 1}H${penSequence(cell)}\x1b[${run}X`;
+      penChanged = true;
+    }
+  }
+
+  const bottom = buffer.scrollBottom ?? term.rows - 1;
+  if (top !== 0 || bottom !== term.rows - 1) out += `\x1b[${top + 1};${bottom + 1}r`;
+
+  // 커서는 언제나 절대 위치로 다시 놓는다. 위의 시퀀스들이 커서를 옮기고, SerializeAddon의 상대 이동은 꽉 찬 줄
+  // 뒤에서 한 칸 왼쪽에 멈추며(줄 끝에 멈춘 커서를 한 칸 오른쪽으로 센다), 원점 모드를 켜면서는 home에 둔 채 끝낸다.
+  let column = Math.min(active.cursorX, term.cols - 1);
+  let reprint = "";
+  if (active.cursorX >= term.cols) {
+    // 줄 끝에서 미뤄 둔 줄바꿈: CUP·CUF는 마지막 칸에서 멈춰 "다음 글자는 줄을 바꾼다"를 옮기지 못한다.
+    // 그 칸의 글자를 제 모양으로 다시 찍는다(전각 글자면 왼쪽 칸에서. 삽입 모드여도 밀려날 칸이 그 칸뿐이라 결과가 같다).
+    // shortcut: 지워진 칸은 공백 글자로 찍혀 남는다(보이지 않고, 그 줄을 복사하면 끝 공백이 붙는다), 그 칸만 지우는 방법이 생기면 지운다.
+    const line = active.getLine(active.baseY + active.cursorY);
+    let at = term.cols - 1;
+    if (line?.getCell(at, cell)?.getWidth() === 0) line.getCell(--at, cell);
+    if (line && at + cell.getWidth() === term.cols) {
+      column = at;
+      reprint = `${penSequence(cell)}${cell.getChars() || " "}`;
+    }
+  }
+  out += `\x1b[${Math.max(active.cursorY - (origin ? top : 0), 0) + 1};${column + 1}H${reprint}`;
+  if (penChanged || reprint) out += penSequence(pen);
+
+  // 선 그리기 문자 집합(DEC Special Graphics)과 G1–G3 전환. 다시 찍은 글자가 바뀌지 않게 마지막에 둔다.
+  // 지금 쓰이는 자리(glevel)는 지정표가 아니라 실제로 쓰이는 집합을 따른다: xterm의 DECRC는 그쪽만 되돌린다.
+  // shortcut: 나라별 문자 집합은 옮기지 않는다, 그런 터미널 설정이 보고되면 더한다.
+  const charsets = core._charsetService;
+  const level = charsets?.glevel ?? 0;
+  for (let g = 0; g < 4; g++) {
+    if ((g === level ? charsets?.charset : charsets?._charsets?.[g])?.q === "─") out += `\x1b${"()*+"[g]}0`;
+  }
+  out += ["", "\x0e", "\x1bn", "\x1bo"][level] ?? "";
+  return out;
+}
+
+/**
+ * SerializeAddon(0.14)은 굵게와 흐리게를 저마다 22로 끄는데, 터미널에서 22는 둘을 함께 끈다. 그래서 흐린 글자 바로
+ * 뒤의 굵은 글자("1;22")와 굵고 흐린 글자 바로 뒤의 굵은(또는 흐린) 글자가 보통 굵기로 돌아온다. 애드온이 낸 글자
+ * 모양 시퀀스를 차례로 읽어, 22 뒤에도 켜져 있어야 할 쪽을 다시 켠다.
+ * shortcut: 둘 다 켜진 뒤 하나만 꺼지면 나중에 켠 쪽이 꺼졌다고 본다(겹쳐 쓴 꾸밈의 순서), 먼저 켠 쪽을 끄는 화면이 보고되면 칸에서 읽는다.
+ */
+function keepBoldAndDim(data: string): string {
+  let bold = false;
+  let dim = false;
+  let boldIsNewer = false;
+  // 대체 화면으로 넘어가면(?1049h) 애드온은 기본 모양에서 다시 센다.
+  // eslint-disable-next-line no-control-regex -- 터미널 제어 시퀀스다.
+  return data.replace(/\x1b\[\?1049h|\x1b\[([0-9;]+)m/g, (sequence: string, params?: string) => {
+    const codes = params?.split(";").map(Number) ?? [0];
+    const flags: number[] = [];
+    for (let i = 0; i < codes.length; i++) {
+      if (codes[i] === 38 || codes[i] === 48) i += codes[i + 1] === 2 ? 4 : 2; // 색의 성분은 건너뛴다.
+      else flags.push(codes[i]);
+    }
+    const turnsOff = flags.filter((code) => code === 22).length;
+    const boldOn = flags.includes(1);
+    const dimOn = flags.includes(2);
+    if (flags.includes(0)) bold = dim = false;
+    if (turnsOff === 0) {
+      if (boldOn !== dimOn) boldIsNewer = boldOn;
+      bold ||= boldOn;
+      dim ||= dimOn;
+      return sequence;
+    }
+    // 22가 하나면 한쪽만 꺼진 것이다: 이 시퀀스에서 켜지는 쪽은 남고, 둘 다 켜져 있었으면 나중에 켠 쪽이 꺼진다.
+    const keepBold = turnsOff === 1 && (boldOn || (bold && dim && !dimOn && !boldIsNewer));
+    const keepDim = turnsOff === 1 && (dimOn || (bold && dim && !boldOn && boldIsNewer));
+    bold = keepBold;
+    dim = keepDim;
+    return `${sequence.slice(0, -1)}${keepBold ? ";1" : ""}${keepDim && !dimOn ? ";2" : ""}m`;
+  });
+}
+
+/** SerializeAddon이 대체 화면으로 넘어가며 쓰는 시퀀스. 칸에는 ESC가 없으므로 직렬화 결과에 한 번만 나온다. */
+const ALT_SCREEN_SWITCH = "\x1b[?1049h\x1b[H";
+
+/**
+ * 대체 화면으로 넘어가는 자리의 글자 모양을 바로잡는다. SerializeAddon은 일반 화면 끝에 "지금"의 글자 모양을
+ * 세운 채 넘어가고, 대체 화면의 칸은 기본 모양에서 시작한다고 보고 쓴다. 그래서 켜 둔 채 멈춘 색·반전이
+ * (1) 대체 화면의 꾸밈없는 첫 칸들과 빈 칸의 배경에 칠해지고, (2) 들어갈 때 저장된 글자 모양 대신 남아
+ * 프로그램이 끝난 뒤 셸로 돌아온다. ?1049h를 둘로 나눠, 커서 저장(?1048h)은 들어갈 때의 모양으로 하고
+ * 화면 전환(?1047h)은 기본 모양으로 한다.
+ */
+function altScreenPen(data: string, core: XtermCore | undefined): string {
+  const at = data.lastIndexOf(ALT_SCREEN_SWITCH);
+  const entryPen = core?._bufferService?.buffers?.normal?.savedCurAttrData;
+  if (at < 0 || !entryPen) return data;
+  return `${data.slice(0, at)}${penSequence(entryPen)}\x1b[?1048h\x1b[0m\x1b[?1047h\x1b[H${data.slice(at + ALT_SCREEN_SWITCH.length)}`;
+}
+
 /**
  * 화면·스크롤백·대체 화면·모드를 되살리는 제어 시퀀스로 직렬화한다. SerializeAddon이
- * 빠뜨리는 상태 중 입력 해석에 영향을 주는 둘 — 마우스 보고 인코딩(SGR)과 커서
- * 숨김 — 을 xterm 내부에서 읽어 덧붙인다(버전별 내부 접근이라 없으면 건너뛴다).
- * 둘 다 커서를 옮기지 않으므로 직렬화 결과의 마지막 커서 위치를 해치지 않는다.
+ * 빠뜨리는 상태 중 입력과 출력의 해석에 영향을 주는 것 — 스크롤 영역·저장된 커서 등
+ * (interpretationState), 마우스 보고 인코딩(SGR), 커서 숨김 — 을 xterm 내부에서 읽어
+ * 덧붙인다(버전별 내부 접근이라 없으면 건너뛴다). 덧붙인 뒤의 커서는 원래 자리다.
  */
 export function serializeTerminalState(terminal: unknown): SerializedTerminalState | null {
   if (!terminal || typeof terminal !== "object") return null;
   const addon = serializeAddons.get(terminal);
   const term = terminal as ITerminal;
   if (!addon || !(term.cols > 0) || !(term.rows > 0)) return null;
-  const core = (terminal as {
-    _core?: {
-      coreMouseService?: { activeEncoding?: string };
-      coreService?: { isCursorHidden?: boolean };
-      _inputHandler?: {
-        _parser?: { currentState?: number };
-        _utf8Decoder?: { interim?: Uint8Array };
-      };
-    };
-  })._core;
+  const core = (terminal as { _core?: XtermCore })._core;
   // PTY 청크 경계가 제어 시퀀스나 UTF-8 글자 한가운데일 수 있다. 파서가 그 중간이면
   // 직렬화로는 그 상태를 옮길 수 없어, 뒤이은 레코드가 깨진 글자로 시작한다 — 뜨지 않는다.
   const input = core?._inputHandler;
   if (input?._parser?.currentState !== undefined && input._parser.currentState !== 0) return null;
   if (input?._utf8Decoder?.interim?.[0]) return null;
-  let data = addon.serialize();
-  if (term.modes.mouseTrackingMode !== "none") {
-    const encoding = core?.coreMouseService?.activeEncoding;
-    if (encoding === "SGR") data += "\x1b[?1006h";
-    else if (encoding === "SGR_PIXELS") data += "\x1b[?1016h";
-  }
+  // SerializeAddon(0.14)은 빈 줄 다음에 줄바꿈 표시가 남은 줄을 "-"로 밀어 만든 뒤 지우는데, 그때 내는 0칸 이동을
+  // 터미널은 1칸으로 읽어 "-" 하나가 화면에 남는다. 0칸 이동은 그 자리에서만 나온다(칸의 글자에는 ESC가 없다).
+  let data = keepBoldAndDim(addon.serialize().replaceAll("\x1b[0C", "").replaceAll("\x1b[0D", ""));
+  if (term.buffer.active.type === "alternate") data = altScreenPen(data, core);
+  data += interpretationState(term, core);
+  // 인코딩은 마우스 보고를 켜기 전에 골라 두는 프로그램도 있어, 보고가 꺼져 있어도 옮긴다.
+  const encoding = core?.coreMouseService?.activeEncoding;
+  if (encoding === "SGR") data += "\x1b[?1006h";
+  else if (encoding === "SGR_PIXELS") data += "\x1b[?1016h";
   if (core?.coreService?.isCursorHidden === true) data += "\x1b[?25l";
   return { data, cols: term.cols, rows: term.rows };
 }
@@ -189,6 +376,25 @@ function prepareXterm() {
 }
 
 const composingInputs = new WeakSet<HTMLTextAreaElement>();
+
+/**
+ * xterm 6.0.0의 "커서까지 지우기"(ED 1: ESC[1J, ESC[?1J)는 커서가 줄 끝에 있으면 버퍼의 다음 줄을 ybase 없이
+ * (y + 1번째 줄로) 읽는다. 스크롤백이 아직 없는 화면의 마지막 줄에서는 그 줄이 없어 쓰기 도중 예외가 나고, xterm의
+ * 쓰기 큐가 그 자리에 멈춰 같은 레코드의 나머지와 그 뒤의 출력이 하나도 그려지지 않는다. 오른쪽 아래 끝의 ED 1은
+ * 화면 전체를 지우는 ED 2와 결과가 같으므로, 그 자리에서만 2로 바꿔 xterm의 처리기로 넘긴다. 공개 parser API는
+ * 인자의 복사본을 주므로 내부 parser에 건다(없으면 건너뛴다).
+ * shortcut: scrollOnEraseInDisplay를 켜면 ED 2가 화면을 스크롤백으로 밀어 같지 않다, 그 옵션을 켤 때 다시 본다.
+ */
+function guardEraseToCursorAtCorner(term: ITerminal): void {
+  const parser = (term as unknown as { _core?: XtermCore })._core?._inputHandler?._parser;
+  const toEraseAll = (params: { params: Int32Array }): boolean => {
+    const { cursorX, cursorY } = term.buffer.active;
+    if (params.params[0] === 1 && cursorY === term.rows - 1 && cursorX >= term.cols - 1) params.params[0] = 2;
+    return false; // xterm의 처리기가 이어서 지운다.
+  };
+  parser?.registerCsiHandler?.({ final: "J" }, toEraseAll);
+  parser?.registerCsiHandler?.({ prefix: "?", final: "J" }, toEraseAll);
+}
 
 export function createDefaultTerminalFactory(options: TerminalFactoryOptions = {}): TerminalFactory {
   const create = () => {
@@ -272,6 +478,8 @@ export function createDefaultTerminalFactory(options: TerminalFactoryOptions = {
       }
       return options.consumeKey ? options.consumeKey(event) : true;
     });
+
+    guardEraseToCursorAtCorner(term);
 
     // OSC 52: 기본 거절. 활성화 시에만, 상한 안의 텍스트만 clipboard에 쓴다.
     term.parser.registerOscHandler(52, (data: string) => {

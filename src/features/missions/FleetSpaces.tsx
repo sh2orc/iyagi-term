@@ -1,4 +1,4 @@
-import { createRef, memo, useCallback, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type Ref } from "react";
+import { createRef, memo, useCallback, useContext, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type Ref } from "react";
 import { fleetCrew, fleetShell } from "./fleetShell";
 import { roomLayout, selectionZoneLabel } from "./roomLayout";
 import type { RoomRosterOrder, RoomSearch } from "./roomPlacementHistory";
@@ -7,7 +7,7 @@ import type { Mission } from "../../generated/Mission";
 import { useI18n } from "../../i18n";
 import { missionTitleIds, roleLabel } from "./labels";
 import { FleetMeter, navigateProgress, progressKeys, ProgressNotice, useFleetStatus } from "./FleetProgress";
-import { groupRooms, roomZoneKey } from "./MissionMap";
+import { GroupEditContext, groupRooms, roomZoneKey } from "./MissionMap";
 import { revealMapSelection, useMapSelection } from "./useMapSelection";
 import { useRoomPlacement, type PlacementSource, type RoomPlacementDraft } from "./useRoomPlacement";
 import { placementOpener, placementSteps, visitPlacementIndex, visitPlacementZone, type PlacementPoint } from "./usePlacementList";
@@ -21,7 +21,7 @@ import { RoomViews, type RoomViewDraft, type RoomViewEditor, type RoomViewScope,
 import { useRoomViewAttention } from "./useRoomViewAttention";
 import { usePinHistory, type PinHistory } from "./useViewPinOrder";
 import type { RoomView } from "./roomViewStorage";
-import { fleetAttention } from "./missionStatus";
+import { fleetAttention, isRunningMissionState } from "./missionStatus";
 import { messageTargetAcceptsInput } from "./messageSubmission";
 
 // Instanced desk symbols on a projected floor. Only the layout changes with the camera.
@@ -257,6 +257,7 @@ export default function FleetSpaces({ missions, pins, groupNames, roomSearch, ro
     return true;
   });
   const byName = useMemo(() => new Map(store.groups.map(group => [group.name, group])), [store.groups]);
+  const editGroup = useContext(GroupEditContext);
   const { failed, retrying, recovered, retry, status, disconnected } = useFleetStatus(t, visible, refreshKey, cliByBinding);
   const groups = useMemo(() => {
     const rows = groupRooms(visible, groupNames);
@@ -339,30 +340,33 @@ export default function FleetSpaces({ missions, pins, groupNames, roomSearch, ro
     key, label, items, roster, acceptsInput,
     rooms: members.map(({ m, bindings, assignments, name, titleId }) => {
       const pinned = pins?.has(m.id) && t("missions.fleet.pinned");
-      const { attention, state, phase, row, liveRow, awaitingOnly, check, note, auto, fraction, cli, activity, path, repoLabel } = status(m);
+      const { attention, state, phase, row, liveRow, awaitingOnly, savingOnly, check, note, nextStep, auto, fraction, cli, activity, path, repoLabel } = status(m);
       const progress = phase && attention ? `${state} · ${phase}` : phase ?? state;
       const needsInput = m.state === "running" && (liveRow?.awaiting_input ?? 0) > 0;
       const review: AttentionRoom | undefined = disconnected ? undefined
         : attention ? { mission: m, reason: attention }
         : needsInput ? { mission: m, reason: "waiting", waitingCount: liveRow?.awaiting_input } : undefined;
       // title은 설명으로도 읽힌다. 전체 ID는 제목이 겹칠 때만 둔다(작업별 칸·상세와 같다).
-      const title = [pinned, path, progress, cli, activity?.label, fraction, note, assignments, titleId && m.id].filter(Boolean).join("\n");
+      const title = [pinned, path, progress, cli, activity?.label, nextStep?.label, fraction, note, assignments, titleId && m.id].filter(Boolean).join("\n");
       const description = titleId ? `${path} · ${m.id}` : undefined;
       const content = <>
-        {pinned && <span className="mission-list-result-count">{pinned}</span>}
-        <strong dir="auto">{pinned && <span aria-hidden="true">★ </span>}{name}</strong>
-        {titleId && <small dir="ltr">{titleId}</small>}
-        <span className="fleet-room-status"><b>{progress}</b> {cli || <bdi>{repoLabel}</bdi>}</span>
-        {cli && groupNames.has(m.id) && <small dir="auto">{repoLabel}</small>}
-        {activity?.content}
-        {note && <span className="fleet-note" data-auto={auto || undefined}>{note}</span>}
-        {fraction && <span className="mission-list-result-count">{fraction}</span>}
-        <FleetMeter row={row} />
+        <span className="fleet-room-summary">
+          {pinned && <span className="mission-list-result-count">{pinned}</span>}
+          <strong dir="auto" title={name}>{pinned && <span aria-hidden="true">★ </span>}{name}</strong>
+          {titleId && <small dir="ltr">{titleId}</small>}
+          <span className="fleet-room-status"><b>{progress}</b> {cli || <bdi>{repoLabel}</bdi>}</span>
+          {cli && groupNames.has(m.id) && <small dir="auto">{repoLabel}</small>}
+          {activity?.content}
+          {nextStep?.content}
+          {note && <span className="fleet-note" data-auto={auto || undefined}>{note}</span>}
+          {fraction && <span className="mission-list-result-count">{fraction}</span>}
+          <FleetMeter row={row} />
+        </span>
         <small className="fleet-room-roles">{assignments}</small>
       </>;
-      const running = m.state === "running" && liveRow?.running ? liveRow.running_binding_ids : undefined;
+      const running = isRunningMissionState(m.state) && liveRow?.running ? liveRow.running_binding_ids : undefined;
       return { m, bindings, name, title, description, content, check, running, review,
-        active: !disconnected && m.state === "running" && !awaitingOnly,
+        active: !disconnected && isRunningMissionState(m.state) && !awaitingOnly && !savingOnly,
         tone: disconnected ? "offline" : review ? "attention" : m.state };
     }),
   })), [teams, pins, t, status, groupNames, disconnected]);
@@ -635,7 +639,7 @@ export default function FleetSpaces({ missions, pins, groupNames, roomSearch, ro
     close={closeBrief} />;
   const spaces = <div className="fleet-spaces" ref={root} data-arranging={placement.active || undefined}
     data-compact={zoom < 100 || undefined}
-    style={{ "--room-width": zoom * 2.38 + "px", "--room-height": zoom * 1.42 + "px" } as React.CSSProperties}
+    style={{ "--room-scale": zoom / 100 } as React.CSSProperties}
     onFocusCapture={event => {
       const button: EventTarget = event.target;
       if (!(button instanceof HTMLButtonElement)) {
@@ -774,6 +778,11 @@ export default function FleetSpaces({ missions, pins, groupNames, roomSearch, ro
                   label: view ? view.name + " · " + label : label, rooms: items, roster, snapshot: store.snapshot,
                   view, opener: event.currentTarget });
               }}>{t("missions.space.instruct")}</button>}
+            {/* 보고 있는 그룹의 이름 변경·구성원 변경·삭제를 여기서 바로 연다. */}
+            {group && editGroup && <button type="button" data-zone-edit={group.id}
+              aria-label={t("missions.groups.editNamed", { name: label })} onClick={() => editGroup(group)}>
+              {t("missions.groups.edit")}
+            </button>}
           </>)}
         </div>
         <div className="fleet-rooms" ref={grids[groupIndex]}>
@@ -893,16 +902,19 @@ export default function FleetSpaces({ missions, pins, groupNames, roomSearch, ro
     if (root.current) root.current.scrollTop = 0;
   }
   return <>
-    {viewScope && !brief && <RoomViews initial={editingView ? draft?.viewEditor : undefined} read={viewEditor}
-      initialSearch={pausedFinder ?? draft?.viewSearch} pinHistory={pinHistory} jump={jumpToViewRoom} disconnected={disconnected}
-      scope={{ ...viewScope, choose: view => chooseView(view) }} saved={saved} showReview={showReview} zoom={zoom} side={side}
-      open={editingView} onEditorChange={onEditorChange} arranging={placement.active}
-      picked={placement.picked} zoneRooms={zone ? missions : undefined} groupNames={groupNames} />}
-    {zones && chooseZone && <RoomZones key={JSON.stringify([roomViewId, visit])} zones={zones} zone={zone} choose={chooseZone} disconnected={disconnected}
-      summaryByZone={summaryByZone} waitingByZone={waitingByZone} marks={attentionMarks} showReview={showReview}
-      pickedByZone={placement.counts} hidden={!!brief || editingView}
-      initial={returning?.directory ?? (roomViewId === draft?.roomViewId ? draft?.directory : undefined)} read={directory} />}
-    {camera}{!editingView && placement.tools}{!editingView && placement.feedback}
+    <div className="fleet-space-tools">
+      {viewScope && !brief && <RoomViews initial={editingView ? draft?.viewEditor : undefined} read={viewEditor}
+        initialSearch={pausedFinder ?? draft?.viewSearch} pinHistory={pinHistory} jump={jumpToViewRoom} disconnected={disconnected}
+        scope={{ ...viewScope, choose: view => chooseView(view) }} saved={saved} showReview={showReview} zoom={zoom} side={side}
+        open={editingView} onEditorChange={onEditorChange} arranging={placement.active}
+        picked={placement.picked} zoneRooms={zone ? missions : undefined} groupNames={groupNames} />}
+      {zones && chooseZone && <RoomZones key={JSON.stringify([roomViewId, visit])} zones={zones} zone={zone} choose={chooseZone} disconnected={disconnected}
+        summaryByZone={summaryByZone} waitingByZone={waitingByZone} marks={attentionMarks} showReview={showReview}
+        pickedByZone={placement.counts} hidden={!!brief || editingView}
+        initial={returning?.directory ?? (roomViewId === draft?.roomViewId ? draft?.directory : undefined)} read={directory} />}
+      {camera}
+    </div>
+    {!editingView && placement.tools}{!editingView && placement.feedback}
     {brief ? instructions : !editingView && !placement.active && <RoomInstructionReport log={log} missions={missions} locate={locate} />}
     {spaces}
   </>;

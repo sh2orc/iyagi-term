@@ -8,7 +8,7 @@ import { DeskFigure, DeskSymbols } from "../../app/office/Desk";
 import { compactBlockedReason, failureAttemptLabel, modelText, roleLabel, type TaskStatusDisplay } from "./labels";
 import { messageTargetAcceptsInput } from "./messageSubmission";
 import { BoardEditWaitLinks, TaskContact, TaskModelAction, WaitingDecision, type ManageTask, type OpenBoardChat } from "./TaskPrerequisites";
-import { useRunStalled } from "./lastOutput";
+import { useResultSaveStates } from "./lastOutput";
 import { officeAssignment, officeExecution, teamAssignment, type OfficeBinding } from "./officeAssignment";
 import { editWaitText, lanes, needsModelChoice, type EditWait, type Lane } from "./orchestrationLanes";
 import { MoreEditPaths } from "./MoreEditPaths";
@@ -30,6 +30,8 @@ export type CrewTask = {
 type Station = {
   role: Task["role"];
   bindingId?: string;
+  /** CLIs that share this role's new tasks. A seat without a task names them all. */
+  pool?: string[];
   current?: CrewTask;
   tasks: CrewTask[];
   succeeded: number;
@@ -54,20 +56,22 @@ type CrewActions = {
 export function useCrewWork(state: Mission["state"], work: CrewTask[]) {
   const running = useMemo(() => work.filter(item => item.task.state === "running"), [work]);
   const runs = useMissionStore(useShallow(store => running.map(item => selectPrimaryRun(store, item.task))));
+  const saving = useResultSaveStates(runs);
   return useMemo(() => {
     if (!running.length) return work;
     let runIndex = 0;
     return work.map((source): CrewTask => {
       const { task } = source;
       if (task.state !== "running") return source;
-      const execution = officeExecution(state, task, officeAssignment(task, runs[runIndex++]).run);
+      const index = runIndex++;
+      const execution = officeExecution(state, task, officeAssignment(task, runs[index]).run, saving[index]);
       if (source.status === "missions.taskStatus.awaitingInput" && execution?.lane === "running") {
         return { ...source, status: "missions.taskStatus.awaitingInput", lane: "attention" };
       }
       return execution ? { ...source, status: execution.labelKey,
         lane: source.decision ? "attention" : execution.lane } : source;
     });
-  }, [state, running, runs, work]);
+  }, [state, running, runs, saving, work]);
 }
 
 type EditReturn = { waitingId: string; action: "chat" | "card"; runId?: string };
@@ -113,7 +117,7 @@ export function MissionCrew({ attention, speakers, rosterId, mission, work, deci
   const stations = useMemo(() => {
     const byRole = new Map<Task["role"], Station>();
     for (const entry of mission.role_bindings) {
-      byRole.set(entry.role, { role: entry.role, bindingId: entry.primary_binding_id, tasks: [], succeeded: 0 });
+      byRole.set(entry.role, { role: entry.role, bindingId: entry.primary_binding_id, pool: entry.pool_binding_ids, tasks: [], succeeded: 0 });
     }
     for (const item of work) {
       const { task } = item;
@@ -546,9 +550,7 @@ function CrewStation({ seat, prefix, mission, models, focusTask, disconnected, c
   const assigned = models?.get(task?.binding_id ?? seat.bindingId ?? "");
   const { run, binding, model, labelKey } = teamAssignment(task, primary, assigned);
   const execution = task && officeExecution(mission.state, task, run);
-  // 프로세스가 끝난 채 결과 저장이 걸린 실행을 "실행 중"으로만 보이지 않게 한다(끊긴 연결의 옛 상태로는 말하지 않는다).
-  const stalled = useRunStalled(run) && !disconnected;
-  const lane = seat.current?.lane === "attention" ? "attention" : execution?.lane ?? seat.current?.lane ?? "idle";
+  const lane = seat.current?.lane ?? "idle";
   const request = seat.current?.decision;
   const status = !seat.current ? t("missions.crew.idle")
     : request && !isTaskFailureDecision(request) && (request.blocking || (task && matchesTaskInput(task, request)))
@@ -558,7 +560,8 @@ function CrewStation({ seat, prefix, mission, models, focusTask, disconnected, c
       ? automaticWaitText(task, i18n)
     : task?.state === "blocked" && !seat.current.repairOwner
     ? compactBlockedReason(t, task.blocked_code) : t(seat.current.status);
-  const cli = modelText(binding, model);
+  const shared = task ? [] : (seat.pool ?? []).map(id => modelText(models?.get(id)));
+  const cli = [modelText(binding, model), ...shared].filter(Boolean).join(" + ");
   const source = t(labelKey);
   // A queued task can still have a previous attempt. Don't present that log as the new worker.
   const inspect = open && run && task && (task.state === "running" || task.state === "awaiting_input" ||
@@ -571,12 +574,12 @@ function CrewStation({ seat, prefix, mission, models, focusTask, disconnected, c
       {cli || (seat.role ? t("missions.office.modelUnknown") : "—")}
     </span>
     <span className="crew-status">{lane === "attention" ? "! " : lane === "finished" && task?.state === "succeeded" ? "✓ " : "● "}
-      {status}{stalled && ` · ${t("missions.process.resultStalled")}`}{!parallel && seat.tasks.length > 1 && ` · ${seat.succeeded}/${seat.tasks.length}`}</span>
+      {status}{!parallel && seat.tasks.length > 1 && ` · ${seat.succeeded}/${seat.tasks.length}`}</span>
     {task && <span className="crew-task">{inspect && <span className="crew-record">{t("missions.detail.tab.activity")} ›</span>}{task.title}</span>}
   </>;
   return task ? <button type="button" className="crew-station" data-state={lane} data-role={seat.role} data-crew-task={task.id}
     data-success={lane === "finished" && task.state === "succeeded" || undefined}
-    data-live={!disconnected && !stalled && execution?.lane === "running" && lane === "running" || undefined}
+    data-live={!disconnected && execution?.lane === "running" && lane === "running" || undefined}
     title={[t(inspect ? "missions.detail.tab.activity" : "missions.crew.locate"), task.title, cli, status].filter(Boolean).join(" · ")}
     onClick={() => inspect ? inspect(task.id, false, undefined, "activity") : focusTask(task.id)}>{content}</button>
     : <div className="crew-station" data-state="idle" data-role={seat.role}>{content}</div>;

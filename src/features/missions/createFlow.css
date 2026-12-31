@@ -70,6 +70,8 @@ p.mission-create-follow-up:not(.mission-create-warning):not(.muted) {
   white-space: normal;
 }
 
+p.mission-folder-setup, .mission-folder-setup > p { margin: 0; overflow-wrap: anywhere; }
+
 .mission-create-review {
   gap: 2px;
 }
@@ -437,6 +439,10 @@ p.mission-experimental-badge {
   padding: 12px;
   font-size: 13px;
   line-height: 1.6;
+}
+/* 낮은 화면에서는 하단에 고정된 단추가 목표 입력란 아래쪽을 덮지 않게 한다. */
+@container mission-composer (max-height: 480px) {
+  .mission-create-sidebar textarea[data-testid="create-goal"] { min-height: 120px; }
 }
 .mission-create-sidebar .mission-create-team > select {
   min-height: 38px;
@@ -1278,6 +1284,12 @@ p.mission-experimental-badge {
   .mission-jump { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .mission-goal-examples > span { flex-basis: 100%; }
 }
+/* 낮고 좁은 화면에서는 아이콘만 한 줄로 둔다: 두 줄이면 하단에 고정된 단추가 목표 입력란을 덮는다. */
+@container mission-composer (max-width: 589px) and (max-height: 480px) {
+  .mission-jump { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .mission-create-fleet .mission-jump button:not(.link) { grid-template-columns: auto auto; justify-content: center; }
+  .mission-jump bdi { display: none; }
+}
 @media (max-width: 620px), (any-pointer: coarse) {
   .mission-create-fleet :is(.mission-jump, .mission-goal-examples) button:not(.link),
   .mission-create-fleet .mission-goal-examples button.link { min-height: 44px; }
@@ -1372,3 +1384,15 @@ p.mission-experimental-badge {
 }
 .mission-team-create .mission-role-save button { border-radius: 9px; font-weight: 600; }
 .mission-team-create .mission-role-save button.primary { flex-grow: 3; }
+
+/* The swarm view: goal, folder, CLIs and permission read top to bottom, with nothing beside them. */
+.mission-crew-mode { align-self: flex-start; }
+@container mission-composer (min-width: 880px) {
+  .mission-create-fleet.is-swarm .mission-create-essentials { grid-template-areas: "brief brief" "team team" "policy policy"; }
+  .mission-create-fleet.is-swarm .mission-create-policy {
+    display: grid;
+    grid-template-columns: minmax(0, 1.12fr) minmax(0, 1fr);
+    gap: 16px 20px;
+    align-items: start;
+  }
+}

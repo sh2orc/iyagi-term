@@ -25,6 +25,7 @@ import { CUSTOM_MODEL_OPTION, bindingForSave, findReadyTeam, dollarsToMicros, mi
 import { microsToDollars } from "./costs";
 import { MissionStartSteps } from "./MissionStartSteps";
 import { MissionGuide } from "./MissionGuide";
+import { ConnectionKey, canRegisterKey } from "./ConnectionKey";
 import { isFailureAlternative } from "./retryBindings";
 import { openMissionRecoveryList, requestNewMission, useMissionEntryState } from "./entryPoints";
 import { isFinishedMissionState } from "./missionStatus";
@@ -35,7 +36,7 @@ import { missionError } from "./errors";
 import { withSessionEffort } from "./codexSession";
 import { displayRun, selectPrimaryRun, selectTaskActionGuard, taskActionGuardHolds, type TaskActionGuard } from "./selectors";
 import { useMissionUiStore } from "./uiStore";
-import { QuickSetup, anthropicModelId, detectedGrade, isUnverifiedGrade, minimaxModelChoices, MINIMAX_PROVIDER_ID, modelChoices, prepareRouteBinding, runtimeNames, savedEffortLevels, withEffort, zaiModelChoices } from "./QuickSetup";
+import { QuickSetup, anthropicModelId, detectedGrade, isUnverifiedGrade, minimaxModelChoices, MINIMAX_PROVIDER_ID, missingCli, modelChoices, prepareRouteBinding, runtimeNames, savedEffortLevels, withEffort, zaiModelChoices } from "./QuickSetup";
 import { bindingSupportsRole, bindingTrust, canAssignTask, effortVariant, installationCheckFailed, localEvidenceSummary, preferredBinding, sameBindingSelection, sameLaunchTarget, TeamBindingChecks, validResourcePolicy, type BindingTrust } from "./bindingSupport";
 import { bindingLabel, distinctBindingNames, repeatedMissionTitles, roleLabel } from "./labels";
 import "./missions.css";
@@ -371,6 +372,8 @@ export function MissionSettings({client}:{client:DaemonClient}): JSX.Element {
     setRecovery({...addOrigin,bindingId:null,client,retryGuard:initialFailure.current,reviewOnReturn:!!addOrigin.retryGuard});
   },[addOrigin,client]);
   const programInput=useRef<HTMLInputElement>(null);
+  const programSelect=useRef<HTMLSelectElement>(null);
+  const [manualProgramId,setManualProgramId]=useState<string>();
   const runtimeSelect=useRef<HTMLSelectElement>(null);
   const [estimatedCost,setEstimatedCost]=useState("");
   useEffect(()=>{setEstimatedCost(binding.estimated_run_cost_usd_micros ? microsToDollars(BigInt(binding.estimated_run_cost_usd_micros)) : "");},[binding.id,binding.revision]);
@@ -446,6 +449,7 @@ export function MissionSettings({client}:{client:DaemonClient}): JSX.Element {
   // `runtimesDetected`): model candidates exist before (and without) a probe, and the CLI's own
   // configured and evidence-pinned models come along even when the advertised list omits them.
   const [detectedRuntimes,setDetectedRuntimes]=useState<Partial<Record<Binding["runtime"], DetectedRuntime>>>({});
+  const [cliMissing,setCliMissing]=useState(false);
   // Manual entry is a mode, not a value: the select stays on "enter manually" while it is on, so a
   // typed id that happens to match a catalog entry does not make the text field vanish mid-word.
   const [modelManual,setModelManual]=useState(false);
@@ -531,6 +535,7 @@ export function MissionSettings({client}:{client:DaemonClient}): JSX.Element {
     const byRuntime: Partial<Record<Binding["runtime"], DetectedRuntime>>={};
     for (const runtime of detected) byRuntime[runtime.runtime]=runtime;
     setDetectedRuntimes(byRuntime);
+    setCliMissing(detected.every(missingCli));
   },[]);
   // 일하는 동안 칸·단추가 비활성이 되어 브라우저가 초점을 뺀다(저장소 칸 Enter 뒤 다음 Tab이 엉뚱한 곳으로 갔다) — 끝나면 누른 곳으로 돌려준다.
   const busyFocus=useRef<HTMLElement|null>(null);
@@ -558,7 +563,7 @@ export function MissionSettings({client}:{client:DaemonClient}): JSX.Element {
       throw new Error(t("missions.settings.noConnectionRefs"));
     if (!validConnectionRefs(binding)) throw new Error(t("missions.settings.connectionInvalid"));
     if ((binding.credential_ref===null)!==(binding.endpoint_ref===null) || (needsRefs && !binding.credential_ref))
-      throw new Error(t("missions.settings.connectionRequired"));
+      throw new Error(t(!binding.credential_ref && canRegisterKey(binding) ? "missions.connectionKey.required" : "missions.settings.connectionRequired"));
     let estimate: string | null;
     try { estimate=dollarsToMicros(estimatedCost); } catch { throw new Error(t("missions.create.costInvalid")); }
     const draft=bindingForSave({...binding,estimated_run_cost_usd_micros:estimate});
@@ -1185,6 +1190,11 @@ export function MissionSettings({client}:{client:DaemonClient}): JSX.Element {
     return lastProbe && sameCatalogSource(lastProbe.binding,saved)
       && lastProbe.binding.checked_at===saved.checked_at && lastProbe.installation!=="verified";
   },[catalogs]);
+  const detectedPath=detected?.installation==="verified" ? detected.program : "";
+  const programPaths=[...new Set([detectedPath,...bindings
+    .filter(b=>b.runtime===binding.runtime && b.enabled && b.id!==binding.id && !failedInstallation(b))
+    .map(b=>b.program)].filter(Boolean))];
+  const manualProgram=!programPaths.length || manualProgramId===binding.id;
   // Both sources merge: probe first (exact for this connection), then what detect saw for its runtime.
   // A daemon that predates the field advertises nothing instead of breaking the list.
   const probed = savedBinding && sameCatalogSource(savedBinding,binding) ? probedModels[binding.id] ?? [] : [];
@@ -1262,9 +1272,9 @@ export function MissionSettings({client}:{client:DaemonClient}): JSX.Element {
       onOpenCodeSetup={busy ? undefined : openCodeSetup}
       onOpenSettings={busy ? undefined : () => {
         if (advancedForm.current) advancedForm.current.open = true;
-        (retryMode ? savedModels.current : programInput.current)?.focus();
+        (retryMode ? savedModels.current : programInput.current ?? programSelect.current)?.focus();
       }} />
-    <MissionStartSteps location="settings" team={readyTeam} checkingTeam={checkingTeam}
+    <MissionStartSteps location="settings" cliMissing={cliMissing} team={readyTeam} checkingTeam={checkingTeam}
       teamLoadFailed={templateStatus==="failed" || bindingStatus==="failed"}
       preparedTeamId={preparedTeamId} onOpenSetup={() => {
         setupHeading.current?.focus({ preventScroll: true });
@@ -1366,6 +1376,7 @@ export function MissionSettings({client}:{client:DaemonClient}): JSX.Element {
               <select ref={savedModels} aria-label={t("missions.settings.savedModels")}
                 aria-describedby={bindingGone ? bindingGoneId : repairsResources ? resourceRepairId : changeHint}
                 value={binding.revision==="0"?"":binding.id} disabled={busy} onChange={e=>{
+                setManualProgramId(undefined);
                 setModelManual(false);
                 setBinding(bindings.find(b=>b.id===e.target.value)??newBinding());
               }}>
@@ -1403,6 +1414,7 @@ export function MissionSettings({client}:{client:DaemonClient}): JSX.Element {
             <Field label={t("missions.settings.runtime")}>
               <select ref={runtimeSelect} aria-label={t("missions.settings.runtime")} value={binding.runtime} disabled={busy} onChange={e=>{
                 const next=newBinding(e.target.value as Binding["runtime"]);
+                setManualProgramId(undefined);
                 const cli=detectedRuntimes[next.runtime];
                 // OpenCode는 자기 카드에서 열 때만 채운다(openCodeSetup).
                 if (next.runtime!=="opencode" && cli?.installation==="verified") next.program=cli.program;
@@ -1413,11 +1425,31 @@ export function MissionSettings({client}:{client:DaemonClient}): JSX.Element {
                 <option value="codex">Codex</option><option value="claude">Claude Code</option><option value="opencode">OpenCode</option><option value="gemini">Gemini CLI</option><option value="kimi">Kimi</option>
               </select>
             </Field>
-            <Field label={t("missions.settings.program")} span>
-              <input ref={programInput} value={binding.program} disabled={busy} onChange={e=>setBinding({...binding,program:e.target.value})}
-                aria-invalid={installation==="not_found" || undefined}
+            {programPaths.length>0 && <Field label={t("missions.settings.program")} span>
+              <select ref={programSelect} disabled={busy} value={manualProgram ? "manual" : binding.program}
+                aria-invalid={!manualProgram && installation==="not_found" || undefined}
+                aria-describedby={!manualProgram && installation==="not_found" ? noticeId : undefined}
+                onChange={e=>{
+                  if (e.target.value==="manual") return setManualProgramId(binding.id);
+                  setManualProgramId(undefined);
+                  setBinding({...binding,program:e.target.value});
+                }}>
+                {!binding.program && <option value="" disabled>{t("missions.settings.chooseProgram")}</option>}
+                {binding.program && !programPaths.includes(binding.program) &&
+                  <option value={binding.program}>{binding.program}</option>}
+                {programPaths.map(path=><option key={path} value={path}>
+                  {t(path===detectedPath ? "missions.settings.detectedProgram" : "missions.settings.savedProgram",{path})}
+                </option>)}
+                <option value="manual">{t("missions.settings.modelCustom")}</option>
+              </select>
+            </Field>}
+            {manualProgram && <Field label={t(programPaths.length ? "missions.settings.customProgram" : "missions.settings.program")} span>
+              <input ref={programInput} value={binding.program} disabled={busy} spellCheck={false} onChange={e=>{
+                setManualProgramId(binding.id);
+                setBinding({...binding,program:e.target.value});
+              }} aria-invalid={installation==="not_found" || undefined}
                 aria-describedby={installation==="not_found" ? noticeId : undefined}/>
-            </Field>
+            </Field>}
             <Field label={t("missions.settings.provider")}>
               {providers ? <select aria-label={t("missions.settings.provider")} value={binding.provider_id}
                 disabled={busy || (providers.length === 1 && providers.includes(binding.provider_id))}
@@ -1460,13 +1492,14 @@ export function MissionSettings({client}:{client:DaemonClient}): JSX.Element {
               <input inputMode="decimal" value={estimatedCost} disabled={busy} onChange={e=>setEstimatedCost(e.target.value)}/>
             </Field>
             {acceptsRefs || binding.credential_ref || binding.endpoint_ref ? <>
+              {canRegisterKey(binding) && <ConnectionKey key={binding.id} binding={binding} busy={busy} change={setBinding} run={perform}/>}
               <Field label={t("missions.settings.credentialRef")} span>
                 <input autoComplete="off" spellCheck={false} value={binding.credential_ref??""} disabled={busy} onChange={e=>setBinding({...binding,credential_ref:e.target.value.trim()||null})}/>
               </Field>
               <Field label={t("missions.settings.endpointRef")} span>
                 <input autoComplete="off" spellCheck={false} value={binding.endpoint_ref??""} disabled={busy} onChange={e=>setBinding({...binding,endpoint_ref:e.target.value.trim()||null})}/>
               </Field>
-              <p className="mission-field-note">{t(!acceptsRefs?"missions.settings.noConnectionRefs":binding.runtime==="codex"?"missions.settings.codexApiHint":binding.runtime==="claude"?"missions.settings.claudeAuthHint":"missions.settings.connectionHint")}</p>
+              <p className="mission-field-note">{t(!acceptsRefs?"missions.settings.noConnectionRefs":canRegisterKey(binding)?"missions.connectionKey.refs":binding.runtime==="codex"?"missions.settings.codexApiHint":binding.runtime==="claude"?"missions.settings.claudeAuthHint":"missions.settings.connectionHint")}</p>
             </>:<p className="mission-field-note">{minimax ? t("missions.settings.claudeMinimaxTeamHint") : binding.runtime==="gemini"
               ? t("missions.quickSetup.login.gemini",{command:"gemini"})
               : t(binding.runtime==="codex"?"missions.settings.codexLoginHint":"missions.settings.authHint")}</p>}
@@ -1568,7 +1601,10 @@ export function MissionSettings({client}:{client:DaemonClient}): JSX.Element {
       return runtime && group.key === runtime + ":" + provider;
     });
     return [{ selected, note: <p key={group.key} className="mission-field-note"
-      data-testid={`team-hint-${group.key}`}>{t(group.hintKey)}</p> }];
+      data-testid={`team-hint-${group.key}`}>{group.blocked && canRegisterKey({runtime:"opencode"}) ? <>
+        {t("missions.connectionKey.teamHint")}{" "}
+        <button type="button" className="link" disabled={busy} onClick={()=>openCodeSetup(detectedRuntimes.opencode!.program)}>{t("missions.connectionKey.open")}</button>
+      </> : t(group.hintKey)}</p> }];
   });
   const teamSettings=<>
     <section className="mission-settings-card" data-setting-id="missionTeams">

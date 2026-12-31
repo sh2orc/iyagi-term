@@ -103,7 +103,7 @@ fn handle(mut socket: TcpStream, auth: &str, shared: Arc<Mutex<State>>) -> std::
         ("GET", "/global/health") => reply(
             &mut socket,
             "200 OK",
-            json!({"healthy":true,"version":"fixture"}),
+            json!({"healthy":true,"version":std::env::var("IYAGI_FIXTURE_SERVER_VERSION").unwrap_or_else(|_| "fixture".into())}),
         ),
         ("GET", "/config") => {
             let mut config: Value = serde_json::from_str(
@@ -162,7 +162,9 @@ fn handle(mut socket: TcpStream, auth: &str, shared: Arc<Mutex<State>>) -> std::
             info["time"]["completed"] = json!(2);
             info["finish"] = json!("stop");
             info["structured"] =
-                json!({"kind":"report","report_text":"HTTP fixture complete","knowledge":[]});
+                mission_result(body["parts"][0]["text"].as_str().unwrap_or("")).unwrap_or_else(
+                    || json!({"kind":"report","report_text":"HTTP fixture complete","knowledge":[]}),
+                );
             if body["parts"][0]["text"].as_str() == Some("auth-echo") {
                 let key = std::env::var("IYAGI_PROVIDER_API_KEY").unwrap_or_default();
                 info["structured"]["report_text"] = json!(format!("credential echo: {key}"));
@@ -196,6 +198,31 @@ fn handle(mut socket: TcpStream, auth: &str, shared: Arc<Mutex<State>>) -> std::
         }
         ("POST", "/session/ses_fixture/abort") => reply(&mut socket, "200 OK", json!(true)),
         _ => reply(&mut socket, "404 Not Found", Value::Null),
+    }
+}
+
+/// The answer to a daemon's task prompt: a plan with one builder, that builder's file, its review.
+fn mission_result(prompt: &str) -> Option<Value> {
+    let (_, document) = prompt.split_once("TASK_CONTEXT_JSON\n")?;
+    let (document, _) = document.split_once("\nEND_TASK_CONTEXT_JSON")?;
+    let context: Value = serde_json::from_str(document).ok()?;
+    let file = std::path::Path::new("opencode.txt");
+    match context["task_kind"].as_str()? {
+        "plan" => Some(
+            json!({"kind":"plan","based_on_plan_revision":context["plan_revision"],"tasks":[
+                {"local_key":"file","title":"Write opencode.txt","kind":"implement","role":"builder","required":true,"parent_key":null,"depends_on_keys":[],"objective_text":"Create opencode.txt","requirement_ids":[context["requirements"][0]["id"]],"input_artifact_ids":[],"allowed_paths":["opencode.txt"],"expected_outputs":["patch"],"verification_ids":[],"specialty":null,"binding_id":null,"replacement_of":null}
+            ],"retire_task_ids":[],"rationale_text":"One file, one builder."}),
+        ),
+        "implement" => {
+            std::fs::write(file, "from the fixture server\n").ok()?;
+            Some(
+                json!({"kind":"patch","report_text":"File written in the isolated workspace.","verification_claims":[]}),
+            )
+        }
+        "review" if file.is_file() => Some(
+            json!({"kind":"review","candidate_id":context["candidate"]["id"],"report_text":"The file exists in the candidate.","findings":[]}),
+        ),
+        _ => None,
     }
 }
 

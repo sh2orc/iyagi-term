@@ -46,3 +46,28 @@ it("자동 입력 화면을 열면(lazy 불러오기 뒤) 화면의 단추·체�
     vi.unstubAllGlobals();
   }
 });
+
+it.each([["AI 오피스", ".ai-office"], ["통합 관제", ".mission-fleet-page"]])("%s 탭의 단추가 모두 tabindex를 가진다", async (name, screen) => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  useI18nStore.setState({ language: "ko" });
+  const client = new MockDaemonClient({ resourceIntervalMs: 0 });
+  const previousState = useWorkbenchStore.getState();
+  const host = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(host);
+  try {
+    await act(async () => root.render(<Workbench client={client} platform="darwin" home="/home/test" />));
+    act(() => host.querySelector<HTMLButtonElement>(`.top-actions button[aria-label="${name}"]`)!.click());
+    const controls = () => [...host.querySelectorAll<HTMLElement>(`.split-scroll ${screen} :is(${SKIPPED_BY_WEBKIT})`)];
+    for (let i = 0; i < 400 && controls().length < 3; i++) {
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 25)); });
+    }
+    expect(controls().length).toBeGreaterThan(2);
+    expect(controls().filter(node => !node.hasAttribute("tabindex")).map(node => node.textContent?.trim())).toEqual([]);
+  } finally {
+    act(() => root.unmount());
+    host.remove();
+    client.dispose();
+    useWorkbenchStore.setState(previousState);
+    vi.unstubAllGlobals();
+  }
+});

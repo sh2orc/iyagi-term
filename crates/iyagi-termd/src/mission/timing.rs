@@ -212,7 +212,17 @@ impl MissionService {
     /// with concurrent RPC/actor/verifier commits, not with external work.
     pub(super) fn apply_timed_transition(
         &self,
+        transition: ApplyMissionTransition,
+    ) -> Result<AppliedTransition, MissionStoreError> {
+        let writer = self.saves.writer(&transition.mission_id);
+        let turn = writer.lock().unwrap_or_else(|p| p.into_inner());
+        self.apply_reserved_transition(transition, &turn)
+    }
+
+    pub(super) fn apply_reserved_transition(
+        &self,
         mut transition: ApplyMissionTransition,
+        _turn: &std::sync::MutexGuard<'_, ()>,
     ) -> Result<AppliedTransition, MissionStoreError> {
         let mut clocks = self.timing.lock().unwrap_or_else(|p| p.into_inner());
         let snapshot = match transition.mode {
@@ -309,6 +319,7 @@ impl MissionService {
                 }
             }
         }
+        let mut clock_started = false;
         for entity in &mut transition.upserts {
             match entity {
                 Entity::Mission(mission) => {
@@ -335,6 +346,7 @@ impl MissionService {
                                     && old.fencing_token == run.fencing_token)
                         });
                     if new_start {
+                        clock_started = true;
                         next_clock.runs.entry(run.id.clone()).or_insert_with(|| {
                             (
                                 run.fencing_token.clone(),
@@ -347,6 +359,42 @@ impl MissionService {
                     }
                 }
                 _ => {}
+            }
+        }
+        // A confirmed process exit precedes result validation and Git capture.
+        // Charge through this observation, then stop checkpointing this run:
+        // a slow capture must not race a new clock revision every second. The
+        // execution slot and writer lease still belong to the unfinished run.
+        // Also cover a late Started event delivered after a short-lived exec.
+        if !next_clock.runs.is_empty() {
+            // Only a newly started clock needs a look back at stored exits.
+            let prior = if clock_started {
+                current.as_slice()
+            } else {
+                &[]
+            };
+            for entity in transition.upserts.iter().chain(prior) {
+                let Entity::Exec(exec) = entity else {
+                    continue;
+                };
+                if exec.state != ExecState::Exited
+                    || exec.ended_at.is_none()
+                    || exec.mission_id != transition.mission_id
+                    || !next_clock.runs.contains_key(&exec.run_id)
+                {
+                    continue;
+                }
+                let owner = transition
+                    .upserts
+                    .iter()
+                    .find_map(|entity| match entity {
+                        Entity::Run(run) if run.id == exec.run_id => Some(run.as_ref()),
+                        _ => None,
+                    })
+                    .or_else(|| old_runs.get(&exec.run_id).copied());
+                if owner.is_some_and(|run| run.exec_id.as_ref() == Some(&exec.id)) {
+                    next_clock.runs.remove(&exec.run_id);
+                }
             }
         }
         // Decide after processing every Run, regardless of upsert order. Parallel
@@ -415,7 +463,15 @@ impl MissionService {
                 );
             }
         }
-        if !transition.method.starts_with("fixture.") {
+        // A commit built on an older revision (a result that raced a cancel) never
+        // lands: the storage CAS below refuses it, so its edges say nothing.
+        let stale = match (transition.mode, old_mission) {
+            (ApplyMode::Mutate { expected_revision }, Some(old)) => {
+                expected_revision != old.revision.get()
+            }
+            _ => false,
+        };
+        if !stale && !transition.method.starts_with("fixture.") {
             let unlisted = unlisted_transitions(&current, &transition.upserts);
             if !unlisted.is_empty() {
                 let message = format!(

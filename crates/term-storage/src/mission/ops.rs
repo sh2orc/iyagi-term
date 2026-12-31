@@ -386,6 +386,45 @@ fn upsert_run(tx: &rusqlite::Transaction, run: &Run) -> MissionStoreResult<()> {
     Ok(())
 }
 
+pub(crate) fn remember_patch(
+    conn: &Connection,
+    run: &term_contracts::mission::types::Id,
+    token: u64,
+    document: &str,
+) -> MissionStoreResult<()> {
+    // A stop can race the capture. Never recreate a receipt after the run
+    // leaves Running, or replace a different result for the same attempt.
+    let inserted = conn.execute(
+        "INSERT INTO orch_pending_patches(run_id, document_json)
+         SELECT id, ?3 FROM orch_runs WHERE id = ?1 AND fencing_token = ?2 AND state = 'running'
+         ON CONFLICT(run_id) DO NOTHING",
+        params![run.as_str(), token, document],
+    )?;
+    if inserted == 0 {
+        if let Some(saved) = pending_patch(conn, run)? {
+            if saved != document {
+                return Err(MissionStoreError::InvalidState(
+                    "a different patch receipt already exists for this run".into(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn pending_patch(
+    conn: &Connection,
+    run: &term_contracts::mission::types::Id,
+) -> MissionStoreResult<Option<String>> {
+    Ok(conn
+        .query_row(
+            "SELECT document_json FROM orch_pending_patches WHERE run_id = ?1",
+            [run.as_str()],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
 fn upsert_exec(tx: &rusqlite::Transaction, exec: &ExecRecord) -> MissionStoreResult<()> {
     tx.execute(
         "INSERT INTO orch_execs (id, mission_id, run_id, state, document_json)

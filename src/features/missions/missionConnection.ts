@@ -17,6 +17,7 @@
 import { useEffect } from "react";
 import { create } from "zustand";
 import { RpcClientError } from "../daemon/client";
+import { isDaemonUnresponsive } from "../daemon/daemonResponse";
 import { lastTransportStatus, subscribeTransportStatus, type TransportObservation } from "../daemon/transportFeed";
 import { invalidatePendingArtifactReads } from "./bodyCache";
 import { getMissionClient, getMissionClientVersion } from "./clientAccess";
@@ -78,7 +79,7 @@ export async function checkMissionConnection(): Promise<void> {
   };
   try {
     const status = await statusFn.call(client);
-    applyIfCurrent(status.controlAlive && status.dataAlive ? "connected" : "disconnected", status.generation);
+    applyIfCurrent(status.controlAlive && status.dataAlive && !isDaemonUnresponsive() ? "connected" : "disconnected", status.generation);
   } catch {
     applyIfCurrent("disconnected", null);
   } finally {

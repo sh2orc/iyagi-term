@@ -30,6 +30,7 @@ test("키보드로 설정과 하위 경로를 열면 새 화면의 이름이 있
 });
 
 test("각 설정 그룹의 주소를 새 탭에서 열고 새로고침하거나 앞뒤로 이동해도 같은 그룹을 표시한다", async ({ page, context }) => {
+  test.slow(); // 그룹마다 새 창을 열고 새로고침한다.
   await prepare(page);
   await page.goto("/index.html?preview=2");
   const start = page.url();

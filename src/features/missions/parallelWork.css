@@ -1,0 +1,36 @@
+.parallel-work {
+  display: grid;
+  gap: 8px;
+  margin-bottom: 12px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  font-size: 13px;
+}
+.parallel-work > header { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; }
+.parallel-work h3 { margin: 0; font-size: 14px; }
+.parallel-work p { margin: 0; }
+.parallel-lanes {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(220px, 100%), 1fr));
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.parallel-lanes > li {
+  display: grid;
+  align-content: start;
+  gap: 6px;
+  min-width: 0;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+.parallel-lanes > li[data-busy] { border-color: color-mix(in srgb, var(--accent) 45%, var(--border)); }
+.parallel-lanes button { text-align: start; white-space: normal; }
+.parallel-add summary { cursor: pointer; }
+.parallel-add > div { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+@media (any-pointer: coarse) {
+  .parallel-work :is(button, summary) { min-height: 44px; }
+}

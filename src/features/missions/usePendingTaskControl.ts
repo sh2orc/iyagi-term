@@ -12,6 +12,19 @@ type PendingControl = {
 };
 const usePendingControls = create<PendingControl[]>(() => []);
 
+// Reserve every reviewed task together. Only release entries this operation owns.
+export function claimTaskControls(ids: string[], action: PendingControl["action"]) {
+  const clientVersion = getMissionClientVersion();
+  const reconnects = useMissionConnectionStore.getState().reconnects;
+  const targets = new Set(ids);
+  const current = usePendingControls.getState().filter(entry =>
+    entry.clientVersion === clientVersion && entry.reconnects === reconnects);
+  if (!targets.size || current.some(entry => targets.has(entry.taskId))) return null;
+  const locks = new Set([...targets].map(taskId => ({ taskId, clientVersion, reconnects, action })));
+  usePendingControls.setState([...current, ...locks], true);
+  return () => usePendingControls.setState(entries => entries.filter(entry => !locks.has(entry)), true);
+}
+
 // Commands can outlive both the picker and the composer that started them.
 // Recheck the shared lock after each asynchronous step before a new send.
 export function modelAssignmentPending(taskId: string) {

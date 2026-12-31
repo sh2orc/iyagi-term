@@ -20,7 +20,8 @@ for (const layout of ["700", "zoom200"] as const) {
     const settings=page.locator(".mission-settings");
     await settings.getByTestId("mission-model-advanced").locator("summary").click();
     await settings.getByLabel("표시 이름",{exact:true}).fill("Probe model");
-    await settings.getByLabel("CLI 실행 파일의 전체 경로",{exact:true}).fill("/fixture/codex");
+    await settings.getByRole("combobox",{name:"CLI 실행 파일의 전체 경로",exact:true}).selectOption({label:"직접 입력…"});
+    await settings.getByLabel("다른 실행 경로 직접 입력",{exact:true}).fill("/fixture/codex");
     await settings.getByLabel("모델 ID",{exact:true}).selectOption({label:"직접 입력…"});
     await settings.getByLabel("모델 ID 직접 입력",{exact:true}).fill("fixture-model");
     await settings.getByRole("button",{name:"모델 저장",exact:true}).click();

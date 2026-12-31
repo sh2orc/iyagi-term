@@ -233,7 +233,7 @@ impl MissionService {
         next.contract.allowed_paths = input.resume.allowed_paths;
         next.contract.objective_ref = workflow::store_artifact(&self.artifacts, &snapshot.mission.id, "application/json",
             &serde_json::to_vec(&json!({
-                "instruction": "Resolve the recorded conflict in this retained workspace. Preserve the already applied changes and original requirements. Inspect base/ours/theirs; do not choose a side implicitly. Edit the conflicted files, remove conflict markers, and return a Patch report. The daemon will capture the result, apply remaining sources, and rerun verification and review. Do not reset or replace this workspace.",
+                "instruction": "Resolve the recorded conflict in this retained workspace. Preserve the already applied changes and original requirements. Inspect base/ours/theirs; do not choose a side implicitly. Edit the conflicted files, remove conflict markers, and return a Patch report. A binary file, or one that only one side deleted, holds a short notice naming both versions instead: replace the notice with the resolved file, or delete it. The daemon will capture the result, apply remaining sources, and rerun verification and review. Do not reset or replace this workspace.",
                 "conflict_run_id": conflict_run_id, "base_oid": input.plan.base_oid,
                 "ours_head_oid": input.workspace.head_oid,
                 "theirs": input.plan.sources.get(input.resume.applied_count - 1),

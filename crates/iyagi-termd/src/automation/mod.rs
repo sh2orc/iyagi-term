@@ -36,6 +36,8 @@ pub(crate) mod palette;
 pub use history::{manage_history, query_history};
 mod inject;
 mod keys;
+pub(crate) mod links;
+mod not_run;
 mod progress;
 pub(crate) mod providers;
 mod quality;
@@ -44,6 +46,7 @@ pub(crate) mod versions;
 pub use quality::quality_page;
 mod screen;
 mod shell;
+mod text_fire;
 pub(crate) use screen::Stripper;
 pub(crate) use writer::{mask_secrets, screen_digest};
 pub(crate) mod writer;
@@ -286,7 +289,7 @@ fn claim_injection_inner(
         &GuardFacts {
             line_dirty: watch.line_dirty,
             // 다른 규칙·예약이 방금 쳤으면 잇달아 치지 않는다.
-            last_fired: watch.last_injected_ms,
+            last_fired: watch.last_fired_ms(now),
             ..guards
         },
         now,
@@ -360,13 +363,22 @@ fn note_left_unsent(session_id: &SessionId) {
 }
 
 /// 대신 입력한 것이 터미널에 닿았다(`attempt_ms`는 `claim_injection`이 준 시각).
-/// 쓰지 못한 시도는 부르지 않는다 — 끝난 차례에 대한 답이 아니다.
-fn note_delivered(attempt_ms: u64, session_id: &SessionId, submitted: bool, typed: Typed) {
+/// 쓰지 못한 시도는 부르지 않는다 — 끝난 차례에 대한 답이 아니다. `done_ms`는 다 쓴 시각이다.
+fn note_delivered(
+    attempt_ms: u64,
+    done_ms: u64,
+    session_id: &SessionId,
+    submitted: bool,
+    typed: Typed,
+) {
     if let Some(watch) = watches()
         .get_or_insert_with(HashMap::new)
         .get_mut(session_id)
     {
         watch.on_delivered(attempt_ms, submitted, typed);
+        if submitted {
+            watch.on_submitted(attempt_ms, done_ms);
+        }
     }
 }
 
@@ -380,6 +392,7 @@ pub(crate) fn stop_session_writes(session_id: &SessionId) {
 
 /// 자연 종료와 강제 종료 모두 여기서 정리한다.
 pub fn forget_session(session_id: &SessionId) {
+    links::forget_session(session_id);
     if let Some(engine) = engine().as_mut() {
         engine.cancel_session(session_id);
         engine.unsent_lines.remove(session_id);
@@ -497,6 +510,14 @@ impl Engine {
             });
             latest_generation(&self.latest_ai, ready.map(|t| &t.session_id))
         });
+        // 한 글 규칙은 규칙의 전송 세대를 싣는다(`text_fire`).
+        let fire_generation = fire_generation.or_else(|| {
+            Some(text_fire::generation(
+                &self.execution_revisions,
+                self.execution_epoch,
+                &rule.rule_id,
+            ))
+        });
         AutomationRuleSnapshot {
             execution_revision: self.execution_revision(&rule.rule_id),
             recovered_approval: self.recovered_approvals.get(&rule.rule_id).copied(),
@@ -591,7 +612,12 @@ impl Engine {
                     | AutomationChange::Fired
                     | AutomationChange::Failed
                     | AutomationChange::Ended
-            ) && self.rule_revisions.contains_key(&event.rule_id)
+            ) && (self.rule_revisions.contains_key(&event.rule_id)
+                // 한 글 규칙도 센다 — 지금 보내기가 누를 때 본 값과 견준다(`text_fire`). 지운 규칙은 세지 않는다.
+                || self
+                    .rules
+                    .iter()
+                    .any(|rt| rt.rule.rule_id == event.rule_id))
             {
                 let version =
                     (u128::from(self.execution_epoch) << 64) | u128::from(next_generation());
@@ -1153,7 +1179,8 @@ impl TargetRt {
     fn finish(&mut self, reason: &'static str) {
         self.interruption = None;
         if !self.in_flight() {
-            self.settle_manual_fire(AutomationFireStatus::Unconfirmed);
+            // 쓰기를 시작하지 않은 예약이다 — 결과를 모르는 전송과 구분한다(not_run.rs).
+            self.settle_manual_fire(AutomationFireStatus::NotRun);
         }
         self.clear_context();
         self.phase = AutomationTargetPhase::Done;
@@ -2041,6 +2068,7 @@ pub fn run(state: Arc<DaemonState>) {
     }
     while !*shutdown.borrow() {
         tick(&state);
+        links::tick(&state);
         state.automation_monitor.heartbeat(state.now_ms());
         std::thread::sleep(TICK);
     }
@@ -2286,10 +2314,13 @@ fn end_if_past(rt: &mut RuleRt, wall: u64, out: &mut Outbox) {
     }
     for target in &mut rt.targets {
         if target.phase != AutomationTargetPhase::Done {
+            not_run::note(&rt.rule, target, not_run::TARGET_DONE, out);
             target.finish(END_TIME);
         }
     }
-    rt.parked.clear();
+    for target in rt.parked.drain(..) {
+        not_run::note(&rt.rule, &target, not_run::TARGET_DONE, out);
+    }
     rt.rule.status = AutomationStatus::Ended;
     rt.rule.ended_reason = Some(END_TIME.to_string());
     rt.rule.updated_at_ms = wall;
@@ -2460,6 +2491,7 @@ fn sync_targets(rt: &mut RuleRt, live: &[Live], now: u64, out: &mut Outbox) {
                             // The live snapshot may predate a concurrent transfer.
                             && !(target.handoff_agent.is_some() && now <= target.clock.attached_at)
                         {
+                            not_run::note(rule, target, not_run::SESSION_EXITED, out);
                             target.finish("session-exited");
                             out.event(
                                 rule,
@@ -2493,6 +2525,7 @@ fn sync_targets(rt: &mut RuleRt, live: &[Live], now: u64, out: &mut Outbox) {
                             && !target.in_flight()
                             && !target.handoff_claimed =>
                     {
+                        not_run::note(rule, target, not_run::TARGET_EXCLUDED, out);
                         *target = TargetRt::attached(l.session_id.clone(), now, &rule.spec.trigger);
                         target.agent_pid = l.agent_pid;
                     }
@@ -2515,8 +2548,12 @@ fn sync_targets(rt: &mut RuleRt, live: &[Live], now: u64, out: &mut Outbox) {
                             .position(|t| t.session_id == l.session_id)
                             .map(|i| parked.swap_remove(i))
                             .filter(|t| {
-                                (t.agent_pid.is_none() || t.agent_pid == l.agent_pid)
-                                    && now.saturating_sub(t.parked_at) <= PARK_TTL_MS
+                                let same = (t.agent_pid.is_none() || t.agent_pid == l.agent_pid)
+                                    && now.saturating_sub(t.parked_at) <= PARK_TTL_MS;
+                                if !same {
+                                    not_run::note(rule, t, not_run::TARGET_EXCLUDED, out);
+                                }
+                                same
                             });
                         let mut target = restored.unwrap_or_else(|| {
                             TargetRt::attached(l.session_id.clone(), now, &rule.spec.trigger)
@@ -2550,11 +2587,22 @@ fn sync_targets(rt: &mut RuleRt, live: &[Live], now: u64, out: &mut Outbox) {
                 if terminal.is_some() {
                     target.parked_at = now;
                     parked.push(target);
+                } else {
+                    not_run::note(rule, &target, not_run::SESSION_EXITED, out);
                 }
             }
             parked.retain(|t| {
-                now.saturating_sub(t.parked_at) <= PARK_TTL_MS
-                    && live.iter().any(|l| l.session_id == t.session_id)
+                let alive = live.iter().any(|l| l.session_id == t.session_id);
+                let kept = alive && now.saturating_sub(t.parked_at) <= PARK_TTL_MS;
+                if !kept {
+                    let reason = if alive {
+                        not_run::TARGET_EXCLUDED
+                    } else {
+                        not_run::SESSION_EXITED
+                    };
+                    not_run::note(rule, t, reason, out);
+                }
+                kept
             });
         }
     }
@@ -2577,6 +2625,7 @@ fn stop_phrase_hit(
     if !screen::fresh_hit(f, stop) {
         return false;
     }
+    not_run::note(rule, t, not_run::TARGET_DONE, out);
     t.finish("stop-phrase");
     out.event(
         rule,
@@ -2769,7 +2818,8 @@ fn step_target(
                 }
                 return;
             }
-            let last_fired = if out.writing_sessions.contains(&t.session_id)
+            let last_fired = if f.writing
+                || out.writing_sessions.contains(&t.session_id)
                 || out.fires.iter().any(|job| job.session_id == t.session_id)
             {
                 Some(now)
@@ -2962,6 +3012,22 @@ fn step_target(
                 t.next_fire_mono = Some(until);
                 return;
             }
+            // AI가 쓰는 글은 작업 중인 CLI에 보내지 않는다(`session_moved_since`). 매 틱 요청을
+            // 만들었다 버리면 다른 터미널의 AI 차례까지 가져간다 — 차례가 끝나기를 기다린다.
+            if automatic_writer
+                && (spec.protected != Some(true) || spec.full_access == Some(true))
+                && status.is_some_and(screen::agent_working)
+            {
+                t.phase = AutomationTargetPhase::Watching;
+                t.reason = Some(if status == Some("waiting") {
+                    "agent-waiting"
+                } else {
+                    "agent-busy"
+                });
+                t.held_notified = None;
+                t.next_fire_mono = None;
+                return;
+            }
             // 규칙이 남긴 글자가 줄에 아직 있으면 그 아래에 또 쓰지 않는다 — 사람의 줄과 달리 화면
             // 상태를 보지 않는 위임 규칙도 기다린다.
             if f.typed_unsent {
@@ -2984,8 +3050,10 @@ fn step_target(
                     delegated: !spec.protected.unwrap_or(false) || spec.full_access == Some(true),
                     // 위임 규칙은 확인 대기나 입력 중인 화면에서도 본다.
                     // 같은 화면을 보고 두 규칙이 보내지 않게, 이전 틱부터 작성 중인
-                    // 입력과 이번 틱에 정한 입력도 터미널 단위로 가린다.
-                    last_fired: if out.writing_sessions.contains(&t.session_id)
+                    // 입력과 이번 틱에 정한 입력도 터미널 단위로 가린다. 규칙이 아닌 쓰기
+                    // (터미널 연결·예약 명령·팔레트)가 아직 쓰는 중인 줄도 그렇다.
+                    last_fired: if f.writing
+                        || out.writing_sessions.contains(&t.session_id)
                         || out.fires.iter().any(|job| job.session_id == t.session_id)
                     {
                         Some(now)
@@ -3038,6 +3106,7 @@ fn step_target(
                     } else {
                         let Some(text) = spec.text_for(t.fires) else {
                             // 차례가 다 끝났다(보통은 마지막 단계를 보낸 순간 끝낸다).
+                            not_run::note(rule, t, not_run::TARGET_DONE, out);
                             t.finish("steps-done");
                             out.event(
                                 rule,
@@ -4463,11 +4532,14 @@ fn apply_outcome(
     };
     // 입력줄이 바뀌어 본문을 한 바이트도 쓰지 못했다면 FULL ACCESS는 검토용
     // 초안을 만들지 않는다. 원래 응답을 버리고 같은 대상의 최신 문맥으로 새로 쓴다.
-    // 명시적 중단·소유권 변경·부분 쓰기는 이 경로로 다시 보내지 않는다.
-    if before_write
+    // 명시적 중단·부분 쓰기는 이 경로로 다시 보내지 않는다. 앱을 다시 켜거나 다른 화면이 붙어
+    // 입력 권한만 옮겨 갔으면 사람이 멈춘 것이 아니다 — 멈춰 두지 않고 새 권한으로 새로 쓴다.
+    let owner_moved =
+        result == Err(AI_OWNER_CHANGED) && job.writer.as_ref().is_some_and(|ai| !ai.forced);
+    if (before_write || owner_moved)
         && job.full_access
         && !job.approved
-        && matches!(result, Err(PROMPT_CHANGED | AI_INPUT_CHANGED))
+        && (owner_moved || matches!(result, Err(PROMPT_CHANGED | AI_INPUT_CHANGED)))
         && state == FireState::Running
         && rule.status == AutomationStatus::Active
         && t.reason == Some(AI_WRITING)
@@ -6167,7 +6239,15 @@ fn update_rule(
                     let ids = params.expected_session_ids.as_deref().ok_or_else(|| {
                         invalid("expected_fire_generation requires expected_session_ids")
                     })?;
-                    if !ids.iter().any(|id| out.writing_sessions.contains(id)) {
+                    if rt.rule.spec.writer.is_none() {
+                        // 한 글 규칙: 누를 때 본 뒤로 이 규칙이 보냈거나 바뀌었으면 받은 터미널에 다시 쓰지 않는다.
+                        text_fire::check(
+                            &engine.execution_revisions,
+                            engine.execution_epoch,
+                            &params.rule_id,
+                            expected,
+                        )?;
+                    } else if !ids.iter().any(|id| out.writing_sessions.contains(id)) {
                         check_fire_generation(&engine.latest_ai, ids, expected)?;
                     }
                 }
@@ -7194,6 +7274,9 @@ pub fn delete(state: &Arc<DaemonState>, rule_id: &AutomationId) -> Result<bool, 
 mod tests {
     use super::*;
 
+    mod fire_not_run;
+    mod text_fire_generation;
+
     #[test]
     fn fire_request_id_binds_one_rule_and_revision() {
         let rule = AutomationId::generate();
@@ -7483,7 +7566,30 @@ mod tests {
             .get_mut(&id)
             .unwrap()
             .on_output(state.now_ms(), b"prompt $ ");
+        let attempt = claim_injection(&state, &id, true).unwrap();
+
+        // 쓰는 동안은 쿨다운이 지나도 다른 쓰기가 차례를 잡지 못하고, 끝나면 바로 풀린다.
+        let cooled = || {
+            watches()
+                .as_mut()
+                .unwrap()
+                .get_mut(&id)
+                .unwrap()
+                .last_injected_ms = None
+        };
+        let writing = inject::Writing::begin(&id, attempt);
+        // 차례를 잡지 않은 시도는 표시를 남기지도, 지우지도 않는다.
+        drop(inject::Writing::begin(&id, attempt + 1));
+        cooled();
+        assert_eq!(claim_injection(&state, &id, true), Err("cooldown"));
+        assert_eq!(
+            claim_delegated_injection(&state, &id, true),
+            Err("cooldown")
+        );
+        drop(writing);
         assert!(claim_injection(&state, &id, true).is_ok());
+        cooled();
+        assert!(claim_delegated_injection(&state, &id, true).is_ok());
     }
 
     #[test]
@@ -8771,6 +8877,12 @@ mod tests {
         for rt in [&mut first, &mut second] {
             step_rule(rt, &live, &facts, 500, &mut out);
         }
+        // 규칙이 아닌 쓰기가 아직 그 줄에 쓰고 있다.
+        facts.get_mut(&id).unwrap().writing = true;
+        step_rule(&mut first, &live, &facts, 3_000, &mut out);
+        assert!(out.fires.is_empty(), "쓰는 중인 줄에 끼어들지 않는다");
+        assert_eq!(first.targets[0].reason, Some("cooldown"));
+        facts.get_mut(&id).unwrap().writing = false;
         for rt in [&mut first, &mut second] {
             step_rule(rt, &live, &facts, 3_000, &mut out);
         }
@@ -10474,6 +10586,52 @@ mod tests {
         rt
     }
 
+    #[test]
+    fn an_ai_writer_waits_for_a_working_agent_without_starting_a_job_every_tick() {
+        for trigger in [
+            AutomationTrigger::Every {
+                interval_ms: 60_000,
+            },
+            AutomationTrigger::Idle { quiet_ms: 10_000 },
+        ] {
+            for (status, reason) in [("busy", "agent-busy"), ("waiting", "agent-waiting")] {
+                let id = SessionId::generate();
+                let mut live = vec![terminal(&id, Some("claude"))];
+                live[0].agent_status = Some(status.into());
+                let mut rt = ai_rule(&id);
+                rt.rule.spec.trigger = trigger.clone();
+                rt.rule.spec.full_access = Some(true);
+                assert!(ai_step(&mut rt, &live, 0).is_none());
+                for now in [60_000, 60_500, 61_000] {
+                    assert!(ai_step(&mut rt, &live, now).is_none(), "{status} {now}");
+                    assert_eq!(rt.targets[0].reason, Some(reason));
+                    assert_eq!(rt.targets[0].phase, AutomationTargetPhase::Watching);
+                }
+                // 차례가 끝나면 스스로 이어 간다.
+                live[0].agent_status = Some("idle".into());
+                assert!(ai_step(&mut rt, &live, 61_500).is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn full_access_on_a_protected_rule_also_waits_for_a_working_agent() {
+        // 화면은 "모든 AI CLI" 대상의 AI 규칙을 보호로 저장한다 — FULL ACCESS를 켜도 그 값은 남는다.
+        let id = SessionId::generate();
+        let mut live = vec![terminal(&id, Some("claude"))];
+        live[0].agent_status = Some("busy".into());
+        let mut rt = ai_rule(&id);
+        rt.rule.spec.protected = Some(true);
+        rt.rule.spec.full_access = Some(true);
+        assert!(ai_step(&mut rt, &live, 0).is_none());
+        for now in [60_000, 60_500] {
+            assert!(ai_step(&mut rt, &live, now).is_none(), "{now}");
+            assert_eq!(rt.targets[0].reason, Some("agent-busy"));
+        }
+        live[0].agent_status = Some("idle".into());
+        assert!(ai_step(&mut rt, &live, 61_000).is_some());
+    }
+
     fn ai_step(rt: &mut RuleRt, live: &[Live], now: u64) -> Option<FireJob> {
         let mut out = Outbox::default();
         step_rule(rt, live, &HashMap::new(), now, &mut out);
@@ -11314,6 +11472,40 @@ mod tests {
     #[test]
     fn shell_restart_invalidates_the_response_without_a_draft_or_retry() {
         assert_ownership_loss(AI_SHELL_CHANGED);
+    }
+
+    #[test]
+    fn full_access_writes_again_after_the_app_reattaches_but_not_for_a_manual_send() {
+        for (full_access, forced) in [(true, false), (true, true), (false, false)] {
+            let id = SessionId::generate();
+            let live = [terminal(&id, Some("claude"))];
+            let mut rt = ai_rule(&id);
+            rt.rule.spec.full_access = Some(full_access);
+            let mut out = Outbox::default();
+            assert!(ai_step(&mut rt, &live, 0).is_none());
+            if forced {
+                fire_now_targets(&mut rt, &live, 1_000, &mut out, None, None).unwrap();
+            }
+            let job = ai_step(&mut rt, &live, 60_000).unwrap();
+            let t = &mut rt.targets[0];
+            let lost = FireOutcome {
+                written: Some("obsolete".into()),
+                ..FireOutcome::of(Err(AI_OWNER_CHANGED))
+            };
+            apply_outcome(&rt.rule, t, &job, lost, 61_000, &mut out);
+            assert!(!t.in_flight());
+            assert_eq!(t.fires, 0);
+            if full_access && !forced {
+                assert_eq!(t.phase, AutomationTargetPhase::Watching);
+                assert!(out.events.is_empty(), "멈춘 것이 아니므로 알리지 않는다");
+                assert!(ai_step(&mut rt, &live, 61_500).is_none());
+                assert!(ai_step(&mut rt, &live, 62_500).is_some());
+            } else {
+                assert_eq!(t.phase, AutomationTargetPhase::Paused);
+                assert_eq!(t.reason, Some(AI_OWNER_CHANGED));
+                assert!(ai_step(&mut rt, &live, 180_000).is_none());
+            }
+        }
     }
 
     fn assert_ownership_loss(reason: &'static str) {

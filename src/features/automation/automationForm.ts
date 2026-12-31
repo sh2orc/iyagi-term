@@ -11,12 +11,13 @@ import type { AutomationSpec } from "../../generated/AutomationSpec";
 import type { AutomationTrigger } from "../../generated/AutomationTrigger";
 import type { PaneMeta, TabState, WorkbenchState } from "../../store/workbenchStore";
 import { workloadHostId } from "../../store/workloadMemory";
-import { scopedWorkloadKey } from "../bridge/hostKeys";
+import { normalizeHostId, scopedWorkloadKey } from "../bridge/hostKeys";
 import { listLeaves } from "../terminal/splitTree";
 import { numberDuplicateLabels } from "../terminal/numberDuplicateLabels";
 import { terminalDisplayTitle } from "../terminal/shellEnvironment";
 import { layoutTabName } from "../terminal/layoutDrag";
 import { COMMAND_MAX_BYTES, MAX_HORIZON_MS, fromLocalInputValue, toLocalInputValue, utf8ByteLength } from "../schedule/scheduleText";
+import { isRedactedGoal } from "./auditMask";
 import {
   AUTOMATION_LIMITS,
   automationSpecError,
@@ -126,11 +127,11 @@ export interface LiveTerminal {
   cwd: string | null;
 }
 
-/** 탭에 놓인 pane 가운데 세션이 살아 있는 것 — 데몬이 받아 주는 대상만 고르게 한다. */
-export function liveTerminals(
+/** 탭에 놓인 터미널을 놓인 순서대로 — `keep`이 받은 것만. 세션이 아직 없는(여는 중인) 자리는 부를 이름이 없어 뺀다. */
+function placedTerminals(
   tabs: readonly TabState[],
   panes: Readonly<Record<string, PaneMeta>>,
-  keepReconnecting?: readonly string[],
+  keep: (pane: PaneMeta, sessionId: string) => boolean,
 ): LiveTerminal[] {
   const out: LiveTerminal[] = [];
   for (const tab of tabs) {
@@ -138,8 +139,7 @@ export function liveTerminals(
     const tabName = layoutTabName(tabs, tab.id);
     for (const leaf of listLeaves(tab.root)) {
       const pane = panes[leaf.id];
-      if (!pane || pane.sessionId == null || pane.phase === "exited") continue;
-      if (pane.phase === "failed" && !(pane.reconnecting && keepReconnecting?.includes(pane.sessionId))) continue;
+      if (!pane || pane.sessionId == null || !keep(pane, pane.sessionId)) continue;
       out.push({
         leafId: pane.leafId,
         sessionId: pane.sessionId,
@@ -155,33 +155,129 @@ export function liveTerminals(
 }
 
 /**
+ * 탭에 놓인 pane 가운데 세션이 살아 있는 것 — 데몬이 받아 주는 대상만 고르게 한다. 연결이 끊겨 실패로 보이는
+ * 터미널(원격 호스트 재연결, 이 컴퓨터 데몬과의 연결 복구)은 끝난 것이 아니다: `keepReconnecting`에 든 것은 남긴다.
+ */
+export function liveTerminals(
+  tabs: readonly TabState[],
+  panes: Readonly<Record<string, PaneMeta>>,
+  keepReconnecting?: readonly string[],
+): LiveTerminal[] {
+  return placedTerminals(tabs, panes, (pane, sessionId) => pane.phase !== "exited"
+    && (pane.phase !== "failed" || Boolean((pane.reconnecting || pane.recoveringTransport) && keepReconnecting?.includes(sessionId))));
+}
+
+/**
+ * 이름과 순번을 세는 목록 — 탭에 놓인 터미널 전부. 끝났거나 연결에 실패한 터미널도 닫기 전까지는 그 자리에 있다:
+ * 살아 있는 것만 세면 한 터미널이 끝날 때 남은 터미널의 번호가 당겨지고 그 자리에서 이어서 열면 도로 밀려, 이미
+ * 쌓인 알림의 이름이 다른 터미널을 가리킨다. 끝난 터미널을 알리는 이벤트도 종료 처리보다 늦게 온다.
+ */
+export function namedTerminals(tabs: readonly TabState[], panes: Readonly<Record<string, PaneMeta>>): LiveTerminal[] {
+  return placedTerminals(tabs, panes, () => true);
+}
+
+/**
+ * 자동 입력의 대상이 될 수 있는 터미널 — 규칙과 예약은 이 컴퓨터의 데몬이 치므로 다른 호스트에서 연 터미널은 뺀다
+ * (보내면 데몬이 모르는 세션이라 "종료된 터미널"로 규칙 전체를 거절한다). 이름을 세는 `liveTerminals`는 줄이지
+ * 않는다 — 알림은 다른 호스트의 터미널도 그 이름으로 부른다.
+ */
+export function targetTerminals(
+  tabs: readonly TabState[],
+  panes: Readonly<Record<string, PaneMeta>>,
+  keepReconnecting?: readonly string[],
+): LiveTerminal[] {
+  return liveTerminals(tabs, panes, keepReconnecting).filter((terminal) => normalizeHostId(panes[terminal.leafId]?.hostId) === "local");
+}
+
+/**
  * 데몬 재시작으로 끝난 대상 세션 → 그 터미널에서 이어서 열린 살아 있는 세션. 끝난 작업을 어느 새
  * 작업이 이어받았는지는 작업 기억(`recoveredBy`)만 알고, 그 작업이 어느 pane에 붙었는지는 pane이
  * 안다. 이어받은 작업도 끝났으면(재시작이 거듭난 경우) 그다음 이어받은 작업까지 따라간다.
+ *
+ * AI CLI가 돌던 터미널은 AI CLI가 도는 터미널만 잇는다. 그 자리에 연 "새 셸"도 같은 연결을 남기는데, 규칙을
+ * 거기로 옮기면 AI에게 보낼 글이 셸 명령으로 실행된다.
  */
 export function resumedSessions(
   sessionIds: readonly string[],
   live: readonly LiveTerminal[],
   state: Pick<WorkbenchState, "workloadBySession" | "workloadMemory" | "panes">,
 ): Map<string, string> {
-  const sessionOfLive = new Map<string, string>();
+  const liveOfWorkload = new Map<string, LiveTerminal>();
   for (const terminal of live) {
     const pane = state.panes[terminal.leafId];
-    if (pane?.workloadId) sessionOfLive.set(scopedWorkloadKey(pane.hostId, pane.workloadId), terminal.sessionId);
+    if (pane?.workloadId) liveOfWorkload.set(scopedWorkloadKey(pane.hostId, pane.workloadId), terminal);
   }
   const out = new Map<string, string>();
   for (const sessionId of sessionIds) {
     const ended = state.workloadBySession.get(sessionId);
     let workload = ended && scopedWorkloadKey(workloadHostId(ended), ended.workload_id);
+    const ranAgent = Boolean(workload && Object.hasOwn(state.workloadMemory, workload) && state.workloadMemory[workload].agent != null);
     // 실제 연결은 두세 칸을 넘지 않는다 — 칸 수를 묶어 둔 것은 저장이 깨져 서로를 가리킬 때를 위해서다.
     for (let hops = 0; workload && hops < 16; hops++) {
-      const session = sessionOfLive.get(workload);
-      if (session !== undefined) { out.set(sessionId, session); break; }
+      const terminal = liveOfWorkload.get(workload);
+      if (terminal !== undefined) {
+        if (!ranAgent || terminal.agent !== null) out.set(sessionId, terminal.sessionId);
+        break;
+      }
       workload = Object.hasOwn(state.workloadMemory, workload)
         ? state.workloadMemory[workload].recoveredBy ?? undefined : undefined;
     }
   }
   return out;
+}
+
+/** 고른 터미널 가운데 살아 있는 것과 이어서 열린 것(끝난 세션 → 새 세션)만, 고른 순서대로. */
+function continuedTargets(
+  sessionIds: readonly string[],
+  liveIds: ReadonlySet<string>,
+  substitutes?: ReadonlyMap<string, string>,
+): string[] {
+  return [...new Set(sessionIds.flatMap((id) => {
+    const resumed = substitutes?.get(id);
+    return liveIds.has(id) ? [id] : resumed !== undefined && liveIds.has(resumed) ? [resumed] : [];
+  }))];
+}
+
+/**
+ * 데몬 재시작으로 끝난 규칙을 "재개" 한 번으로 다시 돌릴 정의 — 대상만 이어서 열린 터미널로 바꾼다(편집 폼이
+ * 미리 골라 주는 것과 같다). 이어서 열린 터미널이 없거나 폼을 거쳐야 하는 규칙(버전 관리·가려진 목표)이면 null.
+ */
+export function restartedSpec(
+  rule: AutomationRule,
+  live: readonly LiveTerminal[],
+  state: Pick<WorkbenchState, "workloadBySession" | "workloadMemory" | "panes">,
+): AutomationSpec | null {
+  const { spec } = rule;
+  if (rule.status !== "ended" || rule.ended_reason !== "daemon-restart" || spec.target.kind !== "sessions"
+    || spec.writer?.policy || isRedactedGoal(spec.writer?.goal)) return null;
+  const liveIds = new Set(live.map((terminal) => terminal.sessionId));
+  // 살아 있는 대상만 남은 규칙은 정의를 바꿀 것이 없다 — 기존 재개가 맡는다.
+  const substitutes = resumedSessions(spec.target.session_ids.filter((id) => !liveIds.has(id)), live, state);
+  if (substitutes.size === 0) return null;
+  return { ...spec, target: { kind: "sessions", session_ids: continuedTargets(spec.target.session_ids, liveIds, substitutes) } };
+}
+
+/** 끝난 규칙의 대상이 지금 있는가 — 모든 터미널 규칙이거나, 고른 터미널이 살아 있거나 이어서 열렸다(행의 "재개" 조건). */
+export function endedRuleHasTargets(
+  rule: AutomationRule,
+  live: readonly LiveTerminal[],
+  state: Pick<WorkbenchState, "workloadBySession" | "workloadMemory" | "panes">,
+): boolean {
+  if (rule.status !== "ended") return false;
+  const { target } = rule.spec;
+  return target.kind === "all" || target.session_ids.some((id) => live.some((terminal) => terminal.sessionId === id))
+    || restartedSpec(rule, live, state) !== null;
+}
+
+/** "모두 다시 시작"의 대상 — 데몬 재시작으로 끝났고 행에서 "재개"할 수 있는(대상이 있고 종료 시각 전인) 규칙. */
+export function restartableRules<T extends AutomationRule>(
+  rules: readonly T[],
+  live: readonly LiveTerminal[],
+  state: Pick<WorkbenchState, "workloadBySession" | "workloadMemory" | "panes">,
+  nowMs: number,
+): T[] {
+  return rules.filter((rule) => rule.ended_reason === "daemon-restart" && endedRuleHasTargets(rule, live, state)
+    && (rule.spec.end_at_ms == null || rule.spec.end_at_ms > nowMs));
 }
 
 /**
@@ -255,10 +351,7 @@ export function formFromRule(
   const spec = rule.spec;
   const base = defaultForm(null, nowMs);
   const liveIds = new Set(live.map((terminal) => terminal.sessionId));
-  const targets = new Set((spec.target.kind === "sessions" ? spec.target.session_ids : []).flatMap((id) => {
-    const resumed = substitutes?.get(id);
-    return liveIds.has(id) ? [id] : resumed !== undefined && liveIds.has(resumed) ? [resumed] : [];
-  }));
+  const targets = new Set(continuedTargets(spec.target.kind === "sessions" ? spec.target.session_ids : [], liveIds, substitutes));
   const resumedSessionIds = [...new Set(substitutes?.values() ?? [])].filter((id) => targets.has(id));
   const form: AutomationFormState = {
     ...base,
@@ -278,7 +371,8 @@ export function formFromRule(
     goal: spec.writer?.goal ?? "",
     continuous: spec.writer?.continuous === true,
     suggestCommits: specCommitsEnabled(spec),
-    protected: spec.protected === true,
+    // CLI를 가리지 않는 AI 규칙은 보호 모드로 저장한다(specFromForm) — 저장된 값이 꺼져 있어도 저장될 대로 보인다.
+    protected: spec.protected === true || (spec.writer != null && spec.agents == null),
     fullAccess: specFullAccess(spec),
     submit: spec.submit || specFullAccess(spec),
     stopPhrase: spec.stop_phrase ?? "",

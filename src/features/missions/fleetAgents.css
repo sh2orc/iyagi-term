@@ -7,6 +7,8 @@
   color: var(--accent);
 }
 .fleet-switch b { color: var(--warn); }
+/* 비어 있을 때도 알림 영역은 남기되 간격을 차지하지 않는다. */
+.fleet-list-loading:empty { position: absolute; }
 .fleet-agents {
   display: grid;
   gap: 12px;
@@ -58,6 +60,20 @@
 }
 .fleet-agent-search button { min-height: 36px; white-space: normal; }
 .fleet-agent-search:has([data-show-matches]) input { flex-basis: 100%; }
+.mission-fleet-page .fleet-agents {
+  margin-top: 0;
+  gap: 8px;
+}
+@media (min-width: 1000px) {
+  .mission-fleet-page .fleet-agents:has(> .fleet-agent-search) {
+    grid-template-columns: minmax(0, max-content) minmax(22rem, 1fr);
+  }
+  .mission-fleet-page .fleet-agents > :not(.fleet-agent-filters, .fleet-agent-search) {
+    grid-column: 1 / -1;
+  }
+  .mission-fleet-page .fleet-agent-search input { flex-basis: 12rem; font-size: 14px; }
+  .mission-fleet-page .fleet-agent-filters button { padding-inline: 9px; }
+}
 .fleet-agent-search [data-show-matches] {
   color: var(--accent);
   background: color-mix(in srgb, var(--accent) 10%, transparent);
@@ -161,7 +177,7 @@
   overflow: hidden;
   scroll-margin: 16px;
   content-visibility: auto;
-  contain-intrinsic-block-size: auto 280px;
+  contain-intrinsic-block-size: auto 320px;
 }
 .fleet-agent-grid button[data-activity=working] { --signal: #79f6be; }
 .fleet-agent-grid button[data-activity=waiting] {
@@ -174,11 +190,14 @@
 }
 .fleet-agent-stage {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   place-items: center;
   position: relative;
   isolation: isolate;
   color: var(--signal);
-  height: 148px;
+  flex: none;
+  min-height: 180px;
+  padding-block: 32px 16px;
   background: radial-gradient(ellipse at 50% 85%, color-mix(in srgb, var(--shell) 28%, transparent), transparent 68%), #111d33;
 }
 .fleet-agent-stage::before {
@@ -191,8 +210,8 @@
   mask-image: linear-gradient(transparent, black);
 }
 .fleet-agent-stage svg {
-  width: min(96%, 194px);
-  margin-top: 16px;
+  width: min(94%, 248px);
+  height: auto;
   filter: drop-shadow(0 7px 4px #07122375);
 }
 .fleet-agent-stage b, .fleet-agent-slot, .fleet-agent-stage small {

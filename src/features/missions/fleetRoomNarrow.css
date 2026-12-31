@@ -1,0 +1,64 @@
+/* 휴대폰 폭과 눕힌 휴대폰에서는 여러 줄로 접힌 도구와 큰 방 그림이 작업 상태를 화면 밖으로 민다. */
+@media (max-width: 620px), (max-width: 960px) and (max-height: 500px) {
+  /* 도구는 한 줄에 두고 옆으로 민다. 목록·편집기를 펼치거나 안내가 있으면 원래대로 여러 줄을 쓴다. */
+  .fleet-space-tools:not(:has(section, .fleet-view-editor, .fleet-attention-steps, .fleet-attention-return, [role=status])) {
+    flex-wrap: nowrap;
+    margin-block: -3px 1px;
+    padding: 3px;
+    overflow-x: auto;
+    scroll-padding: 3px;
+    scrollbar-width: thin;
+  }
+  .fleet-space-tools:not(:has(section, .fleet-view-editor, .fleet-attention-steps, .fleet-attention-return, [role=status])) :is(.fleet-saved-views, .fleet-view-bar, .fleet-view-tabs, .fleet-zones, .fleet-zone-tabs, .fleet-camera, button) {
+    flex: none;
+    flex-wrap: nowrap;
+    max-width: none;
+    padding-block: 0;
+    overflow: visible;
+    white-space: nowrap;
+  }
+  /* 구역 집계는 위 필터와 구역 탭, 각 방에 있으므로 화면 낭독기에만 남긴다. */
+  .fleet-zone-sign > span { position: absolute; clip-path: inset(100%); }
+  .fleet-zone-sign > h4 { flex: 1 1 100%; }
+  .fleet-rooms { gap: 8px; padding: 6px 8px 10px; }
+  /* 그림을 옆에 작게 두고 작업 이름과 상태를 먼저 보인다. */
+  .fleet-rooms [data-space-id] {
+    display: grid;
+    grid-template-columns: min(calc(96px * var(--room-scale)), 40%) minmax(0, 1fr) fit-content(50%);
+    align-content: start;
+    column-gap: 10px;
+    padding: 8px;
+  }
+  .fleet-rooms .fleet-room { grid-row: 1 / span 2; }
+  .fleet-rooms .fleet-room-summary { grid-column: 2 / -1; }
+}
+/* 바로 위 탭에 같은 이름이 있으므로 제목은 화면 낭독기에만 남긴다. 검색·전환, 만들기·갱신, 필터가 한 줄씩 쓴다. */
+@media (max-width: 480px), (min-width: 640px) and (max-width: 740px) and (max-height: 500px) {
+  .mission-fleet-page [data-fleet] .mission-list-header .mission-list-heading { position: absolute; clip-path: inset(100%); }
+  .mission-fleet-page [data-fleet] .mission-list-header .mission-list-search { flex-basis: 8rem; min-width: 8rem; }
+}
+@media (max-width: 480px) {
+  .mission-fleet-page [data-fleet] .mission-list-header .mission-list-create-actions { flex: 1 1 calc(100% - 6rem); flex-wrap: nowrap; }
+}
+/* 영어 지도 제목은 보기 단추와 한 줄에 들어가지 않는다. 개수는 위 필터에, 이름은 구역의 aria-label에 있으므로 보기 단추만 보인다. */
+@media (max-width: 359px) {
+  .mission-fleet-page .mission-map:lang(en) > header > :is(strong, .muted) { position: absolute; width: 1px; overflow: hidden; clip-path: inset(100%); }
+}
+/* 높이가 특히 부족하므로 바깥 여백을 줄이고 구역 이름과 단추를 한 줄에 두며, 고르지 않은 방의 이름은 한 줄만 보인다. */
+@media (min-width: 640px) and (max-width: 960px) and (max-height: 500px) {
+  section.mission-fleet-page { padding-block-start: 4px; }
+  .mission-fleet-page .mission-list-dialog[data-fleet] { gap: 4px; }
+  .fleet-zone-sign { min-height: 0; padding-block: 2px; }
+  .fleet-zone-sign:not(:has(.fleet-pick-shown)) { flex-wrap: nowrap; }
+  .fleet-zone-sign > button { flex: none; }
+  .fleet-zone-sign > h4 { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+  .fleet-rooms :where([data-space-id]:not([aria-expanded=true], :focus-visible)) .fleet-room-summary > strong { -webkit-line-clamp: 1; }
+}
+/* missionDashboard.css가 740px 이하에서 38px로 키운 보기 단추를 옆 도구와 같은 높이로 둔다. */
+@media (max-width: 359px), (min-width: 640px) and (max-width: 740px) and (max-height: 500px) {
+  .mission-fleet-page .mission-list-dialog[data-fleet] .mission-map > header button { min-height: 32px; }
+}
+/* fleetAgents.css가 상세 옆에 두는 방 목록은 도구 줄만큼 상세보다 아래로 내려가 고른 방을 가린다. 끝을 상세와 맞춘다. */
+@media (min-width: 640px) and (max-width: 899px) and (max-height: 500px) {
+  .mission-map > .mission-map-layout[data-inspecting] .mission-map-content .fleet-spaces { max-height: max(229px, 56vh - 36px); }
+}

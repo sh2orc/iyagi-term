@@ -20,6 +20,9 @@ import type { Role } from "../../generated/Role";
 import type { RoleBinding } from "../../generated/RoleBinding";
 import type { UnstartedAssignment } from "../../generated/UnstartedAssignment";
 import { useI18n } from "../../i18n";
+import { registerCatalog } from "../../i18n/core";
+import { missionSwarmCatalog } from "../../i18n/missionSwarmCatalog";
+import { roleMembers } from "./configuration";
 import { bindingSupportsRole, canAssignRole, canAssignTask, canBackUp, sameBindingSelection, validResourcePolicy } from "./bindingSupport";
 import { getMissionClient, getMissionClientVersion, subscribeMissionClient } from "./clientAccess";
 import { missionReadGuard, useMissionConnectionStore } from "./missionConnection";
@@ -45,6 +48,8 @@ const ROLE_ORDER: readonly Role[] = [
   "researcher", "architect", "test_author", "specialist", "diagnostician", "documenter",
 ];
 /** 데몬 policy.update가 받는 상태. */
+registerCatalog("missionSwarm", missionSwarmCatalog);
+
 const EDITABLE_STATES = ["draft", "running", "paused"];
 /** 역할을 비울 수 없을 때 select가 쓰는 값. */
 const NONE = "";
@@ -62,14 +67,18 @@ function primaryFor(bindings: RoleBinding[], role: Role): string | null {
   return bindings.find((binding) => binding.role === role)?.primary_binding_id ?? null;
 }
 
+/** `single`: one model was chosen for the whole team, so the CLIs that share this role leave. */
+type TeamEdit = NonNullable<TeamEdits[Role]> & { single?: true };
 const EMPTY_EDITS: TeamEdits = {};
 const NO_MOVES: UnstartedAssignment[] = [];
 const backups = (mission: Pick<Mission, "role_bindings">, role: Role) =>
   mission.role_bindings.find(row => row.role === role)?.fallback_binding_ids ?? [];
+const pool = (mission: Pick<Mission, "role_bindings">, role: Role) =>
+  mission.role_bindings.find(row => row.role === role)?.pool_binding_ids ?? [];
 const sameOrder = (a: string[], b: string[]) => a.length === b.length && a.every((id, i) => b[i] === id);
 const sameTeam = (a: Pick<Mission, "role_bindings">, b: Pick<Mission, "role_bindings">) =>
   ROLE_ORDER.every(role => primaryFor(a.role_bindings, role) === primaryFor(b.role_bindings, role)
-    && sameOrder(backups(a, role), backups(b, role)));
+    && sameOrder(backups(a, role), backups(b, role)) && sameOrder(pool(a, role), pool(b, role)));
 
 function withoutRoles(edits: TeamEdits, roles: Role[]): TeamEdits {
   if (!roles.length) return edits;
@@ -120,6 +129,7 @@ export function MissionTeamEditor(props: MissionTeamEditorProps): JSX.Element {
   const error = teamSave?.error;
   const sectionRef = useRef<HTMLElement>(null);
   const saveButton = useRef<HTMLButtonElement>(null);
+  const saveError = useRef<HTMLDivElement>(null);
   const closeButton = useRef<HTMLButtonElement>(null);
   const emptyNotice = useRef<HTMLParagraphElement>(null);
   const editable = EDITABLE_STATES.includes(mission.state);
@@ -150,7 +160,7 @@ export function MissionTeamEditor(props: MissionTeamEditorProps): JSX.Element {
     const latest = props.mission;
     if (disconnected || teamSave?.status !== "unconfirmed" || !expected || !movesMatched ||
       BigInt(latest.revision) <= BigInt(expected.revision) || !sameTeam(expected, latest)) return;
-    if (expected.role_bindings.some(row => [row.primary_binding_id, ...row.fallback_binding_ids]
+    if (expected.role_bindings.some(row => [...roleMembers(row), ...row.fallback_binding_ids]
       .some(id => !latest.policy.allowed_binding_ids.includes(id)))) return;
     const store = useMissionUiStore.getState();
     if (store.getUi(latest.id).teamSave !== teamSave) return;
@@ -217,8 +227,8 @@ export function MissionTeamEditor(props: MissionTeamEditorProps): JSX.Element {
   useEffect(() => {
     setEdits((current) => {
       const applied = ROLE_ORDER.filter(role => {
-        const edit = current[role];
-        return edit && edit.value === primaryFor(mission.role_bindings, role) &&
+        const edit: TeamEdit | undefined = current[role];
+        return edit && edit.value === primaryFor(mission.role_bindings, role) && !(edit.single && pool(mission, role).length) &&
           (!edit.fallback || sameOrder(edit.fallback.value, backups(mission, role)));
       });
       return withoutRoles(current, applied);
@@ -227,10 +237,12 @@ export function MissionTeamEditor(props: MissionTeamEditorProps): JSX.Element {
 
   const pickFor = (role: Role) => edits[role] ? edits[role].value : primaryFor(mission.role_bindings, role);
   const backupsFor = (role: Role) => edits[role]?.fallback?.value ?? backups(mission, role);
+  const dropsPool = (role: Role) => !!(edits[role] as TeamEdit | undefined)?.single;
+  const poolFor = (role: Role) => dropsPool(role) || pickFor(role) !== primaryFor(mission.role_bindings, role) ? [] : pool(mission, role);
   const assigned = roles.filter(role => requiredTeamRole(mission, role) || pickFor(role));
   const common = (bindings ?? []).filter(b => assigned.every(role => canAssignRole(b, role)));
   const hasBackups = assigned.some(role => backupsFor(role).length > 0);
-  const single = !hasBackups && common.find(b => assigned.every(role => pickFor(role) === b.id));
+  const single = !hasBackups && !assigned.some(role => poolFor(role).length) && common.find(b => assigned.every(role => pickFor(role) === b.id));
   // Unassigning an optional role also removes its backups from the saved team.
   const removedBackups = roles.flatMap(role => {
     const remaining = backupsFor(role);
@@ -238,7 +250,7 @@ export function MissionTeamEditor(props: MissionTeamEditorProps): JSX.Element {
     return removed.length ? [{ role, removed }] : [];
   });
   const showCommon = assigned.length > 1 && common.length > 0;
-  const teamChanged = roles.some((role) => pickFor(role) !== primaryFor(mission.role_bindings, role) || !!edits[role]?.fallback);
+  const teamChanged = roles.some((role) => pickFor(role) !== primaryFor(mission.role_bindings, role) || !!edits[role]?.fallback || dropsPool(role));
   const dirty = moves.length > 0 || teamChanged;
   const matchesConfirmed = confirmed?.id === mission.id && sameTeam(confirmed, mission);
   const showSaved = saved && matchesConfirmed;
@@ -323,8 +335,10 @@ export function MissionTeamEditor(props: MissionTeamEditorProps): JSX.Element {
         const ordered = singleModel || !value ? [] : (current[role]?.fallback?.value ?? original)
           .filter(id => bindings?.some(b => b.id === id && canBackUp(primary, b, role)));
         const fallback = sameOrder(original, ordered) ? undefined : { previous: original, value: ordered };
-        if (value === previous && !fallback) delete next[role];
-        else next[role] = { previous, value, fallback };
+        const single = singleModel && pool(mission, role).length > 0;
+        const edit: TeamEdit = { previous, value, fallback, ...(single && { single }) };
+        if (value === previous && !fallback && !single) delete next[role];
+        else next[role] = edit;
       }
       return next;
     });
@@ -335,7 +349,11 @@ export function MissionTeamEditor(props: MissionTeamEditorProps): JSX.Element {
   useEffect(() => {
     if (busy || (document.activeElement !== document.body && document.activeElement !== saveButton.current)) return;
     if (saved) closeButton.current?.focus();
-    else if (error && canSave) saveButton.current?.focus();
+    else if (error && canSave) {
+      saveButton.current?.focus();
+      // 오류는 저장 버튼 아래에 생기므로 낮은 화면에서는 스크롤하지 않으면 보이지 않는다.
+      saveError.current?.scrollIntoView?.({ block: "nearest" });
+    }
   }, [busy, saved, error, canSave]);
 
   const save = async () => {
@@ -449,10 +467,14 @@ export function MissionTeamEditor(props: MissionTeamEditorProps): JSX.Element {
             if (changedIds.length) changedRoles.push(role);
             for (const id of changedIds) if (id !== primary) changedBackupIds.add(id);
           }
+          // A CLI that can no longer take the role would only make the daemon reject the whole team.
+          const members = dropsPool(role) || primary !== previous?.primary_binding_id ? []
+            : (previous.pool_binding_ids ?? []).filter(id => catalog.some(b => b.id === id && canAssignRole(b, role)));
           chosen.push({
             role,
             primary_binding_id: primary,
             fallback_binding_ids: retained,
+            ...(members.length && { pool_binding_ids: members }),
           });
         }
         if (changedRoles.length) {
@@ -463,14 +485,13 @@ export function MissionTeamEditor(props: MissionTeamEditorProps): JSX.Element {
         // Do not silently merge a new backup or another primary into a
         // single-model team on a revision-conflict retry.
         if (showCommon && single && (chosen.length !== assigned.length || chosen.some(row =>
-          !assigned.includes(row.role) || row.primary_binding_id !== single.id || row.fallback_binding_ids.length))) {
+          !assigned.includes(row.role) || row.primary_binding_id !== single.id || row.fallback_binding_ids.length || row.pool_binding_ids))) {
           throw new StaleActionError();
         }
         // 허용 목록은 더하기만 한다: 실행 중인 Run이 쓰는 연결을 빼면 데몬이 거절한다.
         const allowed = new Set(latest.policy.allowed_binding_ids);
         for (const binding of chosen) {
-          allowed.add(binding.primary_binding_id);
-          for (const id of binding.fallback_binding_ids) allowed.add(id);
+          for (const id of [...roleMembers(binding), ...binding.fallback_binding_ids]) allowed.add(id);
         }
         // A task-only change preserves role order and all unrelated policy fields.
         const policy = teamChanged ? { ...latest.policy, allowed_binding_ids: [...allowed] } : latest.policy;
@@ -544,8 +565,8 @@ export function MissionTeamEditor(props: MissionTeamEditorProps): JSX.Element {
       const original = edits[role]?.fallback?.previous ?? backups(mission, role);
       useMissionUiStore.getState().patchUi(mission.id, { teamSave: editing });
       setEdits(current => {
-        if (picked === previous && sameOrder(original, value)) return withoutRoles(current, [role]);
-        return { ...current, [role]: { previous: current[role] ? current[role].previous : previous, value: picked,
+        if (picked === previous && sameOrder(original, value) && !dropsPool(role)) return withoutRoles(current, [role]);
+        return { ...current, [role]: { ...current[role], previous: current[role] ? current[role].previous : previous, value: picked,
           fallback: { previous: original, value } } };
       });
     };
@@ -591,6 +612,9 @@ export function MissionTeamEditor(props: MissionTeamEditorProps): JSX.Element {
         ) : (
           <span className="muted">{t("missions.team.optional")}</span>
         )}
+        {poolFor(role).length > 0 && <small data-testid={`team-pool-${role}`}>{t("missions.swarm.pool", {
+          names: poolFor(role).map(id => bindings?.find(b => b.id === id)).map(b => b ? connectionName(b) : t("missions.team.missingBinding")).join(" · "),
+        })}</small>}
         {picked && !missing && unavailableCount > 0 && <div className="mission-fallbacks">
           <button type="button" disabled={disabled} data-testid={`team-remove-unavailable-${role}`}
             onClick={event => {
@@ -775,9 +799,9 @@ export function MissionTeamEditor(props: MissionTeamEditorProps): JSX.Element {
             : dirty && teamSave?.status !== "unconfirmed" ? t("missions.team.unsaved") : null}
         </span>
       </div>
-      {error ? (
+      {error ? <div ref={saveError}>
         <MissionErrorNotice error={error} onRetry={canSave ? () => void save() : undefined} />
-      ) : null}
+      </div> : null}
     </section>
   );
 }

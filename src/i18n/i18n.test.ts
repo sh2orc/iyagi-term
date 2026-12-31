@@ -28,6 +28,7 @@ import { missionsSection } from "./sections/missions";
 import { scheduleSection } from "./sections/schedule";
 import { autoContinueSection } from "./sections/autoContinue";
 import { automationSection } from "./sections/automation";
+import { cliUseSection } from "./sections/cliUse";
 import { automationCatalog } from "./automationCatalog";
 import { catalog, packCatalog } from "./catalog";
 import { settingsPageCatalog } from "./settingsPageCatalog";
@@ -209,6 +210,7 @@ describe("ko/en key parity (번역 누락 방지)", () => {
     automation: automationSection,
     mobile: mobileSection,
     summary: summarySection,
+    cliUse: cliUseSection,
   };
 
   it("자동 입력 초기 사전은 터미널과 모바일 문구를 포함하고 화면 전용 문구를 제외한다", () => {

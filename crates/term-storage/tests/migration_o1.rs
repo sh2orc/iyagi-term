@@ -19,6 +19,7 @@ const ORCH_TABLES: &[&str] = &[
     "orch_dependencies",
     "orch_runs",
     "orch_execs",
+    "orch_pending_patches",
     "orch_entities",
     "orch_events",
     "orch_requests",
@@ -79,7 +80,7 @@ fn fresh_apply_registers_both_versions_and_creates_orchestration_objects() {
     }
     assert_eq!(
         applied_versions(&conn),
-        vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+        vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
     );
 }
 
@@ -102,7 +103,7 @@ fn second_open_is_a_no_op_and_reopen_keeps_versions_stable() {
     }
     assert_eq!(
         applied_versions(&conn),
-        vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+        vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
     );
 }
 
@@ -134,6 +135,6 @@ fn upgrade_from_0001_preserves_existing_r1_rows() {
     assert_eq!(title, "keep me");
     assert_eq!(
         applied_versions(&conn),
-        vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+        vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
     );
 }

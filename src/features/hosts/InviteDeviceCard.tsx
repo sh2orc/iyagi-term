@@ -28,6 +28,9 @@ export function InviteDeviceCard({ client, onLocalId }: {
   const [revoke, setRevoke] = useState<{ key: string; version: number; error?: string }>();
   const devicesHeading = useRef<HTMLHeadingElement>(null);
   const cancelRevoke = useRef<HTMLButtonElement>(null);
+  // 기기 줄의 단추를 누른 수단은 pointerdown에서 읽는다 — WebKit은 두드림의 클릭을 mouse로 알린다.
+  const rowPointer = useRef("");
+  const rowTapAt = useRef(-Infinity);
   const [busy, setBusy] = useState(false);
   const issueFocus = useRef<HTMLButtonElement | null>(null);
   useEffect(() => {
@@ -314,12 +317,22 @@ export function InviteDeviceCard({ client, onLocalId }: {
               {devices.map((device) => (
                 <div className="device-row" key={registrationKey(device)}
                   onKeyDown={event => {
+                    // 해제·취소·해제 확인은 새로 누른 것만 받는다 — 길게 누른 Enter의 반복이 확인을 여닫지 않게 한다.
+                    if (event.key === "Enter" && event.repeat) event.preventDefault();
                     if (event.key !== "Escape" || revoke?.key !== registrationKey(device) ||
                         event.defaultPrevented || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
                     event.preventDefault();
                     if (busy || event.repeat) return;
                     cancelRevoke.current?.focus();
                     setRevoke(undefined);
+                  }}
+                  onPointerDownCapture={event => { rowPointer.current = event.pointerType; }}
+                  onClickCapture={event => {
+                    // 더블클릭·더블탭의 둘째 누름도 같다 — 확인이 열리며 그 자리에 온 해제 확인에 닿아 기기를 해제했다.
+                    // shortcut: 터치는 둘째 두드림이 누름 횟수 1로 오기도 해(WebKit) 0.5초 안의 새 두드림도 받지 않는다, 횟수 2로 알리면 뺀다.
+                    const tap = event.detail > 0 && rowPointer.current === "touch";
+                    if (event.detail > 1 || (tap && event.timeStamp - rowTapAt.current < 500)) event.stopPropagation();
+                    else rowTapAt.current = tap ? event.timeStamp : -Infinity;
                   }}>
                   <div className="host-row-main">
                     <span title={device.device_id}>{device.name} <code>{device.device_id.slice(0, 8)}</code></span>

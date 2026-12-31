@@ -343,7 +343,15 @@ pub fn run(overrides: &[String]) -> i32 {
                 }
                 send(json!({"id":id,"result":{"turnId":"fixture-turn"}}));
                 if waiting_for_mission_message {
-                    let result = json!({"kind":"blocked","code":"fixture_message_received","report_text":request["params"]["input"][0]["text"]});
+                    let text = &request["params"]["input"][0]["text"];
+                    let asked = text
+                        .as_str()
+                        .is_some_and(|text| text.contains("fixture-mission-question"));
+                    let result = if asked {
+                        json!({"kind":"question","question_text":"Run the build?","options":[{"id":"yes","label":"Yes"},{"id":"no","label":"No"}]})
+                    } else {
+                        json!({"kind":"blocked","code":"fixture_message_received","report_text":text})
+                    };
                     send(
                         json!({"method":"turn/completed","params":{"threadId":"fixture-thread","turn":{"id":"fixture-turn","status":"completed","items":[{"type":"agentMessage","id":"final","phase":"final_answer","text":json!({"result":result}).to_string()}]}}}),
                     );

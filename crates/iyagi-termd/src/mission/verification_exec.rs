@@ -364,7 +364,11 @@ impl Executor {
         let mut isolation = None;
         let launch = loop {
             match freeze(service, request, cwd, &mut isolation) {
-                Err(e) if e.code == MissionErrorCode::RevisionConflict => continue,
+                Err(e)
+                    if e.code == MissionErrorCode::RevisionConflict && !service.shutting_down() =>
+                {
+                    continue
+                }
                 result => break result?,
             }
         };
@@ -456,6 +460,11 @@ impl Executor {
         );
         let mut logged = None;
         loop {
+            if let Err(mut refused) = service.check_launch(&spawn.mission_id) {
+                drop(self.supervisor.ledger().take_pending(&spawn.run_id));
+                refused.details.reason_code = Some("deterministic_refused_before_launch".into());
+                return Err(refused);
+            }
             if cancel.load(Ordering::Acquire) {
                 drop(self.supervisor.ledger().take_pending(&spawn.run_id));
                 let mut cancelled = error(

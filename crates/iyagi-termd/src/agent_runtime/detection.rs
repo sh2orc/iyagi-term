@@ -248,6 +248,7 @@ pub fn search_dirs(runtime: RuntimeKind, env: &DetectionEnv) -> Vec<PathBuf> {
         #[cfg(unix)]
         {
             dirs.extend([home.join("Library/pnpm"), home.join(".local/share/pnpm")]);
+            dirs.push(home.join(".asdf/shims"));
             dirs.extend(term_integrations::system::node_manager_bin_dirs(home));
         }
     }
@@ -292,9 +293,43 @@ pub fn find_program(runtime: RuntimeKind, env: &DetectionEnv) -> Option<String> 
     {
         dirs.iter()
             .map(|dir| dir.join(name))
-            .find(|candidate| is_executable_file(candidate))
+            .filter(|candidate| is_executable_file(candidate))
+            .find_map(behind_asdf_shim)
             .and_then(|candidate| candidate.to_str().map(str::to_owned))
     }
+}
+
+/// The file a saved connection may start: its own path or, for an asdf shim, the install behind
+/// it. `None` is a shim without one.
+pub fn installed_program(program: &str) -> Option<String> {
+    let installed = behind_asdf_shim(program.into())?;
+    installed.into_os_string().into_string().ok()
+}
+
+/// An asdf shim starts what the working folder's `.tool-versions` names, a program inside the
+/// repository (`path:`) included, and finds nothing under the temporary HOME of a run with a key.
+/// So it is never the program itself: the newest install it lists is, as with nvm.
+// shortcut: only `bin`, asdf's default, is searched; read the plugin's `list-bin-paths` when a
+// CLI installs elsewhere.
+fn behind_asdf_shim(candidate: PathBuf) -> Option<PathBuf> {
+    let shims = candidate.parent().filter(|dir| dir.ends_with("shims"));
+    let text = shims
+        .and_then(|_| read_regular_file(&candidate, SETTINGS_READ_LIMIT))
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .filter(|text| text.contains("\n# asdf-plugin: "));
+    let Some((installs, text)) = shims.map(|dir| dir.with_file_name("installs")).zip(text) else {
+        return Some(candidate);
+    };
+    text.lines()
+        .filter_map(|line| line.strip_prefix("# asdf-plugin: ")?.split_once(' '))
+        .filter_map(|(plugin, version)| {
+            let bin = installs.join(plugin).join(version).join("bin");
+            let program = bin.join(candidate.file_name()?);
+            is_executable_file(&program)
+                .then(|| (capability_evidence::parse_semver(version), program))
+        })
+        .max()
+        .map(|(_, program)| program)
 }
 
 // ---- login markers and configured models ------------------------------------
@@ -628,6 +663,34 @@ mod tests {
                     find_program(runtime, &explicit).as_deref(),
                     preferred.to_str()
                 );
+            }
+        }
+    }
+
+    /// The shims are what asdf 0.15.0 and 0.20.3 wrote for one CLI under two Node versions.
+    #[test]
+    #[cfg(unix)]
+    fn an_asdf_shim_stands_for_its_newest_install_and_is_never_the_program() {
+        for shim in [
+            "#!/usr/bin/env bash\n# asdf-plugin: nodejs 9.0.0\n# asdf-plugin: nodejs 20.0.0\nexec /home/me/.asdf/bin/asdf exec \"claude\" \"$@\" # asdf_allow: ' asdf '\n",
+            "#!/usr/bin/env bash\n# asdf-plugin: nodejs 20.0.0\n# asdf-plugin: nodejs 9.0.0\nexec asdf exec \"claude\" \"$@\"",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let gui = env(dir.path());
+            let asdf = dir.path().join("home/.asdf");
+            let mut shell = gui.clone();
+            shell.path = Some(asdf.join("shims").into_os_string());
+            let found = |env: &DetectionEnv| find_program(RuntimeKind::Claude, env);
+            let installed = |version: &str| asdf.join("installs/nodejs").join(version).join("bin/claude");
+            executable(&asdf.join("shims/claude"));
+            write(&asdf.join("shims/claude"), shim);
+            // Without an install behind it the shim is passed over, not run.
+            assert_eq!(found(&shell), None);
+            for version in ["9.0.0", "20.0.0"] {
+                executable(&installed(version));
+                for env in [&gui, &shell] {
+                    assert_eq!(found(env).as_deref(), installed(version).to_str());
+                }
             }
         }
     }

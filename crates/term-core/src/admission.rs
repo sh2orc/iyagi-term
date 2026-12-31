@@ -32,7 +32,7 @@ use term_contracts::snapshot::QueueReason;
 pub struct AdmissionConfig {
     /// Logical cores of the host; drives the CPU slot capacity `C`.
     pub logical_cpus: u32,
-    /// `limits.managed_concurrency` (default 2): running+starting managed cap.
+    /// `limits.managed_concurrency` (default 8): running+starting managed cap.
     pub managed_concurrency: u32,
     /// `timing_ms.telemetry_stale` (default 3000): host sample freshness.
     pub telemetry_stale_ms: u64,
@@ -327,7 +327,13 @@ mod tests {
     fn from_defaults_matches_the_spec_asset() {
         let defaults = term_contracts::defaults::load_spec_defaults()
             .expect("docs/implementation/defaults.json must parse");
-        assert_eq!(AdmissionConfig::from_defaults(&defaults, 8), config());
+        assert_eq!(
+            AdmissionConfig::from_defaults(&defaults, 8),
+            AdmissionConfig {
+                managed_concurrency: 8,
+                ..config()
+            }
+        );
     }
 
     #[test]

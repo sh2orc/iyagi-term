@@ -830,21 +830,34 @@ fn parse_endpoint(text: &str) -> Result<Id, String> {
     Id::parse(text).map_err(|_| "endpoint must be a UUID v4".into())
 }
 pub fn run_cli(root: &Path, command: ConnectionCommand) -> i32 {
+    run_with(
+        ConnectionStore::production(root),
+        command,
+        io::stdin(),
+        io::stdout(),
+    )
+}
+/// `run_cli` on a given store and streams, so a test never needs the OS store.
+pub fn run_with(
+    store: io::Result<ConnectionStore>,
+    command: ConnectionCommand,
+    input: impl Read + io::IsTerminal,
+    mut out: impl Write,
+) -> i32 {
     let result = (|| {
-        let store = ConnectionStore::production(root)?;
+        let store = store?;
         let output = match command {
             ConnectionCommand::Add {
                 preset,
                 key_stdin: _,
             } => {
-                use std::io::IsTerminal;
-                if io::stdin().is_terminal() {
+                if input.is_terminal() {
                     return Err(invalid(
                         "pipe the API key on stdin; terminal input would echo the secret",
                     ));
                 }
                 let mut raw = Zeroizing::new(Vec::new());
-                io::stdin()
+                input
                     .take((MAX_KEY + 3) as u64)
                     .read_to_end(&mut raw)
                     .map_err(|_| invalid("API key stdin could not be read"))?;
@@ -869,8 +882,7 @@ pub fn run_cli(root: &Path, command: ConnectionCommand) -> i32 {
                 serde_json::json!({"credential_removed":true,"endpoint_ref":endpoint})
             }
         };
-        writeln!(io::stdout(), "{output}")
-            .map_err(|_| invalid("connection response could not be written"))
+        writeln!(out, "{output}").map_err(|_| invalid("connection response could not be written"))
     })();
     match result {
         Ok(()) => 0,

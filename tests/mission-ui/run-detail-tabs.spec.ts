@@ -107,7 +107,7 @@ test("팀 바꾸기는 연결 조회 중에도 Escape와 Tab을 처리하고 닫
   };
   await open();
   await expect(dialog.locator(":focus")).toHaveCount(1);
-  await expect(dialog).toHaveAccessibleDescription("이미 보낸 할 일은 그대로 두고, 다음 배정부터 새 연결을 씁니다.");
+  await expect(dialog).toHaveAccessibleDescription("새 할 일에 적용합니다. 실행 중인 작업은 그대로 둡니다.");
   await page.keyboard.press("Shift+Tab");
   await expect(close).toBeFocused();
   await page.keyboard.press("Tab");
@@ -119,6 +119,8 @@ test("팀 바꾸기는 연결 조회 중에도 Escape와 Tab을 처리하고 닫
   await open();
   await page.evaluate(() => window.dispatchEvent(new Event("bindings-ready")));
   await expect(page.getByTestId("team-no-bindings")).toBeFocused();
+  await page.keyboard.press("Tab");
+  await expect(dialog.getByRole("button", { name: /설정에서 모델 연결 추가·관리/ })).toBeFocused();
   await page.keyboard.press("Tab");
   await expect(close).toBeFocused();
   await page.keyboard.press("Enter");
@@ -270,17 +272,19 @@ test.describe("좁은 미션 상세 화면", () => {
     await page.getByTestId("team-row").first().tap();
     const log = page.getByTestId("activity-log");
     await expect(log).toContainText("end");
-    await page.getByTestId("instruct-toggle").tap();
+    // 실행 중인 작업은 지시 입력창이 처음부터 펼쳐져 있다.
     await expect(page.getByTestId("task-composer-input")).toBeVisible();
     await page.getByTestId("mission-page").evaluate(el => { el.scrollTop = el.scrollHeight; });
     const visible = await log.evaluate(el => {
       el.scrollTop = el.scrollHeight;
       const range = document.createRange();
-      const text = el.firstChild!;
+      const texts = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+      let text = texts.nextNode()!;
+      for (let next = texts.nextNode(); next; next = texts.nextNode()) if (next.textContent!.trim()) text = next;
       range.setStart(text, text.textContent!.length - 3);
       range.setEnd(text, text.textContent!.length);
       const rect = range.getBoundingClientRect();
-      return [rect.top + 1, rect.bottom - 1].map(y => document.elementFromPoint(rect.left + 1, y) === el);
+      return [rect.top + 1, rect.bottom - 1].map(y => el.contains(document.elementFromPoint(rect.left + 1, y)));
     });
     expect(visible).toEqual([true, true]);
   });
@@ -408,7 +412,7 @@ test.describe("좁은 미션 상세 화면", () => {
     const detail = page.getByTestId("run-detail");
     await detail.getByTestId("detail-tab-changes").tap();
     await detail.getByTestId("detail-tab-activity").tap();
-    for (const name of ["활동 새로고침", "다시 시도", "모델 변경 후 재시도"]) {
+    for (const name of ["실행 기록 새로고침", "다시 시도", "모델 변경 후 재시도"]) {
       const button = detail.getByRole("button", { name, exact: true });
       await button.scrollIntoViewIfNeeded();
       await expect(button).toBeInViewport({ ratio: 1 });
@@ -528,10 +532,10 @@ test("활동 조회 실패 후 키보드로 새로고침하면 실행 기록 탭
   await detail.getByTestId("detail-tab-changes").click();
   const tab = detail.getByRole("tab", { name: "실행 기록" });
   await tab.click();
-  await expect(detail.getByRole("alert")).toHaveText("활동을 가져오지 못했습니다.");
+  await expect(detail.getByRole("alert")).toHaveText("실행 기록을 불러오지 못했습니다.");
   await tab.focus();
   await page.keyboard.press("Tab");
-  await expect(detail.getByRole("button", { name: "활동 새로고침" })).toBeFocused();
+  await expect(detail.getByRole("button", { name: "실행 기록 새로고침" })).toBeFocused();
   await reconnect.evaluate(restore => restore());
   await page.keyboard.press("Enter");
   await expect(detail.getByTestId("activity-empty")).toBeVisible();
@@ -567,7 +571,7 @@ test("실행 패널에서 활동을 열어도 선택한 탭에 초점이 남아 
     await expect(panel).toHaveAttribute("aria-labelledby", `mission-detail-tab-${name}`);
   };
 
-  await detail.getByTestId("instruct-toggle").focus();
+  await detail.getByTestId("task-composer-input").focus();
   await page.keyboard.press("Tab");
   await expectTab("activity");
   await page.keyboard.press("ArrowRight");
@@ -606,15 +610,16 @@ for (const viewport of [{ width: 320, height: 667 }, { width: 1280, height: 800 
     await expect(title).not.toHaveCSS("outline-style", "none");
     const stop = view.getByRole("button", { name: "이 할 일 실행 중단" });
     const instruct = view.getByRole("button", { name: "이 할 일에 추가 지시" });
+    const input = view.getByTestId("task-composer-input");
     const activity = view.getByRole("tab", { name: "실행 기록" });
-    for (const target of [view.getByRole("img", { name: /^시간 기록 방식/ }), stop, instruct, activity]) {
+    for (const target of [view.getByRole("img", { name: /^시간 기록 방식/ }), instruct, stop, input, activity]) {
       await page.keyboard.press("Tab");
       await expect(target).toBeFocused();
       await expect(target).toBeInViewport({ ratio: 0.99 });
-      await expect(target).toHaveCSS("outline-style", "solid");
+      await expect(target).toHaveCSS("outline-style", /^(solid|auto)$/);
     }
     await page.keyboard.press("Shift+Tab");
-    await expect(instruct).toBeFocused();
+    await expect(input).toBeFocused();
     await page.keyboard.press("Tab");
     await page.keyboard.press("ArrowRight");
     await expect(view.getByRole("tab", { name: "변경" })).toBeFocused();

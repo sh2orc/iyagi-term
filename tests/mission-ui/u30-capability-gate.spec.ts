@@ -14,19 +14,25 @@ test("320px 팀에서 설치 확인 실패 후 키보드로 재시도하고 검�
     for (const capability of Object.values(binding.capabilities)) capability.supported = true;
     const snapshot = () => client.missionSnapshot({ mission_id: id, snapshot_id: null, cursor: null });
     const { entities } = await snapshot();
+    // 저장되지 않았거나 허용되지 않은 연결은 재시도할 수 없다.
+    await client.bindingSave({ request_id: crypto.randomUUID(), expected_revision: "0", binding });
+    const mission = entities.flatMap(e => e.kind === "mission" ? [e.value] : [])[0];
     const task = entities.flatMap(e => e.kind === "task" && e.value.title === "작업 1" ? [e.value] : [])[0];
     const run = entities.flatMap(e => e.kind === "run" && e.value.task_id === task.id ? [e.value] : [])[0];
     client.seedMissionEntities(id, [
+      { kind: "mission", value: { ...mission, policy: { ...mission.policy, allowed_binding_ids: [binding.id] } } },
       { kind: "task", value: { ...task, state: "failed", active_run_id: null, binding_id: binding.id } },
       { kind: "run", value: { ...run, state: "failed", ended_at: "2026-09-16T00:00:00Z",
         binding_snapshot: binding, failure_code: "CAPABILITY_UNSUPPORTED",
         retry_evidence: { basis: "request_not_submitted", observed_at_unix_ms: "1", retry_after_unix_ms: null } } },
     ]);
     const calls: string[] = [];
+    // 저장된 연결은 revision이 오른다. 재시도는 그 연결의 설치와 Codex 로그인을 차례로 확인한다.
+    const saved = (await client.bindingList()).bindings.find(item => item.id === binding.id)!;
     client.bindingProbe = async params => {
-      calls.push(params.binding_id === binding.id ? "probe" : "wrong binding");
+      calls.push(params.binding_id !== binding.id ? "wrong binding" : params.session_check ? "session" : "probe");
       await new Promise(resolve => setTimeout(resolve, 100));
-      return { binding, models: [], installation: calls.length === 1 ? "failed" : "verified" };
+      return { binding: saved, models: [], installation: calls.length === 1 ? "failed" : "verified" };
     };
     const control = client.missionTaskControl.bind(client);
     client.missionTaskControl = params => {
@@ -63,7 +69,7 @@ test("320px 팀에서 설치 확인 실패 후 키보드로 재시도하고 검�
   await retryWithKeyboard();
   await expect(retry).toHaveCount(0);
   await expect(alert).toHaveCount(0);
-  expect(await fixture.evaluate(f => f.calls)).toEqual(["probe", "probe", "retry"]);
+  expect(await fixture.evaluate(f => f.calls)).toEqual(["probe", "probe", "session", "retry"]);
   expect(await fixture.evaluate(f => f.state())).toBe("ready");
   await expect(title).toBeFocused();
   await page.keyboard.press("Escape");
@@ -91,11 +97,11 @@ for (const layout of ["700", "zoom200"] as const) {
     });
     await page.getByTestId("task-reassign").click();
     const picker = page.getByTestId("reassign-picker");
-    const retry = picker.getByRole("alert").getByRole("button", { name: "다시 시도" });
+    const retry = picker.getByRole("alert").getByRole("button", { name: "모델 목록 새로고침" });
     await expect(retry).toBeVisible();
     await reconnect.evaluate(restore => restore());
     await retry.press("Enter");
-    await expect(picker.getByRole("button",{name:/미검증 모델/})).toBeDisabled();
+    await expect(picker.locator("[data-model-option]").filter({hasText:"미검증 모델"})).toBeDisabled();
     const supported = picker.getByRole("button",{name:/검증된 모델/});
     await expect(supported).toBeEnabled();
     await page.keyboard.press(browserName === "webkit" && process.platform === "darwin" ? "Alt+Tab" : "Tab");

@@ -46,12 +46,15 @@ test("가장 작은 창: 열면 이름·버전과 확인 단추가 함께 보이
   expect(opened.scrollMax).toBeGreaterThan(0);
   expect(opened).toMatchObject({ scrollTop: 0, title: true, version: true, ok: true, focused: true });
 
-  await page.keyboard.press("End");
-  await expect.poll(async () => (await view(page)).scrollTop).toBe(opened.scrollMax);
+  // 바쁜 컴퓨터에서는 Chromium의 키보드 스크롤이 움직이지 않고 끝나기도 한다. 그때는 다시 누른다.
+  const scrollWith = (key: string, top: number) => expect(async () => {
+    await page.keyboard.press(key);
+    await expect.poll(async () => (await view(page)).scrollTop, { timeout: 1000 }).toBe(top);
+  }).toPass({ timeout: 10_000 });
+  await scrollWith("End", opened.scrollMax);
   expect(await view(page)).toMatchObject({ ok: true, focused: true });
 
-  await page.keyboard.press("Home");
-  await expect.poll(async () => (await view(page)).scrollTop).toBe(0);
+  await scrollWith("Home", 0);
   expect(await view(page)).toMatchObject({ title: true, version: true, ok: true });
 
   // 초점은 그대로 확인 단추에 있어 Enter로 닫힌다.

@@ -33,7 +33,7 @@ export function CapabilityNotice({ task, run, onChangeModel, onOpenSettings }: {
       actions={actions}
       details={<>
         <p>{t(policy ? "missions.compatibility.resourcePolicyWaiting" : waiting ? "missions.compatibility.waiting" : "missions.compatibility.changed")}</p>
-        {failed && failure.error ? (
+        {failed && failure.expired ? <p>{t("missions.error.code.contentExpired")}</p> : failed && failure.error ? (
           <p>
             {t("missions.finding.bodyError")}{" "}
             <button type="button" onClick={() => setRetryKey(key => key + 1)}>{t("schedule.list.retry")}</button>

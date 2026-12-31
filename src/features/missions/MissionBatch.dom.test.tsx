@@ -3,7 +3,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { Mission } from "../../generated/Mission";
 import { t } from "../../i18n";
 import { loadedProjectId } from "../../store/workspaceStorage";
-import { useWorkbenchStore } from "../../store/workbenchStore";
+import { selectActiveTab, useWorkbenchStore } from "../../store/workbenchStore";
 import { publishTransportStatus, resetTransportFeedForTests } from "../daemon/transportFeed";
 import { setMissionClient } from "./clientAccess";
 import { newBinding } from "./configuration";
@@ -52,9 +52,9 @@ async function setup(withThirdDraft = false) {
   setValue(panel().querySelector("select")!, "sequential");
   const boxes = panel().querySelectorAll<HTMLInputElement>("input");
   expect(boxes).toHaveLength(withThirdDraft ? 3 : 2);
-  click(boxes[1]);
   const start = panel().querySelector<HTMLButtonElement>("button.primary")!;
   expect(start.disabled).toBe(true);
+  click(boxes[1]);
   click(boxes[0]);
   if (withThirdDraft) click(boxes[2]);
   return { a, b, c, start, panel, ui, list, control, listApi, client, notify: subscribe.mock.calls[0][0],
@@ -334,7 +334,7 @@ it("순서 이동을 누른 사이 바로 위 초안이 빠지면 다른 초안�
   } finally { dispose(); }
 });
 
-it("선택만 보는 중 실행할 초안이 부족해지면 전체 목록을 다시 열 수 있고 마지막 해제 시 자동으로 돌아간다", async () => {
+it("선택만 보는 중 초안이 하나만 남아도 시작할 수 있고 마지막 해제 시 자동으로 전체 목록으로 돌아간다", async () => {
   const { a, panel, start, control, dispose } = await setup(true);
   try {
     click(panel().querySelectorAll("input")[2]);
@@ -342,8 +342,8 @@ it("선택만 보는 중 실행할 초안이 부족해지면 전체 목록을 �
     click(review);
     act(() => start.focus());
     act(() => upsertMissionSummaries([{ ...a, revision: "6", state: "running" }]));
-    expect(start.disabled).toBe(true);
-    expect(document.activeElement).toBe(review);
+    expect(start.disabled).toBe(false);
+    expect(document.activeElement).toBe(start);
     expect(panel().querySelectorAll("input")).toHaveLength(1);
     expect(panel().querySelector("[data-batch-move]")).toBeNull();
     expect(panel().textContent).toContain(t("missions.batch.singleHint"));
@@ -385,7 +385,7 @@ it("CLI 조회가 끝나기 전에는 결과 밖 초안을 일괄 해제하지 �
     click(remove);
     expect(panel().querySelectorAll("input:checked")).toHaveLength(1);
     expect(panel().querySelector("input:checked")?.closest("label")?.textContent).toContain(a.title);
-    expect(start.disabled).toBe(true);
+    expect(start.disabled).toBe(false);
   } finally { dispose(); }
 });
 
@@ -468,14 +468,14 @@ it.each(["뒤로 가기", "관제 버튼", "AI 오피스", "복귀 중 목록 �
     if (route === "AI 오피스") {
       click(ui.container.querySelector('[data-space-id="b"]'));
       click(ui.container.querySelector(".fleet-inspector-actions button:nth-of-type(2)"));
-      expect(useWorkbenchStore.getState().modal).toEqual({ kind: "ai-office", missionId: b.id });
+      expect(selectActiveTab(useWorkbenchStore.getState())).toMatchObject({ kind: "ai-office", missionId: b.id });
     } else click(ui.container.querySelector('.mission-fleet-grid [data-mission-id="b"]'));
     const detail = useWorkbenchStore.getState();
     ui.rerender(<section />);
     await flushAsync();
     if (route !== "AI 오피스") useWorkbenchStore.setState({ modal: null });
     if (route === "뒤로 가기") {
-      useWorkbenchStore.setState({ activeTabId: null });
+      useWorkbenchStore.setState({ activeTabId: detail.tabs.find(tab => tab.kind === "fleet")!.id });
       restoreMissionList(detail, 9);
     } else openMissionFleet();
     listApi.mockImplementationOnce(async () => {
@@ -727,7 +727,7 @@ it("상세 복귀 중 여러 전체 목록에서 번갈아 빠진 초안은 늦�
     expect(panel().querySelectorAll("label")).toHaveLength(1);
     expect(panel().querySelector("label")?.textContent).toContain("1. Beta");
     expect(panel().textContent).toContain(t("missions.batch.selectionReduced", { count: 1 }));
-    expect(panel().querySelector<HTMLButtonElement>("button.primary")?.disabled).toBe(true);
+    expect(panel().querySelector<HTMLButtonElement>("button.primary")?.disabled).toBe(false);
     expect(control).not.toHaveBeenCalled();
   } finally { finish(); dispose(); }
 });
@@ -956,25 +956,26 @@ it("선택한 초안이 보관되면 같은 위치로 초점을 옮기고 복원
 it("실시간 갱신으로 시작 버튼이 비활성화되면 선택할 수 있는 초안으로 초점을 옮긴다", async () => {
   const { a, start, panel, control, dispose } = await setup(true);
   try {
-    const gamma = panel().querySelectorAll<HTMLInputElement>("input")[2];
+    const [, beta, gamma] = panel().querySelectorAll<HTMLInputElement>("input");
+    click(beta);
     click(gamma);
     start.focus();
     act(() => upsertMissionSummaries([{ ...a, revision: "6", state: "running" }]));
     expect(start.disabled).toBe(true);
-    expect(document.activeElement).toBe(gamma);
-    expect(panel().querySelector("[role=status]")?.textContent).toBe(t("missions.batch.selectionReduced", { count: 1 }));
-    click(gamma);
+    expect(document.activeElement).toBe(beta);
+    expect(panel().querySelector("[role=status]")?.textContent).toBe(t("missions.batch.selectionReduced", { count: 0 }));
+    click(beta);
     expect(start.disabled).toBe(false);
     expect(panel().querySelector("[role=status]")).toBeNull();
     expect(control).not.toHaveBeenCalled();
   } finally { dispose(); }
 });
 
-it("초안이 한 개만 남아 묶음 도구가 사라지면 검색창으로 돌아가고 시작 요청을 보내지 않는다", async () => {
-  const { a, start, panel, ui, control, dispose } = await setup();
+it("초안이 모두 빠져 묶음 도구가 사라지면 검색창으로 돌아가고 시작 요청을 보내지 않는다", async () => {
+  const { a, b, start, panel, ui, control, dispose } = await setup();
   try {
     start.focus();
-    act(() => upsertMissionSummaries([{ ...a, revision: "6", state: "running" }]));
+    act(() => upsertMissionSummaries([a, b].map(m => ({ ...m, revision: "6", state: "running" as const }))));
     expect(panel()).toBeNull();
     expect(document.activeElement).toBe(ui.container.querySelector(".mission-list-search"));
     expect(control).not.toHaveBeenCalled();
@@ -1002,7 +1003,7 @@ it("관제 병렬 실행은 첫 응답을 기다리지 않고 초안별로 요�
     act(() => upsertMissionSummaries([{ ...b, revision: "6", state: "running" }]));
     expect(panel().querySelector("li")?.textContent).toContain(t("missions.missionState.running"));
     click(panel().querySelector("li button"));
-    expect(useWorkbenchStore.getState().tabs[0]).toMatchObject({ missionId: "b" });
+    expect(selectActiveTab(useWorkbenchStore.getState())).toMatchObject({ missionId: "b" });
   } finally { dispose(); }
 });
 
@@ -1040,10 +1041,10 @@ it.each(["묶음에서 열기", "카드에서 열기", "검색 결과 없음", "
       if (mode === "다른 대기 제외") useMissionBatch.getState().batch!.removeWaiting(c.id);
       if (mode === "관제 버튼") openMissionFleet();
       else {
-        useWorkbenchStore.setState({ activeTabId: null });
+        useWorkbenchStore.setState({ activeTabId: detail.tabs.find(tab => tab.kind === "fleet")!.id });
         restoreMissionList(detail, 8);
       }
-      expect(useWorkbenchStore.getState().modal?.kind).toBe("mission-list");
+      expect(selectActiveTab(useWorkbenchStore.getState())?.kind).toBe("fleet");
       ui.rerender(list);
       await flushAsync();
       if (mode === "검색 결과 없음") expect(search().value).toBe("no-matching-missions");
@@ -1114,9 +1115,9 @@ it.each(["순차 복구", "기록 교체", "연결 교체", "행 누락"] as con
         listApi.mockResolvedValue({ items: [b, c], next_cursor: null });
         await act(async () => { await useMissionStore.getState().refreshSummaries(); });
       }
-      useWorkbenchStore.setState({ activeTabId: null });
+      useWorkbenchStore.setState({ activeTabId: detail.tabs.find(tab => tab.kind === "fleet")!.id });
       restoreMissionList(detail, 8);
-      expect(useWorkbenchStore.getState().modal?.kind).toBe("mission-list");
+      expect(selectActiveTab(useWorkbenchStore.getState())?.kind).toBe("fleet");
       ui.rerender(list);
       await flushAsync();
       if (mode === "행 누락") expect(origin()).toBeNull();
@@ -1162,7 +1163,7 @@ it("AI 오피스에서 복귀하면 열어 둔 상세와 별개로 묶음에서 
     panel().querySelector("ol")!.scrollTop = 96;
     click(ui.container.querySelector('[data-space-id="b"]'));
     click(ui.container.querySelector(".fleet-inspector-actions button:nth-of-type(2)"));
-    expect(useWorkbenchStore.getState().modal).toEqual({ kind: "ai-office", missionId: b.id });
+    expect(selectActiveTab(useWorkbenchStore.getState())).toMatchObject({ kind: "ai-office", missionId: b.id });
     ui.rerender(<section />);
     openMissionFleet();
     ui.rerender(list);
@@ -1303,7 +1304,7 @@ it("묶음 상태 막대는 작업을 한 번씩만 세고 개수 버튼은 같�
     click(jump("failed"));
     expect(document.activeElement).toBe(first);
     expect(panel().querySelectorAll("[data-batch-mission]")).toHaveLength(3);
-    expect(useWorkbenchStore.getState().tabs).toHaveLength(0);
+    expect(useWorkbenchStore.getState().tabs.filter(tab => tab.kind === "mission")).toHaveLength(0);
     expect(control).toHaveBeenCalledTimes(3);
   } finally { dispose(); }
 });
@@ -1373,7 +1374,7 @@ it("묶음에서 종료된 작업의 이전 단계와 결정을 숨기고 조치
     expect(panel().querySelector("[data-batch-next-attention]")).toBeNull();
     expect(document.activeElement).toBe(panel().querySelector("[role=status]"));
     expect(review.getAttribute("aria-keyshortcuts")).toBe("ArrowUp ArrowDown Home End");
-    expect(useWorkbenchStore.getState().tabs).toHaveLength(0);
+    expect(useWorkbenchStore.getState().tabs.filter(tab => tab.kind === "mission")).toHaveLength(0);
     expect(control).toHaveBeenCalledTimes(3);
   } finally { dispose(); }
 });
@@ -1418,7 +1419,7 @@ it("묶음 오류 안내를 읽은 행부터 조치 항목을 앞뒤로 순환�
     expect(failed.closest("li")?.textContent).toContain(t("missions.detail.internalFailure"));
     expect(failed.closest("li")?.textContent).not.toContain(t("missions.error.code.internal"));
     expect(control).toHaveBeenCalledTimes(3);
-    expect(useWorkbenchStore.getState().tabs).toHaveLength(0);
+    expect(useWorkbenchStore.getState().tabs.filter(tab => tab.kind === "mission")).toHaveLength(0);
   } finally { dispose(); }
 });
 
@@ -1452,7 +1453,7 @@ it("대기 제외 버튼에서 Alt와 방향키로 변경된 초안만 순환하
     expect(localStorage.getItem(BATCH_KEY)).toBe(saved);
     expect(panel().querySelectorAll("[data-remove-queued]")).toHaveLength(2);
     expect(control.mock.calls.map(([request]) => request.mission_id)).toEqual([b.id]);
-    expect(useWorkbenchStore.getState().tabs).toHaveLength(0);
+    expect(useWorkbenchStore.getState().tabs.filter(tab => tab.kind === "mission")).toHaveLength(0);
   } finally { dispose(); }
 });
 
@@ -2453,7 +2454,7 @@ it("순차 대기 초안이 변경되면 서버에서 확인한 작업을 표시
     expect(panel().textContent).toContain(t("missions.batch.restore.lastState", { state: t("missions.missionState.draft") }));
     expect(localStorage.getItem(BATCH_KEY)).toBe(raw);
     click(link);
-    expect(useWorkbenchStore.getState().tabs[0]).toMatchObject({ missionId: a.id });
+    expect(selectActiveTab(useWorkbenchStore.getState())).toMatchObject({ missionId: a.id });
     expect(control).not.toHaveBeenCalled();
   } finally { dispose(); }
 });
@@ -3560,7 +3561,7 @@ it.each(["failed", "cancelled", "stop", "edited", "rejected", "disconnect"] as c
         expect(localStorage.getItem(BATCH_KEY)).toBeNull();
         expect(control).toHaveBeenCalledTimes(1);
       }
-      if (reason === "disconnect") expect(panel()).toBeNull();
+      if (reason === "disconnect") expect(useMissionBatch.getState().batch).toBeNull();
       else expect(panel().textContent).not.toContain(t("missions.batch.skipFailed"));
       if (reason !== "edited" && reason !== "disconnect") expect(panel().textContent).toContain(t("missions.batch.skipped"));
     } finally { dispose(); }
@@ -3711,7 +3712,7 @@ it("제출 중 재시작하면 마지막 조회 상태와 상세 진입점을 �
     expect(alert.textContent).toContain(b.title);
     expect(alert.textContent).toContain(b.repository_path);
     click(alert.querySelector("button"));
-    expect(useWorkbenchStore.getState().tabs[0]).toMatchObject({ missionId: b.id });
+    expect(selectActiveTab(useWorkbenchStore.getState())).toMatchObject({ missionId: b.id });
     await act(async () => release());
     const check = async () => {
       const button = [...panel().querySelectorAll("button")].find(button => button.textContent === t("missions.batch.restore.check"))!;
@@ -3784,11 +3785,11 @@ it.each(["unknown", "badRevision", "changed", "missing", "invalid", "unavailable
 );
 
 it("복구 기록 삭제 후 묶음 버튼이 없으면 관제 검색으로 포커스를 돌린다", async () => {
-  const { b, panel, ui, dispose } = await setup();
+  const { a, b, panel, ui, dispose } = await setup();
   try {
     localStorage.setItem(BATCH_KEY, "{");
     await act(async () => { await restoreMissionBatch(); });
-    act(() => upsertMissionSummaries([{ ...b, state: "completed", revision: "7" }]));
+    act(() => upsertMissionSummaries([a, b].map(m => ({ ...m, state: "completed" as const, revision: "7" }))));
     const discard = [...panel().querySelectorAll("button")].find(button => button.textContent === t("missions.batch.restore.discard"))!;
     discard.focus();
     click(discard);

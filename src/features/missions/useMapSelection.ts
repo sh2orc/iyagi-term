@@ -13,9 +13,11 @@ export function revealListRow(list: HTMLElement | null, selector: string) {
 }
 
 // Only scroll the tab strip, keeping the inspector and surrounding dialog in place.
-export function revealPressedTab(list: HTMLElement | null) {
-  if (!list || list.scrollWidth <= list.clientWidth) return;
-  const active = list.querySelector<HTMLButtonElement>('[aria-pressed="true"]');
+export function revealPressedTab(tabs: HTMLElement | null) {
+  // 좁은 화면에서는 탭 줄이 아니라 도구 줄 전체를 옆으로 민다.
+  const list = tabs && tabs.scrollWidth <= tabs.clientWidth ? tabs.closest<HTMLElement>(".fleet-space-tools") : tabs;
+  if (!tabs || !list || list.scrollWidth <= list.clientWidth) return;
+  const active = tabs.querySelector<HTMLButtonElement>('[aria-pressed="true"]');
   if (!active) return;
   const item = active.getBoundingClientRect();
   const box = list.getBoundingClientRect();
@@ -30,7 +32,20 @@ export function useMapSelection(selected?: string, cursor?: string | null) {
   const previous = useRef<Location | null>(null);
   const keyboard = useRef<Location | null>(null);
   const previousKeyboard = useRef<Location | null>(null);
+  // 그린 순서. 번호가 바뀐 까닭이 재정렬인지, 다른 작업이 들어오거나 나가서 밀린 것인지 가린다.
+  const drawn = useRef<string[]>([]);
+  const drawnBefore = useRef<string[]>([]);
+  const redraw = useRef(false);
+  redraw.current = true;
   useLayoutEffect(() => {
+    const was = drawnBefore.current;
+    const now = drawnBefore.current = drawn.current;
+    // 남아 있는 작업들 사이에서 차례가 그대로면 밀렸을 뿐이다. 그때는 읽던 곳을 지키고, 재정렬로 옮겨진 작업만 따라간다.
+    const pushed = (from: Location, to: Location) => {
+      const inNow = new Set(now), inWas = new Set(was);
+      const at = was.filter(id => inNow.has(id)).indexOf(to.id);
+      return from.group === to.group && at >= 0 && at === now.filter(id => inWas.has(id)).indexOf(to.id);
+    };
     const before = previous.current;
     const next = current.current;
     previous.current = next;
@@ -41,16 +56,21 @@ export function useMapSelection(selected?: string, cursor?: string | null) {
     // 상세와 다른 작업을 탐색 중이면 실제 초점이 있는 버튼만 따라간다.
     if (target && last?.button === target.button && (last.group !== target.group || last.index !== target.index)
       && target.button === document.activeElement) {
-      revealMapSelection(target.button);
+      if (!pushed(last, target)) revealMapSelection(target.button);
       return;
     }
     if (!next || (before?.button === next.button && before.group === next.group && before.index === next.index)) return;
     const { button } = next;
     if (before?.id === next.id && button !== document.activeElement &&
       button.closest(".mission-map-content")?.contains(document.activeElement)) return;
+    if (before?.button === button && pushed(before, next)) return;
     revealMapSelection(button);
   });
   return useCallback((id: string, index: number, group = 0) => {
+    // 메모된 목록은 다시 그리지 않는다. 그 렌더에서는 직전 순서를 그대로 쓴다.
+    if (redraw.current) drawn.current = [];
+    redraw.current = false;
+    drawn.current.push(id);
     const ref = id === selected ? current : id === cursor ? keyboard : null;
     if (!ref) return;
     return (button: HTMLButtonElement | null) => { ref.current = button && { id, button, index, group }; };

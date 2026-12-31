@@ -6,7 +6,7 @@
  * IME composition 상태를 중앙 key handler에 전달한다(04 §3).
  */
 
-import { lazy, memo, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import { lazy, memo, Suspense, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { useShallow } from "zustand/react/shallow";
 import type { DaemonClient } from "../features/daemon/client";
 import type { HostClientManager } from "../features/bridge/hostClients";
@@ -51,6 +51,7 @@ import { copyText } from "../features/copyText";
 import { requestCloseTab } from "./tabCommands";
 import { refocusActiveTerminal, useModalFocusReturn } from "./focusTerminal";
 import { keepTabStops } from "./plainTabStops";
+import "./pointerMoved"; // 늦게 불러오는 대화상자가 처음 열릴 때도 포인터의 직전 자리를 알아야 한다.
 import { syncNativeWindowTitle } from "./nativeWindowTitle";
 import { fontFamilyToApply } from "../features/terminal/defaultFont";
 import { LiveTabItem, tabDomId, type TabItemProps } from "./TabItem";
@@ -68,19 +69,14 @@ import { t, translate, useI18n, useI18nStore, useLanguageSaveFailed } from "../i
 import type { Language } from "../i18n";
 import { watchHandoffs } from "../features/terminal/autoHandoff";
 import { getManagedRunDeps } from "../features/workloads/managedRunDeps";
-import { getLastQuickstart, rememberQuickstart } from "../features/workloads/quickstartMemory";
-import { scanAgentPrograms, discoverResumeProgram, type DetectedAgentProgram } from "../features/profiles/autoDiscovery";
-import type { CliKind } from "../features/profiles/types";
+import { discoverResumeProgram } from "../features/profiles/autoDiscovery";
 import { numberDuplicateLabels } from "../features/terminal/numberDuplicateLabels";
 import { terminalDisplayTitle } from "../features/terminal/shellEnvironment";
 import { paneAgentLabel, resolveAgentActivity } from "../features/terminal/agentNames";
 import { activitySessionKey, useTerminalActivity } from "../features/terminal/activity";
 import { NotificationAnnouncements, NotificationBell } from "../features/notifications/NotificationBell";
-import { autonomyArgv, autonomySetting } from "../features/workloads/autonomy";
-import { CLAUDE_PROVIDER_DAEMON_OUTDATED_KEY, claudeProviderFor } from "../features/workloads/claudeProvider";
-import { AutonomyToggle } from "../features/workloads/AutonomyToggle";
 import { listenQuitRequested, tauriQuitPort } from "../features/app/quit";
-import { fleetAttention } from "../features/missions/missionStatus";
+import { fleetAttention, isRunningMissionState } from "../features/missions/missionStatus";
 import { startMissionSync, useMissionStore } from "../features/missions/store";
 import { startScheduleSync } from "../features/schedule/scheduleStore";
 import { startAutomationSync } from "../features/automation/automationStore";
@@ -90,6 +86,7 @@ import { startDiskDrainWatch } from "../features/monitor/diskDrainNotice";
 import { setMissionClient } from "../features/missions/clientAccess";
 import { restoreMissionBatch } from "../features/missions/missionBatchStore";
 import { MissionStartSteps } from "../features/missions/MissionStartSteps";
+import { CliLaunch, useCliScan } from "./CliLaunch";
 import { openMissionFleet, openMissionList, openWorkspaceOffice, useMissionEntryState } from "../features/missions/entryPoints";
 import { focusedRepositoryHint, openMissionCreate } from "../features/missions/entry";
 import { SettingsButton } from "./SettingsButton";
@@ -101,6 +98,8 @@ const GraphDrawer = lazy(() => import("../features/monitor/GraphDrawer").then(m 
 const QueueDrawer = lazy(() => import("../features/workloads/QueueDrawer").then(m => ({ default: m.QueueDrawer })));
 const ModalHost = lazy(() => import("./Modals").then(m => ({ default: m.ModalHost })));
 const MissionCreateSidebar = lazy(() => import("../features/missions/MissionCreateSidebar").then((m) => ({ default: m.MissionCreateSidebar })));
+const TerminalOverview = lazy(() => import("./TerminalOverview").then(m => ({ default: m.TerminalOverview })));
+const MissionFleetPage = lazy(() => import("../features/missions/MissionList").then(m => ({ default: m.MissionFleetPage })));
 const MissionPage = lazy(() => import("../features/missions/MissionPagePlainTab").then((m) => ({ default: m.MissionPagePlainTab })));
 const MissionAgentView = lazy(() => import("../features/missions/MissionAgentView").then((m) => ({ default: m.MissionAgentView })));
 
@@ -477,7 +476,9 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
         const tab = state.tabs.find(item => item.id === state.activeTabId);
         if (tab?.kind === "terminal" && !tab.root && tab.titleEdited) title = terminalDisplayTitle(tab.title);
         const { missions, tasks } = useMissionStore.getState();
-        if (tab?.kind === "mission") title = missions[tab.missionId]?.title || tab.title;
+        if (tab?.kind === "ai-office") title = i18n.t("missions.office.title");
+        else if (tab?.kind === "fleet") title = i18n.t("missions.fleet.title");
+        else if (tab?.kind === "mission") title = missions[tab.missionId]?.title || tab.title;
         if (tab?.kind === "agent-view") {
           const task = tasks[tab.taskId];
           title = task?.mission_id === tab.missionId ? task.title : tab.title;
@@ -743,6 +744,9 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
   const terminalTabCount = tabs.filter((tab) => tab.kind === "terminal").length;
   const activeTabId = useWorkbenchStore((s) => s.activeTabId);
   const activeTab = tabs.find((t) => t.id === activeTabId) ?? null;
+  // macOS WebKit의 기본 Tab이 건너뛰는 단추에도 닿게 한다. AI 작업 탭은 MissionPagePlainTab이 맡는다.
+  const plainTab = activeTab !== null && activeTab.kind !== "terminal" && activeTab.kind !== "mission";
+  useEffect(() => plainTab ? keepTabStops(splitScrollRef.current) : undefined, [plainTab]);
   // 빈 터미널에서 복원 안내를 볼 수 있도록 배경의 미션 탭은 제외한다.
   const emptyWorkspace = (!activeTab || activeTab.kind === "terminal")
     && !tabs.some(tab => tab.kind === "terminal" && tab.root);
@@ -820,6 +824,7 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
   const pageOpen = page !== "terminal";
   const wasPageOpen = useRef(pageOpen);
   const previousMissionTab = useRef<string | null>(null);
+  const wasCreating = useRef(false);
   // 화살표로 탐색할 때는 선택을 유지하고, 단축키 등으로 실제 탭이 바뀔 때만 초점을 맞춘다.
   usePrePaintEffect(() => {
     const bar = tabBarRef.current;
@@ -854,17 +859,22 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
     // AI 작업·에이전트 화면에는 복귀할 터미널 입력란이 없으므로 이름이 있는 선택 탭에서 이어간다.
     // 뒤로·앞으로 이동하거나 탭을 닫으면 이전 미션 본문에 있던 초점이 사라질 수 있다.
     const previousId = previousMissionTab.current;
-    previousMissionTab.current = activeTab?.kind === "mission" ? activeTabId : null;
+    previousMissionTab.current = activeTab && activeTab.kind !== "terminal" ? activeTabId : null;
     const missionChanged = previousId !== null && previousId !== activeTabId;
-    const returningToTask = (wasPageOpen.current || missionChanged) && !pageOpen && !missionCreate && renamingTabId === null &&
-      (activeTab?.kind === "mission" || activeTab?.kind === "agent-view");
+    // 작업을 시작하면 작성 화면과 함께 시작 버튼의 초점도 사라진다.
+    const returningToTask = (wasPageOpen.current || missionChanged || wasCreating.current) && !pageOpen && !missionCreate && renamingTabId === null &&
+      !!activeTab && activeTab.kind !== "terminal";
     wasPageOpen.current = pageOpen;
+    wasCreating.current = !!missionCreate;
     if (returningToTask || (keyboardClosedTab.current !== null && keyboardClosedTab.current !== activeTabId)) {
       keyboardClosedTab.current = null;
       const target = tabBarRef.current?.querySelector<HTMLElement>(
         activeTab ? '[role="tab"][aria-selected="true"]' : ".tab-add",
       );
-      if (target && !pageOpen && !modal && document.activeElement === document.body) {
+      const active = document.activeElement;
+      // 작업 화면을 처음 불러오는 동안 이전 화면은 숨겨질 뿐이라 초점이 잠시 남는다. 다른 화면은 열리면서 스스로 초점을 잡는다.
+      const lost = active === document.body || (activeTab?.kind === "mission" && !active?.getClientRects().length);
+      if (target && !pageOpen && !modal && lost) {
         target.focus();
         return;
       }
@@ -1047,7 +1057,7 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
     },
     onRenameCancel: () => startTabRename(null),
   })), [tabs, terminalTabCount, controller, setActiveTab, openModal, startTabRename, renameTab]);
-  const missionTabs = useMemo(() => tabs.filter(tab => tab.kind !== "terminal"), [tabs]);
+  const missionTabs = useMemo(() => tabs.filter(tab => tab.kind === "mission" || tab.kind === "agent-view"), [tabs]);
   const missionTitles = useMissionStore(useShallow(state => Object.fromEntries(
     missionTabs.map(tab => {
       if (tab.kind === "mission") return [tab.id, state.missions[tab.missionId]?.title];
@@ -1058,7 +1068,8 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
   const tabLabels = useMemo(() => {
     const labels = new Map<string, string>();
     tabs.forEach((tab, index) => {
-      const title = tab.kind !== "terminal"
+      const title = tab.kind === "ai-office" ? i18n.t("missions.office.title")
+        : tab.kind === "fleet" ? i18n.t("missions.fleet.title") : tab.kind !== "terminal"
         ? missionTitles[tab.id] || tab.title || i18n.t("missions.tabTitle")
         : terminalDisplayTitle(tab.title ?? "").trim() || i18n.t("app.tabTitle", { index: index + 1 });
       labels.set(tab.id, title.trim().replace(/\s+/g, " "));
@@ -1193,9 +1204,15 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
           >
             <Suspense fallback={activeTab?.kind === "mission"
               ? <div className="mission-sync-loading muted" role="status">{i18n.t("missions.sync.loading")}</div>
-              : loading}>
+              : activeTab?.kind === "fleet" || activeTab?.kind === "ai-office"
+                ? <div className="mission-sync-loading muted" role="status">{i18n.t("agentSessions.loading")}</div>
+                : loading}>
               {activeTab?.kind === "terminal" && activeTab.root ? (
                 <SplitContainer tabId={activeTab.id} />
+              ) : activeTab?.kind === "ai-office" ? (
+                <TerminalOverview key={activeTab.id + ":" + activeTab.visit} office={activeTab} />
+              ) : activeTab?.kind === "fleet" ? (
+                <MissionFleetPage key={activeTab.id + ":" + activeTab.visit} tab={activeTab} />
               ) : activeTab && activeTab.kind === "mission" ? (
                 <MissionPage missionId={activeTab.missionId} />
               ) : activeTab && activeTab.kind === "agent-view" ? (
@@ -1219,22 +1236,10 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
         {graphOpen && <Suspense fallback={loading}><GraphDrawer /></Suspense>}
         <DeferredSummaryPanel manager={props.hosts} />
         {/* 데몬이 오래됐을 때의 재시작 안내는 배너 대신 스트립의 작은 항목으로 — 배치를 흔들지 않는다. */}
-        <ResourceStrip />
+        <ResourceStrip projectIssue={projectIssue && !workspaceSaveIssue} />
       </div>
       {settingsOpen ? <Suspense fallback={pageLoading}><SettingsPage client={props.client} platform={platform} hosts={props.hosts} /></Suspense> : null}
       {page === "layout" ? <Suspense fallback={pageLoading}><LayoutEditorPage platform={platform} /></Suspense> : null}
-      {projectIssue && !workspaceSaveIssue ? (
-        <div className="workspace-save-warning">
-          <span role="alert">{i18n.t("project.failed")}</span>
-          <button type="button" onClick={event => {
-            // WebKit은 클릭한 버튼에 초점을 주지 않아 모달을 열기 전에 복귀 위치를 지정한다.
-            event.currentTarget.focus({ preventScroll: true });
-            useWorkbenchStore.getState().openModal({ kind: "projects" });
-          }}>
-            {i18n.t("project.title")}
-          </button>
-        </div>
-      ) : null}
       {workspaceSaveIssue ? (
         <div className="workspace-save-warning">
           <span role="alert">{i18n.t(workspaceSaveIssue === "too-large" ? "app.workspaceSave.tooLarge" : "app.workspaceSave.unavailable")}</span>
@@ -1395,90 +1400,8 @@ function EmptyProject({ restoring, onRetryRestore, onChooseShell }: {
   useEffect(() => keepTabStops(emptyRef.current), []);
   const controller = useController();
   const openModal = useWorkbenchStore((s) => s.openModal);
-  const pendingQuickstarts = useWorkbenchStore((s) => s.pendingQuickstarts);
-  const claudeAutonomy = usePreferences(s => s.claudeFullAutonomy);
-  const codexAutonomy = usePreferences(s => s.codexFullAutonomy);
-  const claudeSandbox = usePreferences(s => s.claudeSandbox);
-  const codexSandbox = usePreferences(s => s.codexSandbox);
   const { t } = useI18n();
-  const probe = getManagedRunDeps()?.probe;
-  const [scan, setScan] = useState<Awaited<ReturnType<typeof scanAgentPrograms>> | null>(null);
-  const programs = scan?.programs;
-  const detected = scan?.detected;
-  const [discoveryFailed, setDiscoveryFailed] = useState(false);
-  const [discoverySlow, setDiscoverySlow] = useState(false);
-  const [discoveryAttempt, setDiscoveryAttempt] = useState(0);
-  const discoveryHeading = useRef<HTMLHeadingElement>(null);
-  const retryDiscovery = useRef<HTMLButtonElement>(null);
-  // 다시 검색 단추가 사라질 때만 위치를 지킨다. 다음 Tab으로 결과에 접근하고 Enter로 바로 실행되지 않게 한다.
-  const keepDiscoveryFocus = useCallback(() => {
-    if (retryDiscovery.current && document.activeElement === retryDiscovery.current) discoveryHeading.current?.focus();
-  }, []);
-
-  useEffect(() => {
-    let active = true;
-    if (!probe) return;
-    const timer = setTimeout(() => setDiscoverySlow(true), 5_000);
-    // StrictMode가 즉시 정리한 효과에서는 CLI 탐색을 시작하지 않는다.
-    queueMicrotask(() => {
-      if (!active) return;
-      void scanAgentPrograms(probe, { force: discoveryAttempt > 0 }).then(
-        (found) => {
-          if (!active) return;
-          if (found.programs.size) keepDiscoveryFocus();
-          setScan(found);
-        },
-        () => { if (active) { setDiscoveryFailed(true); setScan({ programs: new Map(), detected: new Set() }); } },
-      ).finally(() => clearTimeout(timer));
-    });
-    return () => { active = false; clearTimeout(timer); };
-  }, [probe, discoveryAttempt, keepDiscoveryFocus]);
-
-  const quickstart = useMemo(() => {
-    if (!programs) return null;
-    const list = Array.from(programs, ([kind, chosen]) => ({ kind, ...chosen }));
-    // 마지막으로 쓴 CLI를 맨 앞으로(W3-4) — 두 번째 방문부터 1-클릭이
-    // 더 짧아진다.
-    const last = getLastQuickstart();
-    if (!last) return list;
-    return [...list.filter((c) => c.program === last), ...list.filter((c) => c.program !== last)];
-  }, [programs]);
-
-  const runQuickstart = async (candidate: DetectedAgentProgram & { kind: CliKind }) => {
-    const { kind } = candidate;
-    const state = useWorkbenchStore.getState();
-    if (state.pendingQuickstarts.includes(kind)) return;
-    // Claude 빠른 실행만 제공자 라우팅(Z.ai·MiniMax) 대상 — 구 데몬이면 실행하지 않고 알린다
-    // (조용히 Anthropic으로 떨어지지 않는다).
-    const routing = claudeProviderFor(
-      candidate.kind,
-      usePreferences.getState(),
-      state.claudeProviderRouting,
-      state.claudeMinimaxRouting,
-    );
-    if (!routing.ok) {
-      controller.toast(t(CLAUDE_PROVIDER_DAEMON_OUTDATED_KEY));
-      return;
-    }
-    useWorkbenchStore.setState({ pendingQuickstarts: [...state.pendingQuickstarts, kind] });
-    try {
-      const accepted = await controller.runManaged({
-        program: candidate.interpreter?.executable ?? candidate.program,
-        argv: [
-          ...(candidate.interpreter?.scriptArgvPrefix ?? []),
-          ...autonomyArgv(kind, [], autonomySetting(kind, usePreferences.getState())),
-        ],
-        cwd: controller.defaultCwd(),
-        priority: 1,
-        reservationBytes: "2147483648",
-        title: kind,
-        claudeProvider: routing.provider,
-      });
-      if (accepted) rememberQuickstart(candidate.program);
-    } finally {
-      useWorkbenchStore.setState(s => ({ pendingQuickstarts: s.pendingQuickstarts.filter(item => item !== kind) }));
-    }
-  };
+  const cli = useCliScan();
 
   return (
     <div className="empty-project" ref={emptyRef}>
@@ -1518,68 +1441,8 @@ function EmptyProject({ restoring, onRetryRestore, onChooseShell }: {
       {onChooseShell && <button type="button" aria-haspopup="dialog" onClick={onChooseShell}>
         {t("terminal.select.title")}
       </button>}
-      <div className="empty-quickstart">
-        <h3 id={quickstartId + "-heading"} ref={discoveryHeading} tabIndex={-1}>{t("app.empty.cliSection")}</h3>
-        {!!quickstart?.length && <p id={quickstartId + "-hint"} className="muted">{t("app.empty.cliHint")}</p>}
-        <p id={quickstartId + "-status"} role="status" className={quickstart?.length ? "empty-cli-announcement" : "muted"}>
-          {quickstart?.length
-            ? `${t("app.empty.cliSection")}: ${quickstart.map(item => item.kind).join(", ")}`
-            : t(!probe ? "app.empty.cliManual"
-              : !quickstart ? "app.empty.cliDetecting"
-              : discoveryFailed ? "app.empty.cliDetectionFailed"
-              : detected?.size ? "app.empty.cliUnavailable" : "app.empty.cliNone")}
-        </p>
-        {!quickstart?.length ? (
-          <>
-            {(quickstart || discoverySlow) && probe && <button ref={retryDiscovery} type="button" aria-describedby={quickstartId + "-status"} onClick={() => {
-              keepDiscoveryFocus();
-              setDiscoverySlow(false);
-              setDiscoveryFailed(false);
-              setScan(null);
-              setDiscoveryAttempt((attempt) => attempt + 1);
-            }}>{t("app.empty.cliRetry")}</button>}
-          </>
-        ) : (
-          <div className="empty-cli-list" role="group"
-            aria-labelledby={quickstartId + "-heading"} aria-describedby={quickstartId + "-hint"}>
-            {quickstart.map((candidate) => {
-              const pending = pendingQuickstarts.includes(candidate.kind);
-              const detail = pending ? t("app.empty.cliPending") : candidate.program;
-              const detailId = `${quickstartId}-${candidate.kind}`;
-              const warn = candidate.kind === "claude" ? claudeAutonomy : candidate.kind === "codex" && codexAutonomy;
-              const sandbox = candidate.kind === "claude" ? claudeSandbox : codexSandbox;
-              return (
-                <div className="empty-cli-entry" key={`${candidate.kind}:${candidate.program}`}>
-                  <button
-                    type="button"
-                    className="empty-cli-card"
-                    aria-label={t("app.empty.cliRun", { name: candidate.kind })}
-                    aria-describedby={warn ? `${detailId} ${detailId}-warning` : detailId}
-                    title={detail}
-                    aria-disabled={pending || undefined}
-                    onKeyDown={event => {
-                      if (event.key === "Enter" && event.repeat) event.preventDefault();
-                    }}
-                    onClick={() => void runQuickstart(candidate)}
-                  >
-                    <span className="empty-cli-name">{candidate.kind}</span>
-                    <span id={detailId} className="empty-cli-path">{detail}</span>
-                  </button>
-                  {/* The card's own warning repeats the toggle's note: inside the sandbox, or with nothing holding the agent. */}
-                  {warn && <span hidden id={`${detailId}-warning`}>{t(sandbox ? `settings.item.${candidate.kind}Sandbox.compact`
-                    : `settings.item.${candidate.kind}FullAutonomy.compact`)}</span>}
-                  <AutonomyToggle kind={candidate.kind} disabled={pending} />
-                  <span className="empty-cli-announcement" role="status">
-                    {pending ? `${candidate.kind}: ${detail}` : ""}
-                  </span>
-                </div>
-              );
-            })}
-          </div>
-        )}
-      </div>
-      <MissionStartSteps location="empty" cliMissing={!!probe && !!detected && !discoveryFailed &&
-        !detected.has("codex") && !detected.has("claude") && !detected.has("opencode") && !detected.has("gemini")} />
+      <CliLaunch cli={cli} />
+      <MissionStartSteps location="empty" cliMissing={cli.missing} />
     </div>
   );
 }
@@ -1639,7 +1502,7 @@ function NewMissionButton({ expanded }: { expanded: boolean }): JSX.Element | nu
     let attention = 0;
     for (const mission of Object.values(missions)) {
       if (mission.archived_at !== null) continue;
-      if (mission.state === "running") running++;
+      if (isRunningMissionState(mission.state)) running++;
       else if (mission.state === "paused") paused++;
       if (fleetAttention(mission)) attention++;
     }

@@ -760,3 +760,87 @@ fn composing_the_same_dependency_input_is_stable_and_uses_no_user_index() {
     assert_eq!(git(dir.path(), &["rev-parse", "HEAD"]), head);
     assert!(!dir.path().join("source.txt").exists());
 }
+
+/// Git's cached three-way apply touches the checkout when two patches add the same file.
+#[test]
+fn dependency_inputs_that_add_the_same_file_never_touch_the_user_checkout() {
+    let (dir, head) = base_repo();
+    let work = tempfile::tempdir().unwrap();
+    let mission = Id::generate();
+    let source = |name: &str, text: &str| {
+        let path = work.path().join(name);
+        add_detached_worktree(dir.path(), &head, &path).unwrap();
+        std::fs::write(path.join("shared.txt"), text).unwrap();
+        let made = capture(&path, &mission, vec![], &["shared.txt".into()], &head).unwrap();
+        (made.base_oid, made.commit_oid)
+    };
+    let same = ["a", "b", "c"].map(|name| source(name, "same\n"));
+    let other = source("d", "other\n");
+    let compose = |sources: &[(String, String)]| {
+        iyagi_termd_lib::workspace::git::compose_task_input(
+            dir.path(),
+            work.path(),
+            mission.as_str(),
+            Id::generate().as_str(),
+            &head,
+            sources,
+        )
+    };
+    let conflicting = [same[0].clone(), other];
+    for user_file in [None, Some("the user's own file\n")] {
+        let path = dir.path().join("shared.txt");
+        if let Some(text) = user_file {
+            std::fs::write(&path, text).unwrap();
+        }
+        let input = compose(&same).unwrap();
+        assert_eq!(
+            git(dir.path(), &["show", &format!("{input}:shared.txt")]),
+            "same"
+        );
+        let error = compose(&conflicting).unwrap_err();
+        assert!(
+            matches!(&error, iyagi_termd_lib::workspace::GitError::InputConflict(text) if text.contains("shared.txt")),
+            "{error}"
+        );
+        assert_eq!(std::fs::read_to_string(&path).ok().as_deref(), user_file);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_conflict_notice_is_never_written_through_a_link() {
+    let (repo, _) = base_repo();
+    for name in ["linked", "target"] {
+        std::fs::create_dir(repo.path().join(name)).unwrap();
+        std::fs::write(repo.path().join(name).join("kept.txt"), "base\n").unwrap();
+    }
+    std::fs::write(repo.path().join("linked/file.txt"), "base\n").unwrap();
+    git(repo.path(), &["add", "-A"]);
+    git(repo.path(), &["commit", "-m", "folders", "-q"]);
+    let base = git(repo.path(), &["rev-parse", "HEAD"]);
+    let work = tempfile::tempdir().unwrap();
+    let mission = Id::generate();
+    let sources = ["first", "second"].map(|name| {
+        let writer = work.path().join(name);
+        add_detached_worktree(repo.path(), &base, &writer).unwrap();
+        if name == "first" {
+            std::fs::remove_dir_all(writer.join("linked")).unwrap();
+            std::os::unix::fs::symlink("target", writer.join("linked")).unwrap();
+        } else {
+            std::fs::write(writer.join("linked/file.txt"), "changed\n").unwrap();
+            std::fs::write(writer.join("linked/kept.txt"), "changed\n").unwrap();
+        }
+        let scope = ["linked".into(), "linked/".into(), "target/".into()];
+        integration_source(&capture(&writer, &mission, vec![], &scope, &base).unwrap())
+    });
+    let destination = work.path().join("integration");
+    add_detached_worktree(repo.path(), &base, &destination).unwrap();
+    let (outcome, candidate) =
+        integrate(repo.path(), &destination, &mission, &sources, &base).unwrap();
+    assert!(candidate.is_none());
+    let paths = ["linked/file.txt", "linked/kept.txt"].map(String::from);
+    assert_eq!(outcome.conflict.unwrap().1, paths);
+    assert!(!destination.join("target/file.txt").exists());
+    let behind = std::fs::read_to_string(destination.join("target/kept.txt")).unwrap();
+    assert_eq!(behind, "base\n");
+}

@@ -1048,6 +1048,28 @@ impl Storage {
         self.read_mission(|conn| crate::mission::queries::list_configs(conn, kind))
     }
 
+    pub fn remember_mission_patch(
+        &self,
+        run_id: MissionId,
+        token: u64,
+        document: String,
+    ) -> MissionStoreResult<()> {
+        let (reply, result) = mpsc::channel();
+        self.commands
+            .send(WriterCommand::MissionPendingPatch {
+                run_id,
+                token,
+                document,
+                reply,
+            })
+            .map_err(|_| MissionStoreError::WriterClosed)?;
+        result.recv().map_err(|_| MissionStoreError::WriterClosed)?
+    }
+
+    pub fn pending_mission_patch(&self, run: &MissionId) -> MissionStoreResult<Option<String>> {
+        self.read_mission(|conn| crate::mission::ops::pending_patch(conn, run))
+    }
+
     /// Record a new artifact upload row.
     pub fn mission_upload_insert(
         &self,
@@ -1115,6 +1137,23 @@ impl Storage {
     /// Drop a claimed upload after its files are gone.
     pub fn mission_upload_drop(&self, id: MissionId) -> MissionStoreResult<()> {
         self.upload_cleanup_op(crate::mission::artifacts::UploadOp::Drop(id))
+    }
+
+    /// Mark artifacts expired after their files were removed.
+    pub fn mission_artifacts_expire(&self, ids: Vec<MissionId>) -> MissionStoreResult<()> {
+        self.upload_cleanup_op(crate::mission::artifacts::UploadOp::Expire(ids))
+    }
+
+    /// Mark an ended mission's old bodies expired before their files go.
+    pub fn mission_bodies_close(
+        &self,
+        mission: MissionId,
+        cutoff_iso: String,
+    ) -> MissionStoreResult<()> {
+        self.upload_cleanup_op(crate::mission::artifacts::UploadOp::Close {
+            mission,
+            cutoff_iso,
+        })
     }
 
     fn upload_cleanup_op(&self, op: crate::mission::artifacts::UploadOp) -> MissionStoreResult<()> {

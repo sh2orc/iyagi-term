@@ -9,6 +9,10 @@
     <link rel="preload" href="/fonts/NanumGothicCoding-Bold.woff" as="font" media="(width > 600px)" fetchpriority="low" type="font/woff" crossorigin />
     <!-- 어느 화면에도 속하지 않는 바탕 규칙(명시도 0)이라 문서에서 불러온다. -->
     <link rel="stylesheet" href="/src/app/focusRing.css" />
+    <!-- 내장 한글 코딩 글꼴. 미디어 쿼리가 있는 스타일시트에 두면 Chromium이 창이 분기점을 넘을 때마다 글꼴을 다시 불러와,
+         그 사이에 잰 터미널이 대체 글꼴로 굳는다 — 그래서 묶음 CSS와 합쳐지지 않는 public에 따로 둔다.
+         여기에 인라인으로 적으면 Tauri가 배포 앱의 style-src에 nonce를 넣어, xterm처럼 실행 중에 만드는 스타일이 모두 막힌다. -->
+    <link rel="stylesheet" href="/fonts/nanum-gothic-coding.css" />
   </head>
   <body>
     <div id="root">

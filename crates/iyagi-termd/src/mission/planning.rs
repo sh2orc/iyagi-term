@@ -1,6 +1,6 @@
 //! Plan results become immutable, mission-owned proposals before any task
 //! is scheduled. Both automatic adoption and the user RPC use these checks.
-use std::collections::HashMap;
+use std::collections::{hash_map::Entry, HashMap};
 
 use serde_json::Value;
 use term_contracts::mission::error::{MissionErrorCode, MissionRpcError};
@@ -86,7 +86,47 @@ fn plan_error(error: PlanError) -> MissionRpcError {
     error
 }
 
+/// Pick who takes the next task of a pooled role: the member with the fewest
+/// open tasks, in the order the user listed them. A member that cannot start or
+/// waits for a provider reset comes last. `level_pool` moves queued work later
+/// when one CLI finishes its share first.
+fn next_member<'a>(
+    pool: &'a RoleBinding,
+    ready: &HashMap<Id, bool>,
+    open: &HashMap<Id, usize>,
+) -> &'a Id {
+    pool.members()
+        .filter(|id| ready.contains_key(id))
+        .min_by_key(|id| (!ready[*id], open.get(id).copied().unwrap_or(0)))
+        .unwrap_or(&pool.primary_binding_id)
+}
+
+pub(super) fn installed(binding: &Binding) -> bool {
+    binding.runtime == RuntimeKind::Fake
+        || crate::agent_runtime::detection::is_executable_file(binding.program.as_ref())
+}
+
 impl MissionService {
+    /// Members of a pooled role that can run its tasks, with `false` while the
+    /// provider reports a usage limit. A CLI removed after the mission was
+    /// created is left out instead of blocking its share of the work.
+    fn pool_readiness(&self, pool: &RoleBinding) -> Result<HashMap<Id, bool>, MissionRpcError> {
+        let kind = term_core::mission::capability::role_kind(pool.role);
+        let mut ready = HashMap::new();
+        for value in self.storage.mission_bindings().map_err(Self::store_error)? {
+            let binding = self.observed_binding(&value)?;
+            if pool.members().any(|id| id == &binding.id)
+                && binding.enabled
+                && Self::missing_launch_support(&binding, kind).is_none()
+                && installed(&binding)
+            {
+                let free = self.rate_limit_deadline(&binding)?.is_none();
+                ready.insert(binding.id, free);
+            }
+        }
+        Ok(ready)
+    }
+
     /// Mint IDs once, and resolve local names using the pure plan validator.
     pub fn resolve_provider_plan(
         &self,
@@ -107,6 +147,7 @@ impl MissionService {
         }
         let mut refs = HashMap::new();
         let mut candidates = Vec::new();
+        let mut pools = HashMap::new();
         for spec in specs {
             let mut spec = spec.clone();
             if spec.objective_text.is_empty()
@@ -117,12 +158,11 @@ impl MissionService {
                 ));
             }
             if spec.kind != TaskKind::Verify {
-                let role_default = snapshot
+                let team = snapshot
                     .mission
                     .role_bindings
                     .iter()
-                    .find(|binding| Some(binding.role) == spec.role)
-                    .map(|binding| &binding.primary_binding_id);
+                    .find(|binding| Some(binding.role) == spec.role);
                 let predecessor = replaced_failure(
                     snapshot,
                     retire,
@@ -143,8 +183,37 @@ impl MissionService {
                         .binding_id
                         .as_ref()
                         .is_some_and(|id| policy.allowed_binding_ids.contains(id));
+                let share = team.filter(|entry| entry.members().nth(1).is_some());
+                if let Some(pool) = share {
+                    if let Entry::Vacant(entry) = pools.entry(pool.role) {
+                        let mut open = HashMap::new();
+                        for task in snapshot.tasks.iter().filter(|task| {
+                            task.role == Some(pool.role)
+                                && !task.state.is_terminal()
+                                && !retire.contains(&task.id)
+                        }) {
+                            if let Some(id) = task.execution_binding_id() {
+                                *open.entry(id.clone()).or_insert(0) += 1;
+                            }
+                        }
+                        entry.insert((self.pool_readiness(pool)?, open));
+                    }
+                }
                 if spec.binding_id.is_none() || inherit {
-                    spec.binding_id = assigned.or(role_default).cloned();
+                    spec.binding_id = assigned
+                        .or_else(|| {
+                            let entry = team?;
+                            Some(match pools.get(&entry.role) {
+                                Some((ready, open)) => next_member(entry, ready, open),
+                                None => &entry.primary_binding_id,
+                            })
+                        })
+                        .cloned();
+                }
+                if let (Some((_, open)), Some(id)) =
+                    (spec.role.and_then(|r| pools.get_mut(&r)), &spec.binding_id)
+                {
+                    *open.entry(id.clone()).or_insert(0) += 1;
                 }
             }
             let id = Id::generate();

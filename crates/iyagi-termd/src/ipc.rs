@@ -458,8 +458,8 @@ async fn handle_iroh_connection(
 }
 
 /// A paired device may type into terminals, so it gets the session RPCs. It
-/// does not set up the host's automation: a rule or AI key it saved would
-/// outlive its revocation.
+/// does not set up the host's automation: a rule, terminal link or AI key it
+/// saved would outlive its revocation.
 fn method_allowed_for_origin(origin: &Origin, method: &str) -> bool {
     use term_contracts::rpc::methods;
     if !matches!(origin, Origin::Remote { .. }) {
@@ -474,6 +474,7 @@ fn method_allowed_for_origin(origin: &Origin, method: &str) -> bool {
                 | methods::AUTOMATION_UPDATE_PROTECTED
                 | methods::AUTOMATION_AI_SET
                 | methods::AUTOMATION_AI_CLEAR
+                | methods::TERMINAL_LINK
         )
 }
 
@@ -1155,7 +1156,7 @@ mod tests {
         assert!(!method_allowed_for_origin(&remote, "remote.status"));
         assert!(!method_allowed_for_origin(&remote, "remote.revoke"));
         assert!(method_allowed_for_origin(&remote, "system.snapshot"));
-        // A rule or AI key a paired device saved would outlive its revocation.
+        // What a paired device saved here would outlive its revocation.
         for method in [
             methods::AUTOMATION_CREATE,
             methods::AUTOMATION_CREATE_PROTECTED,
@@ -1163,6 +1164,7 @@ mod tests {
             methods::AUTOMATION_UPDATE_PROTECTED,
             methods::AUTOMATION_AI_SET,
             methods::AUTOMATION_AI_CLEAR,
+            methods::TERMINAL_LINK,
         ] {
             assert!(
                 method_allowed_for_origin(&Origin::Local, method),

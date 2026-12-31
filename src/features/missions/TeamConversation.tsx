@@ -100,9 +100,9 @@ function Note({ message, recipients, reply, focusTask, names, replaced, preview 
           aria-label={t("missions.talk.replyTo", { name: from })}>{t("missions.talk.reply")}</button>}
     </header>
     {answer && !preview && choice && <p dir="auto">{choice.label}</p>}
-    {(!answer || (!preview && answer.answer_ref)) && (body.error
+    {(!answer || (!preview && answer.answer_ref)) && (body.error && !body.expired
       ? <button type="button" onClick={() => setRetry(n => n + 1)}>{t("missions.result.refresh")}</button>
-      : <p dir="auto">{note.text ?? t("missions.list.loading")}</p>)}
+      : <p dir="auto">{body.expired ? t("missions.error.code.contentExpired") : note.text ?? t("missions.list.loading")}</p>)}
   </article>;
 }
 

@@ -692,9 +692,12 @@ mod tests {
         let clock = Arc::clone(&now);
         let state =
             crate::Daemon::start_with_setup(dir.path().into(), runtime.handle().clone(), |state| {
-                // The daemon's ledger, on a clock the test moves.
+                // The daemon's ledger, on a clock the test moves. Two streams fill it.
                 state.ledger = term_core::ReservationLedger::with_model_time(
-                    crate::test_host::admission_config(state),
+                    term_core::AdmissionConfig {
+                        managed_concurrency: 2,
+                        ..crate::test_host::admission_config(state)
+                    },
                     move || clock.load(Ordering::SeqCst),
                 );
             })

@@ -28,6 +28,19 @@ it("고르기 전에는 바로 쓸 수 있는 첫 provider를 보여 준다", ()
   expect(shownRoute([], noKeys, null)).toBeUndefined();
 });
 
+it("바로 쓸 수 있는 것이 없으면 설치되지 않은 CLI보다 찾은 CLI를 먼저 보여 준다", () => {
+  const missing = { installation: "not_found", program: "", login: "unknown" } as const;
+  const found = { login: "unknown" } as const;
+  const routes = [route("codex", missing), route("claude", missing), route("opencode", found), route("kimi", found)];
+  expect(shownRoute(routes, noKeys, null)).toBe("opencode");
+  // 직접 고른 카드, 로그인한 CLI, 목록에서 앞선 찾은 CLI는 그대로 먼저다.
+  expect(shownRoute(routes, noKeys, "codex")).toBe("codex");
+  expect(shownRoute([...routes, route("gemini")], noKeys, null)).toBe("gemini");
+  expect(shownRoute([route("codex", { login: "not_found" }), ...routes.slice(1)], noKeys, null)).toBe("codex");
+  expect(shownRoute([route("codex", { installation: "timed_out", login: "unknown" }), ...routes.slice(1)], noKeys, null)).toBe("codex");
+  expect(shownRoute(routes.slice(0, 2), noKeys, null)).toBe("codex");
+});
+
 it("사용자가 고른 provider는 준비되지 않았어도 유지하고, 목록에서 사라지면 기본값으로 돌아간다", () => {
   const routes = [route("codex"), route("gemini", { login: "unknown" })];
   expect(shownRoute(routes, noKeys, "gemini")).toBe("gemini");

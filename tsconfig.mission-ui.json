@@ -1,0 +1,10 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    // 스펙은 Node에서 돌고, page.evaluate 안에서는 앱 모듈을 시험 서버가 내주는 주소(/src/…)로 불러온다.
+    "types": ["node", "vite/client"],
+    "paths": { "/src/*": ["./src/*"] }
+  },
+  // devHarness.ts가 스펙이 page.evaluate 안에서 쓰는 window.__mockDaemon을 선언한다.
+  "include": ["tests/mission-ui", "src/features/missions/devHarness.ts"]
+}

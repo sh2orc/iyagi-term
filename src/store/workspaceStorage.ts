@@ -48,6 +48,7 @@ const validId = (value: unknown): value is string => nonEmptyText(value) && valu
  * 않는다 — kind는 항상 쓴다.
  */
 export type PersistedTab =
+  | { kind: "fleet" | "ai-office"; id: string }
   | { kind: "terminal"; id: string; title: string; root: SplitNode | null; titleEdited?: true }
   | { kind: "mission"; id: string; missionId: string }
   | { kind: "agent-view"; id: string; missionId: string; taskId: string };
@@ -108,6 +109,7 @@ export function encodeWorkspace(state: SavedWorkspace): string {
   };
   const tabs = state.tabs.flatMap((tab): PersistedTab[] => {
     requireId(tab.id);
+    if (tab.kind === "fleet" || tab.kind === "ai-office") return [{ kind: tab.kind, id: tab.id }];
     if (tab.kind !== "terminal") requireId(tab.missionId);
     if (tab.kind === "agent-view") requireId(tab.taskId);
     if (tab.kind === "mission") return [{ kind: "mission", id: tab.id, missionId: tab.missionId }];
@@ -240,6 +242,13 @@ export function decodeWorkspace(raw: string | null): SavedWorkspace | null {
       // 되돌린다 — 격리된 탭의 orphan pane이 살아남아 attach를 시도하지 않게.
       const mark = checkpoint();
       try {
+        if (entry?.kind === "fleet" || entry?.kind === "ai-office") {
+          if (!validId(entry.id) || tabIds.has(entry.id) || tabs.some(tab => tab.kind === entry.kind)) throw new Error("invalid monitor tab");
+          tabIds.add(entry.id);
+          const title = t(entry.kind === "fleet" ? "missions.fleet.title" : "missions.office.title");
+          tabs.push({ kind: entry.kind, id: entry.id, title, visit: 0 });
+          continue;
+        }
         if (entry?.kind === "mission") {
           if (!validId(entry.id) || tabIds.has(entry.id) || !validId(entry.missionId) || missionIds.has(entry.missionId)) throw new Error("invalid mission tab");
           tabIds.add(entry.id);

@@ -35,6 +35,25 @@ beforeEach(() => {
 });
 afterEach(() => { vi.unstubAllGlobals(); });
 
+it("관제 탭은 로컬에 남기고 데몬에는 복원 가능한 탭과 유효한 선택만 보낸다", async () => {
+  const projects = connect(client());
+  const state = layout();
+  state.tabs.push({ kind: "fleet", id: "fleet", title: "통합 관제", visit: 1 },
+    { kind: "ai-office", id: "office", title: "AI 오피스", visit: 1 },
+    { kind: "mission", id: "detail", title: "작업", missionId: "m" });
+  state.activeTabId = "office";
+  state.focusedLeafId = null;
+  await projects.save(state);
+  const [saved] = await projects.list();
+  expect(saved.tabs).toBe(2);
+  const remote = await projects.read(saved);
+  expect(remote.tabs.map(tab => tab.id)).toEqual(["tab-0", "detail"]);
+  expect(remote.activeTabId).toBe("detail");
+  expect(remote.focusedLeafId).toBeNull();
+  expect(decodeWorkspace(encodeWorkspace(state))?.activeTabId).toBe("office");
+  expect(projects.failed()).toBe(false);
+});
+
 it("브라우저 프로젝트 목록도 데몬처럼 수정 시각 내림차순, 같은 시각에는 ID 오름차순으로 표시한다", async () => {
   const data = bytesToBase64(new TextEncoder().encode(encodeWorkspace(layout())));
   const write = (id: string) => mockProject({

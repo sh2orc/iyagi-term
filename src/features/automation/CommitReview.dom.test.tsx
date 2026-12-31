@@ -126,3 +126,56 @@ it("커밋 제목 거절 뒤에도 파일 선택과 미리보기를 유지해 �
   });
   expect(host.textContent).toContain("abc1234567");
 });
+
+it("미리보기가 만료돼도 메시지 입력란과 초점을 남겨 이어 쓴 글자를 다시 불러온 뒤까지 유지한다", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  onTestFinished(() => { vi.useRealTimers(); });
+  const { host, click, button } = await openPreview([["src/app.ts", "-old\n+new"]]);
+  const input = () => host.querySelector<HTMLInputElement>('input[type="text"]')!;
+  const type = (text: string) => act(() => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input(), text);
+    input().dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  const expire = () => {
+    act(() => { vi.advanceTimersByTime(120_000); });
+    expect(host.querySelector('[role="alert"]')?.textContent).toBe(t("automation.commit.expired"));
+  };
+  const editor = input();
+  editor.focus();
+  type("fix: ti");
+  expire();
+  // 만료된 미리보기로는 커밋할 수 없지만, 쓰던 입력란은 그대로라 끊기지 않고 이어 쓴다.
+  expect(host.querySelector('input[type="checkbox"]')).toBeNull();
+  expect(input() === editor && document.activeElement === editor).toBe(true);
+  type("fix: title");
+  await click(button("automation.commit.show"));
+  expect(host.querySelector('[role="alert"]')).toBeNull();
+  expect(input().value).toBe("fix: title");
+
+  // 만료로 사라지는 파일 선택에 있던 초점은 커밋 제안 영역으로 옮기고, 제안 밖(문서)에 있던 초점은 끌어오지 않는다.
+  host.querySelector<HTMLInputElement>('input[type="checkbox"]')!.focus();
+  expire();
+  expect(document.activeElement === host.querySelector("[data-commit-review]")).toBe(true);
+  expect(input().value).toBe("fix: title");
+  await click(button("automation.commit.show"));
+  act(() => (document.activeElement as HTMLElement).blur());
+  expire();
+  expect(document.activeElement === document.body).toBe(true);
+});
+
+it("승인에 종류 없는 빈 응답이 오면 검토를 닫지 않고 결과 확인 안내를 띄우며, 다시 열면 쓰던 제목이 남아 있다", async () => {
+  const { host, click, button, automationCommit } = await openPreview([["src/app.ts", "-old\n+new"]]);
+  const editor = host.querySelector<HTMLInputElement>('input[type="text"]')!;
+  act(() => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(editor, "fix: title");
+    editor.dispatchEvent(new Event("input", { bubbles: true }));
+    host.querySelector<HTMLInputElement>('input[type="checkbox"]')!.click();
+  });
+  automationCommit.mockResolvedValueOnce({} as AutomationCommitResult);
+  await click(button("automation.commit.approve", { n: 1 }));
+
+  expect(host.querySelector('[role="alert"]')?.textContent).toBe(t("automation.commit.unknown"));
+  await click(button("automation.commit.show"));
+  expect(host.querySelector<HTMLInputElement>('input[type="text"]')!.value).toBe("fix: title");
+  expect(automationCommit.mock.calls.map(([request]) => request.action.kind)).toEqual(["preview", "approve", "preview"]);
+});

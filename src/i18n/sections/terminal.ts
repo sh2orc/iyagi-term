@@ -122,6 +122,7 @@ export const ko = {
   "terminal.copyOnSelect.failed": "선택한 글을 복사하지 못했습니다(누른 채 5초가 넘으면 웹뷰가 클립보드를 막습니다). 선택은 남아 있으니 {key}로 복사하세요.",
   "terminal.copyOnSelect.failedNoKey": "선택한 글을 복사하지 못했습니다(누른 채 5초가 넘으면 웹뷰가 클립보드를 막습니다). 선택은 남아 있으니 오른쪽 클릭 메뉴의 \"복사\"로 복사하세요.",
   "terminal.bell.detail": "터미널이 벨을 울렸습니다",
+  "terminal.closedName": "{name} (닫힘)",
   "terminal.pane.missionFromAgent": "이 저장소에서 AI 팀에 맡기기…",
   "terminal.pane.automation": "이 터미널 자동 입력…",
   "terminal.pane.missionFromAgentHint": "현재 대화는 옮겨지지 않습니다. 목표를 새로 적어 주세요.",
@@ -130,6 +131,8 @@ export const ko = {
   "terminal.pane.suspended": "일시정지됨",
   "terminal.pane.suspendedAutoHint": "이 창에 포커스하면 자동으로 재개됩니다",
   "terminal.pane.inputUnknown": "입력 확인 필요",
+  "terminal.pane.inputHeld": "입력 멈춤",
+  "terminal.pane.inputHeldResume": "입력 다시 받기",
   "terminal.input.label": "터미널 입력",
   "terminal.input.unknown": "{title}에 입력이 일부만 전달됐을 수 있습니다. 다시 입력하거나 Enter를 누르기 전에 터미널을 확인하세요.",
   "terminal.ime.switchFailed": "전환 ✕",
@@ -210,6 +213,7 @@ export const ko = {
   "terminal.input.discardedOnReconnect": "터미널이 다시 연결되어 대기 중인 입력을 보내지 않았습니다. 화면을 확인한 뒤 다시 입력해 주세요.",
   "terminal.input.broadcastPathSkipped": "다른 호스트의 창에는 파일 경로를 보내지 않았습니다.",
   "terminal.input.broadcastUnavailable": "동시 입력을 {n}개 창에 보내지 못했습니다. 해당 창의 입력 권한과 연결 상태를 확인하세요.",
+  "terminal.input.broadcastHeld": "{title}에 입력이 전달되지 않아 그 창의 입력을 멈췄습니다. 화면을 확인한 뒤 그 창의 '입력 다시 받기'를 눌러야 다시 받습니다.",
   "terminal.paste.readOnly": "읽기 전용 터미널입니다. 입력 권한을 가져온 뒤 다시 붙여넣으세요.",
   "terminal.paste.ended": "끝난 터미널이라 붙여넣은 내용을 보내지 못했습니다",
   "terminal.paste.multiline": "줄바꿈이 포함된 텍스트를 붙여넣었습니다. 셸에 따라 명령이 바로 실행될 수 있습니다.",
@@ -269,6 +273,13 @@ export const ko = {
 
   // 자동 에이전트 감지(프로세스 관찰 기반): 감지된 CLI의 표시 이름과 배지 문구.
   "terminal.agent.tooltip": "AI 코딩 에이전트 {name} 실행 중(자동 감지)",
+  // 확인 전 표시: 실행 명령에만 적힌 CLI — 데몬이 확인하기 전에는 AI 터미널이 아니다.
+  "terminal.agent.checking": "{name} 확인 중…",
+  // 탭 배지는 90px에서 말줄임된다 — 상태를 앞에 두어 긴 CLI 이름에서도 상태가 남게 한다.
+  "terminal.agent.checkingTab": "확인 중 · {name}",
+  "terminal.agent.checkingTooltip": "실행 명령에 적힌 {name} — 실제로 실행된 것이 확인되면 AI 터미널로 표시합니다. 확인 전에는 AI 터미널로 다루지 않습니다.",
+  // 살아 있는 터미널에서 그 AI CLI만 끝났을 때 낭독기에 알리는 글(화면에서는 배지가 내려간다).
+  "terminal.agent.ended": "{name} 종료됨",
   // 에이전트 세션 배지·이어서 열기(04-ui §5). 세션 id를 알아냈을 때만 붙는다.
   "terminal.agent.sessionId": "세션 id: {id}",
   "terminal.agent.sessionResume": "이어서 열기: {command}",
@@ -428,6 +439,7 @@ export const en: Record<keyof typeof ko, string> = {
   "terminal.copyOnSelect.failed": "Couldn't copy the selection (the webview blocks the clipboard once the button is held for more than 5 seconds). The selection is still there — press {key} to copy it.",
   "terminal.copyOnSelect.failedNoKey": "Couldn't copy the selection (the webview blocks the clipboard once the button is held for more than 5 seconds). The selection is still there — use Copy in the right-click menu.",
   "terminal.bell.detail": "The terminal rang its bell",
+  "terminal.closedName": "{name} (closed)",
   "terminal.pane.missionFromAgent": "Hand this repository to an AI team…",
   "terminal.pane.automation": "Auto input for this terminal…",
   "terminal.pane.missionFromAgentHint": "The current conversation is not carried over. Write the goal again.",
@@ -436,6 +448,8 @@ export const en: Record<keyof typeof ko, string> = {
   "terminal.pane.suspended": "Suspended",
   "terminal.pane.suspendedAutoHint": "Focusing this pane resumes it automatically",
   "terminal.pane.inputUnknown": "Check input",
+  "terminal.pane.inputHeld": "Input on hold",
+  "terminal.pane.inputHeldResume": "Resume input",
   "terminal.input.label": "Terminal input",
   "terminal.input.unknown": "{title} may have received only part of your input. Check the terminal before retyping or pressing Enter.",
   "terminal.ime.switchFailed": "Switch failed",
@@ -515,6 +529,7 @@ export const en: Record<keyof typeof ko, string> = {
   "terminal.input.discardedOnReconnect": "Pending input was not sent because the terminal reconnected. Check the screen and enter it again.",
   "terminal.input.broadcastPathSkipped": "File paths were skipped for panes on other hosts.",
   "terminal.input.broadcastUnavailable": "Broadcast input was not sent to {n} pane(s). Check their input control and connection.",
+  "terminal.input.broadcastHeld": "Input did not reach {title}, so that pane is on hold. Check its screen, then press Resume input on that pane to let it take input again.",
   "terminal.paste.readOnly": "This terminal is read-only. Take control before pasting.",
   "terminal.paste.ended": "This terminal has ended, so the paste was not sent",
   "terminal.paste.multiline": "Pasted text contains line breaks. Your shell may run commands immediately.",
@@ -574,6 +589,13 @@ export const en: Record<keyof typeof ko, string> = {
 
   // Auto-detected agent badge (process observation).
   "terminal.agent.tooltip": "AI coding agent {name} running (auto-detected)",
+  // Before confirmation: the CLI is only named by the launch command — not an AI terminal yet.
+  "terminal.agent.checking": "Checking {name}…",
+  // Tab badges are cut at 90px — the state comes first so a long CLI name cannot hide it.
+  "terminal.agent.checkingTab": "Checking {name}…",
+  "terminal.agent.checkingTooltip": "{name} is named by the launch command. It is shown as an AI terminal once it is seen running; until then it is not treated as one.",
+  // Read to screen readers when only the AI CLI exits and the terminal lives on (on screen the badge goes away).
+  "terminal.agent.ended": "{name} exited",
   // Agent session badge / resume affordance (04-ui §5); only with a known session id.
   "terminal.agent.sessionId": "Session id: {id}",
   "terminal.agent.sessionResume": "Resume with: {command}",

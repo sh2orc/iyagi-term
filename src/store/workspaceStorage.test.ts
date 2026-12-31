@@ -397,6 +397,22 @@ describe("saved workspace", () => {
 });
 
 describe("workspace v2 — mission tab persistence (05-ui §2)", () => {
+  it("통합 관제와 AI 오피스 탭은 각각 한 개만 복원하고 이전 좌석 정보를 저장하지 않는다", () => {
+    const state = workspace();
+    state.tabs.push({ kind: "fleet", id: "fleet", title: "통합 관제", visit: 1 },
+      { kind: "ai-office", id: "office", title: "AI 오피스", missionId: "private-room", visit: 3 });
+    state.activeTabId = "office";
+    const encoded = encodeWorkspace(state);
+    expect(encoded).not.toContain("private-room");
+    const data = JSON.parse(encoded);
+    data.tabs.push({ kind: "fleet", id: "duplicate" }, { kind: "ai-office", id: "another" });
+    const restored = decodeWorkspace(JSON.stringify(data))!;
+    expect(restored.tabs.slice(state.tabs.length - 2)).toMatchObject([
+      { kind: "fleet", id: "fleet", visit: 0 }, { kind: "ai-office", id: "office", visit: 0 },
+    ]);
+    expect(restored).toMatchObject({ activeTabId: "office", focusedLeafId: null });
+  });
+
   it("mission/agent-view 탭은 참조만 저장하고 복원된다(제목은 폴백 공백)", () => {
     const before = workspace();
     before.tabs = [

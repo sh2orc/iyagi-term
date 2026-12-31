@@ -1,5 +1,9 @@
+import { createElement, Fragment, lazy, Suspense, type ReactNode } from "react";
 import type { Binding } from "../../generated/Binding";
 import type { Language } from "../../i18n";
+
+// 오류 안내는 시작할 때 함께 불러온다. 단추와 그 문구는 로그인이 필요할 때만 불러온다.
+const AuthSignIn = lazy(() => import("./AuthSignIn"));
 
 // Only for explaining a question. Failure status comes from a recorded run.
 export function mentionsSignIn(text: string) {
@@ -29,7 +33,18 @@ const hints = {
   },
 };
 
-export function authRecoveryHint(binding: Binding | null, language: Language): string {
+/** CLI에 직접 로그인하는 연결이면 그 자리에서 로그인을 시작하는 단추를 뒤에 붙인다. */
+export function withSignIn(binding: Binding | null, content: ReactNode): ReactNode {
+  if (!binding?.program || binding.auth_route !== "subscription" || binding.credential_ref ||
+    (binding.runtime === "claude" && binding.provider_id !== "anthropic")) return content;
+  return createElement(Fragment, null, content, " ", createElement(Suspense, { fallback: null }, createElement(AuthSignIn, { binding })));
+}
+
+export function authRecoveryHint(binding: Binding | null, language: Language): ReactNode {
+  return withSignIn(binding, authRecoveryText(binding, language));
+}
+
+export function authRecoveryText(binding: Binding | null, language: Language): string {
   const copy = hints[language];
   if (!binding) return copy.unknown;
   switch (binding.auth_route) {

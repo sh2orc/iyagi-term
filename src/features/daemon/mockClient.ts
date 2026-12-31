@@ -49,6 +49,8 @@ import type { AutomationAiModelsResult } from "../../generated/AutomationAiModel
 import type { AutomationChange } from "../../generated/AutomationChange";
 import { mockProject } from "./mockProject";
 import { MockPalette } from "./mockPalette";
+import { endedTarget } from "./mockAutomationExit";
+import { MockTerminalLinks } from "./mockTerminalLinks";
 import { mockFieldReport } from "./mockFields";
 import { mockSafety } from "./mockSafety";
 import { maskEntry } from "../automation/auditMask";
@@ -59,6 +61,8 @@ import type { ContextStatus } from "../../generated/ContextStatus";
 import type { AutomationContextRequest } from "../../generated/AutomationContextRequest";
 import type { AutomationContextResult } from "../../generated/AutomationContextResult";
 import type { AutomationProviderReport } from "../../generated/AutomationProviderReport";
+import type { TerminalLinkList } from "../../generated/TerminalLinkList";
+import type { TerminalLinkRequest } from "../../generated/TerminalLinkRequest";
 import type { TerminalProjectRequest } from "../../generated/TerminalProjectRequest";
 import type { TerminalProjectResult } from "../../generated/TerminalProjectResult";
 import type { PaletteRequest } from "../../generated/PaletteRequest";
@@ -300,6 +304,13 @@ interface MockSession {
   unackedBytes: number;
   blocked: boolean;
   retentionMaxBytes: string;
+  /**
+   * 데몬의 InputDedup — input_id마다 처음 낸 결과. 직접 입력 id는 최근 256개만(선입선출), 초안 id는
+   * 세션이 끝날 때까지 기억한다(id 길이 + 64바이트씩 draftCharge에 쌓여 1 MiB까지).
+   */
+  typedInputs: Map<string, InputResult>;
+  draftInputs: Map<string, InputResult | RpcClientError>;
+  draftCharge: number;
 }
 
 // Read backwards by bytes as well as records. A single UTF-8 decode keeps
@@ -621,6 +632,9 @@ export class MockDaemonClient implements DaemonClient {
       cols: w.request.cols,
       rows: w.request.rows,
       exited: false,
+      typedInputs: new Map(),
+      draftInputs: new Map(),
+      draftCharge: 0,
       ackedSeq: 0,
       lastDeliveredSeq: 0,
       unackedBytes: 0,
@@ -811,11 +825,22 @@ export class MockDaemonClient implements DaemonClient {
     if (!view || view.access !== "writer") {
       throw new RpcClientError("NOT_INPUT_OWNER", "읽기 전용 view는 입력을 보낼 수 없습니다.");
     }
+    // 데몬처럼 끝난 세션에는 쓰지 않는다(view·epoch·소유 확인 다음에 본다).
+    if (session.exited) throw new RpcClientError("INVALID_STATE", "session has no live actor");
+    // 한 세션의 두 입력 경로가 id 기억을 함께 쓴다 — 같은 id가 다시 오면 처음 결과를 돌려주고 다시 쓰지 않는다.
+    const first = session.draftInputs.get(params.input_id) ?? session.typedInputs.get(params.input_id);
+    // 거절된 초안의 id — 데몬은 직접 입력에 이 문구로 답한다.
+    if (first instanceof RpcClientError) throw new RpcClientError("INVALID_STATE", "this input_id was already refused; nothing was written");
+    if (first) return first;
     const bytes = base64ToBytes(params.data_b64);
     // Echo shell: 입력을 그대로 출력 journal에 되돀린다.
     this.appendRecord(session, { kind: "output", bytes });
     this.scheduleFlush();
-    return { input_id: params.input_id, accepted_bytes: bytes.length };
+    const result: InputResult = { input_id: params.input_id, accepted_bytes: bytes.length, queued: false };
+    session.typedInputs.set(params.input_id, result);
+    // 데몬의 INPUT_DEDUP_ENTRIES — 가장 먼저 들어온 직접 입력 id부터 잊는다.
+    if (session.typedInputs.size > 256) session.typedInputs.delete(session.typedInputs.keys().next().value as string);
+    return result;
   }
 
   async summaryConfigGet(): Promise<SummaryConfig> {
@@ -898,16 +923,31 @@ export class MockDaemonClient implements DaemonClient {
   async summaryDraftSend(params: SummaryDraftSendParams): Promise<InputResult> {
     const session = this.requireSession(params.session_id);
     if (params.epoch !== session.epoch) throw new RpcClientError("STALE_EPOCH", "이전 epoch의 입력은 거절됩니다.");
+    // 데몬처럼 화면 기준을 보기 전에 끝난 세션을 거절한다.
+    if (session.exited) throw new RpcClientError("INVALID_STATE", "session has no live actor");
     const expected = Number(params.expected_output_seq);
     if (!Number.isSafeInteger(expected) || expected < 0 || expected > session.records.length) {
       throw new RpcClientError("INVALID_ARGUMENT", "expected_output_seq is ahead of the session journal");
     }
+    const first = session.draftInputs.get(params.input_id) ?? session.typedInputs.get(params.input_id);
+    if (first instanceof RpcClientError) throw first;
+    if (first) return first;
+    const charge = new TextEncoder().encode(params.input_id).length + 64;
+    if (charge > 1024 * 1024 - session.draftCharge) {
+      throw new RpcClientError("INVALID_STATE", "draft history full for this terminal; nothing was sent", false, { reason_code: "DRAFT_HISTORY_FULL" });
+    }
+    const remember = (outcome: InputResult | RpcClientError): void => {
+      session.draftInputs.set(params.input_id, outcome);
+      session.draftCharge += charge;
+    };
     let lastOutput = 0;
     for (let index = session.records.length - 1; index >= 0 && lastOutput === 0; index--) {
       if (session.records[index].kind === "output") lastOutput = session.records[index].seq;
     }
     if (lastOutput > expected) {
-      throw new RpcClientError("INVALID_STATE", "the screen changed after the draft was reviewed; nothing was written", false, { reason_code: "OUTPUT_CHANGED" });
+      const refused = new RpcClientError("INVALID_STATE", "the screen changed after the draft was reviewed; nothing was written", false, { reason_code: "OUTPUT_CHANGED" });
+      remember(refused);
+      throw refused;
     }
     const view = session.views.get(this.writerViewOf(session) ?? "");
     if (!view || view.access !== "writer") {
@@ -916,7 +956,9 @@ export class MockDaemonClient implements DaemonClient {
     const bytes = base64ToBytes(params.data_b64);
     this.appendRecord(session, { kind: "output", bytes });
     this.scheduleFlush();
-    return { input_id: params.input_id, accepted_bytes: bytes.length, queued: false };
+    const result: InputResult = { input_id: params.input_id, accepted_bytes: bytes.length, queued: false };
+    remember(result);
+    return result;
   }
 
   async sessionResize(params: ResizeParams): Promise<ResizeResult> {
@@ -1346,7 +1388,8 @@ export class MockDaemonClient implements DaemonClient {
     if (!Number.isSafeInteger(params.fire_at_ms) || params.fire_at_ms <= now || params.fire_at_ms - now > 365 * 24 * 60 * 60 * 1_000) {
       throw new RpcClientError("INVALID_ARGUMENT", "발사 시각은 미래 1년 안이어야 합니다.");
     }
-    if (!this.sessions.has(params.session_id)) {
+    // 데몬처럼 끝난 세션도 거절한다 — 받으면 만료 시각까지 대기 중으로 남는다.
+    if (this.sessions.get(params.session_id)?.exited !== false) {
       throw new RpcClientError("INVALID_ARGUMENT", "알 수 없는 세션입니다.");
     }
     const record: ScheduledCommand = {
@@ -1466,6 +1509,13 @@ export class MockDaemonClient implements DaemonClient {
   private invalidateSessionReviews(sessionId: string, exited: boolean) {
     for (const rule of this.automationRules) {
       const target = rule.targets.find(item => item.session_id === sessionId);
+      // 끝난 터미널에는 보내지 않는다 — 감시 중이던 대상과 작성 중이던 AI 입력을 데몬처럼 닫는다(mockAutomationExit.ts).
+      const ended = exited && target ? endedTarget(rule, target) : null;
+      if (target && ended) {
+        rule.targets[rule.targets.indexOf(target)] = ended;
+        this.automationChanged(rule, "target_done", ended);
+        continue;
+      }
       if (target?.review_status !== "pending") continue;
       if (exited) {
         this.fieldOriginals.delete(target);
@@ -1689,6 +1739,12 @@ export class MockDaemonClient implements DaemonClient {
     return this.palette.request(request, () => this.opts.uuid());
   }
 
+  private readonly terminalLinks = new MockTerminalLinks();
+
+  async terminalLink(request: TerminalLinkRequest): Promise<TerminalLinkList> {
+    return this.terminalLinks.request(request, () => this.opts.uuid());
+  }
+
   async automationFields(req: AutomationFieldRequest): Promise<AutomationFieldReport> {
     const rule = this.automationRules.find(r => r.rule_id === req.rule_id);
     const target = rule?.targets.find(t => t.session_id === req.session_id);
@@ -1866,6 +1922,8 @@ export class MockDaemonClient implements DaemonClient {
     const needle = query.search?.trim().toLowerCase();
     const entries = this.automationHistory.filter(e => {
       const status = e.reason_code === "ai-approval" ? "pending"
+        // 실행하지 못한 '지금 보내기'의 기록은 터미널 끝과 따로 거른다(데몬 history.rs `status`).
+        : e.change === "target_done" && e.reason_code?.startsWith("fire-") ? "not_run"
         : e.change === "updated" && ["approved","rejected","undone"].includes(e.reason_code ?? "") ? e.reason_code : e.change;
       return (!query.status || query.status === status) && (!query.rule_id || e.rule_id === query.rule_id)
         && (!query.session_id || e.session_id === query.session_id)
@@ -2551,6 +2609,13 @@ export class MockDaemonClient implements DaemonClient {
               throw new RpcClientError("INVALID_STATE", "archive되지 않은 미션입니다.");
             }
             m.archived_at = null;
+            break;
+          case "pin":
+          case "unpin":
+            if ((params.action === "pin") === !!m.content_pinned_at) {
+              throw new RpcClientError("INVALID_STATE", "본문 고정 상태가 이미 같습니다.");
+            }
+            m.content_pinned_at = params.action === "pin" ? new Date().toISOString() : null;
             break;
         }
         state.mission = m;

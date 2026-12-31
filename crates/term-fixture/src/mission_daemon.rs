@@ -13,7 +13,11 @@ use term_platform::telemetry::{
     SysinfoSource, SystemClock, TelemetrySampler,
 };
 
-/// Host memory fixed by a test; CPU, disks, network and processes stay measured.
+/// A pinned host has this many idle cores: half of them are CPU slots, and a 3-core
+/// CI runner would have a single one.
+const PINNED_CPUS: u32 = 12;
+
+/// Host memory fixed by a test, on an idle CPU; disks, network and processes stay measured.
 struct PinnedMemory {
     inner: SysinfoSource,
     memory: MemoryReading,
@@ -36,7 +40,10 @@ impl PlatformSource for PinnedMemory {
         self.memory
     }
     fn read_cpu(&self) -> CpuReading {
-        self.inner.read_cpu()
+        CpuReading {
+            logical_count: PINNED_CPUS,
+            cores_used: Some(0.0),
+        }
     }
     fn read_disks(&self) -> Vec<DiskReading> {
         self.inner.read_disks()
@@ -140,6 +147,11 @@ fn main() {
 }
 
 fn install_mission_fixture(state: &mut iyagi_termd_lib::state::DaemonState, fixture: String) {
+    if state.paths.root().join("fixed-memory").exists() {
+        let mut config = *state.ledger.config();
+        config.logical_cpus = PINNED_CPUS;
+        state.ledger.set_config(config);
+    }
     let probe_program = fixture.clone();
     state.missions = Some(Arc::new(
         MissionService::new(

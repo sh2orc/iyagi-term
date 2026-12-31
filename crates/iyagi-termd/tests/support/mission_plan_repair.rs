@@ -497,3 +497,223 @@ fn corrected_plan_still_requires_the_users_configured_adoption_decision() {
     assert_eq!(rig.snapshot().mission.revision, before.mission.revision);
     actor.shutdown();
 }
+
+/// Names a second CLI for the Lead role, as a crew of several CLIs does.
+fn add_backup(rig: &Rig, adjust: impl Fn(&mut Binding)) -> Id {
+    let mut backup: Binding =
+        serde_json::from_value(rig.storage.mission_bindings().unwrap().remove(0)).unwrap();
+    backup.id = Id::generate();
+    backup.revision = term_contracts::ids::U64String::new(0).unwrap();
+    backup.model_id = "backup-lead".into();
+    adjust(&mut backup);
+    rpc(
+        &rig.service,
+        &rig.conn,
+        "binding.save",
+        json!({"request_id":Id::generate(),"expected_revision":"0","binding":backup}),
+    );
+    let mut mission = rig.snapshot().mission;
+    mission.policy.allowed_binding_ids.push(backup.id.clone());
+    let lead = mission
+        .role_bindings
+        .iter_mut()
+        .find(|r| r.role == Role::Lead);
+    lead.unwrap().fallback_binding_ids = vec![backup.id.clone()];
+    save(rig, mission, vec![]);
+    backup.id
+}
+/// The first CLI fails every plan with `code`; any other one works.
+fn failing_lead(rig: &Rig, code: MissionErrorCode) -> AdapterFactory {
+    let first = rig.snapshot().mission.role_bindings[0]
+        .primary_binding_id
+        .clone();
+    let normal = factory(Arc::new(Mutex::new(vec![])));
+    Arc::new(move |run| {
+        if run.binding.id != first || context(run)["task_kind"] != "plan" {
+            return normal(run);
+        }
+        Ok(scripted(FakeScript {
+            steps: vec![FakeStep::Fail {
+                code: serde_json::to_value(code).unwrap().as_str().unwrap().into(),
+                message: "fixture Lead CLI failure".into(),
+            }],
+            ..Default::default()
+        }))
+    })
+}
+fn planners(rig: &Rig) -> Vec<Id> {
+    let snapshot = rig.snapshot();
+    let mut runs: Vec<_> = snapshot
+        .runs
+        .iter()
+        .filter(|r| r.task_id == snapshot.tasks[0].id)
+        .collect();
+    runs.sort_by_key(|r| r.attempt);
+    runs.iter()
+        .map(|r| r.binding_snapshot.as_ref().unwrap().id.clone())
+        .collect()
+}
+
+#[test]
+fn a_failed_lead_cli_hands_the_plan_to_the_next_cli_without_asking() {
+    let rig = Rig::new(true, &["ls-files", "--error-unmatch", "api.txt", "ui.txt"]);
+    let backup = add_backup(&rig, |_| {});
+    let team = rig.snapshot().mission.role_bindings;
+    let first = team[0].primary_binding_id.clone();
+    let mut actor = rig.actor(failing_lead(&rig, MissionErrorCode::AuthRequired));
+    rig.tick_until(&mut actor, |s| s.mission.phase == Phase::AwaitingAcceptance);
+    let done = rig.snapshot();
+    assert_eq!(planners(&rig), [first.clone(), backup]);
+    assert!(done
+        .decisions
+        .iter()
+        .all(|d| d.kind != DecisionKind::Recovery));
+    // Only this plan moved: the team and everyone else's work stay.
+    assert_eq!(done.mission.role_bindings, team);
+    assert!(done.tasks[1..]
+        .iter()
+        .filter_map(|t| t.binding_id.as_ref())
+        .all(|id| id == &first));
+    actor.shutdown();
+}
+
+#[test]
+fn a_second_failing_lead_cli_asks_the_user() {
+    let rig = Rig::new(true, &["status", "--porcelain"]);
+    let first = rig.snapshot().mission.role_bindings[0]
+        .primary_binding_id
+        .clone();
+    let backup = add_backup(&rig, |_| {});
+    let mut actor = rig.actor(Arc::new(|_| {
+        Ok(scripted(FakeScript {
+            steps: vec![FakeStep::Fail {
+                code: "PROVIDER_UNAVAILABLE".into(),
+                message: "fixture outage".into(),
+            }],
+            ..Default::default()
+        }))
+    }));
+    rig.tick_until(&mut actor, |s| s.decisions.iter().any(is_recovery));
+    for _ in 0..5 {
+        actor.tick().unwrap();
+    }
+    assert_eq!(planners(&rig), [first, backup]);
+    actor.shutdown();
+}
+
+#[test]
+fn a_plan_stays_with_its_cli_when_another_one_cannot_or_must_not_take_it() {
+    for reason in ["limits", "network", "sign_in", "disabled", "asked"] {
+        let rig = Rig::new(true, &["status", "--porcelain"]);
+        let code = match reason {
+            "limits" => MissionErrorCode::PolicyDenied,
+            _ => MissionErrorCode::AuthRequired,
+        };
+        let backup = |rig: &Rig| {
+            add_backup(rig, |b| match reason {
+                "sign_in" => b.auth_route = AuthRoute::ApiKey,
+                "disabled" => b.enabled = false,
+                _ => {}
+            })
+        };
+        if reason != "asked" {
+            backup(&rig);
+        }
+        if reason == "network" {
+            let mut mission = rig.snapshot().mission;
+            mission.policy.allow_network = true;
+            save(&rig, mission, vec![]);
+        }
+        let mut actor = rig.actor(failing_lead(&rig, code));
+        rig.tick_until(&mut actor, |s| s.decisions.iter().any(is_recovery));
+        if reason == "asked" {
+            backup(&rig);
+        }
+        for _ in 0..5 {
+            actor.tick().unwrap();
+        }
+        assert_eq!(planners(&rig).len(), 1, "{reason}");
+        assert!(rig.snapshot().decisions.iter().any(is_recovery), "{reason}");
+        actor.shutdown();
+    }
+}
+
+#[test]
+fn a_plan_rejected_three_times_goes_to_the_next_cli_with_the_diagnostic() {
+    let rig = Rig::new(true, &["ls-files", "--error-unmatch", "api.txt", "ui.txt"]);
+    let backup = add_backup(&rig, |_| {});
+    let contexts = Arc::new(Mutex::new(vec![]));
+    let mut actor = rig.actor(repair_factory(3, contexts.clone()));
+    rig.tick_until(&mut actor, |s| s.mission.phase == Phase::AwaitingAcceptance);
+    let order = planners(&rig);
+    assert_eq!(order.len(), 4);
+    assert!(order[..3].iter().all(|id| id != &backup));
+    assert_eq!(order[3], backup);
+    let contexts = contexts.lock().unwrap();
+    assert!(contexts[3].1["plan_repair"]["rejected_answer"]
+        .as_str()
+        .unwrap()
+        .contains("Rejected answer marker"));
+    actor.shutdown();
+}
+
+/// The first CLI never gets as far as sending the request.
+#[test]
+fn an_unsent_plan_retries_its_own_cli_first_but_does_not_wait_for_a_usage_limit() {
+    use iyagi_termd_lib::agent_runtime::opencode::runtime::OpenCodeRuntimeAdapter;
+    use std::sync::atomic::AtomicU64;
+    use term_contracts::ids::U64String;
+    for limited in [false, true] {
+        let mut rig = Rig::new(true, &["ls-files", "--error-unmatch", "api.txt", "ui.txt"]);
+        let time = Arc::new(AtomicU64::new(1_000));
+        rig.service = super::mission_transient_retry::service(&rig, time.clone());
+        let backup = add_backup(&rig, |_| {});
+        let normal = factory(Arc::new(Mutex::new(vec![])));
+        let last = backup.clone();
+        let mut actor = rig.actor(Arc::new(move |run| {
+            if run.binding.id == last || context(run)["task_kind"] != "plan" {
+                return normal(run);
+            }
+            Ok(OpenCodeRuntimeAdapter::with_factory(Arc::new(|_, _| {
+                Err(std::io::ErrorKind::TimedOut.into())
+            })))
+        }));
+        let waits = |s: &workflow::MissionEntities| {
+            s.tasks[0].blocked_code.as_deref() == Some("transient_retry")
+        };
+        for attempt in 1..=if limited { 1 } else { 2 } {
+            rig.tick_until(&mut actor, |s| {
+                s.tasks[0].attempt_count == attempt && waits(s)
+            });
+            let snapshot = rig.snapshot();
+            let deadline = snapshot.tasks[0].dispatch_after_unix_ms.clone().unwrap();
+            if !limited {
+                time.store(deadline.get(), Ordering::SeqCst);
+                continue;
+            }
+            // The same unsent run, refused for a limit that lasts five hours.
+            let (mut task, mut run) = (snapshot.tasks[0].clone(), snapshot.runs[0].clone());
+            run.failure_code = Some(MissionErrorCode::ProviderRateLimited);
+            run.retry_evidence = Some(RetryEvidence::RequestNotSubmitted {
+                observed_at_unix_ms: U64String::new(1_000).unwrap(),
+                retry_after_unix_ms: Some(U64String::new(18_000_000).unwrap()),
+            });
+            task.state = TaskState::Failed;
+            task.blocked_code = None;
+            task.dispatch_after_unix_ms = None;
+            save(
+                &rig,
+                snapshot.mission,
+                vec![Entity::Task(Box::new(task)), Entity::Run(Box::new(run))],
+            );
+        }
+        rig.tick_until(&mut actor, |s| s.mission.phase == Phase::AwaitingAcceptance);
+        let order = planners(&rig);
+        assert_eq!(order.len(), if limited { 2 } else { 4 });
+        assert_eq!(
+            order.iter().position(|id| id == &backup),
+            Some(order.len() - 1)
+        );
+        actor.shutdown();
+    }
+}

@@ -210,7 +210,10 @@ pub enum AutomationFireStatus {
     Cancelled,
     Completed,
     Failed,
+    /// 쓰기를 시작했지만 터미널에 닿았는지 모른다.
     Unconfirmed,
+    /// 접수했지만 쓰기를 시작하기 전에 대상이 끝났다 — 터미널에 닿은 것이 없다.
+    NotRun,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]

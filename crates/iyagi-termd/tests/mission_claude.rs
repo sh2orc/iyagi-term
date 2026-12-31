@@ -272,13 +272,12 @@ async fn exit_zero_without_final_envelope_is_result_invalid() {
             .await
             .expect("terminal event");
         match event {
-            AdapterEvent::Failed { code, message, .. } => {
-                assert_eq!(code, MissionErrorCode::ResultInvalid, "{message}");
+            AdapterEvent::ExitedWithoutResult { message, .. } => {
                 assert!(message.contains("exit 0"), "E19 wording: {message}");
                 return;
             }
             AdapterEvent::Activity { .. } | AdapterEvent::ModelObserved { .. } => {}
-            other => panic!("expected Failed, got {other:?}"),
+            other => panic!("expected ExitedWithoutResult, got {other:?}"),
         }
     }
 }

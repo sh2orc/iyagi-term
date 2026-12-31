@@ -24,6 +24,7 @@ import type { Run } from "../../generated/Run";
 import type { Task } from "../../generated/Task";
 import { useI18n } from "../../i18n";
 import { authRecoveryHint, mentionsSignIn } from "./authRecovery";
+import { bindingSupportsTask } from "./bindingSupport";
 import { DisabledConnection } from "./DisabledConnection";
 import { useWorkbenchStore } from "../../store/workbenchStore";
 import { uploadTextArtifact } from "./artifactUpload";
@@ -228,6 +229,7 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
   /** option = change_model 선택지(재배정 후 답변), remedy = 실패 결정의 모델 변경(재배정+재시도). */
   const [pickerMode, setPickerMode] = useState<"option" | "remedy" | "question" | null>(null);
   const [limitsOpen, setLimitsOpen] = useState(false);
+  const [moreRecoveryId, setMoreRecoveryId] = useState<string | null>(null);
   const [loginOpen, setLoginOpen] = useState(false);
   const [openingDraft, setOpeningDraft] = useState<string | null>(null);
   const composingRef = useRef(false);
@@ -294,6 +296,10 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
   // Agent-supplied choices belong to the question, even if their IDs match daemon actions.
   const product = decision.kind === "product";
   const hasOption = (id: string) => !product && decision.options.some((option) => option.id === id);
+  const secondaryRecovery = (id: string) => id === "stop_reconciled_mission" || id === "stop_mission" || id === "replan";
+  const foldRecovery = props.office && decision.kind === "recovery" &&
+    (hasOption("retry_with_instruction") || hasOption("retry_reconciled_task")) &&
+    decision.options.some(option => secondaryRecovery(option.id));
   const hasAdjustOption = decision.kind === "budget" && hasOption("adjust_limits");
   const limitDecision = cost || reviewRepair || (hasAdjustOption && limitCode === null);
   const blockedInfo = decision.kind === "recovery" ? parseProviderBlocked(question.text) : null;
@@ -326,8 +332,11 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
   const productQuestionUnavailable = product && (question.text === null || replyModelUnavailable);
   const replyKey = assignmentKey(nextBinding);
   const retryId = showRetryModel ? task?.binding_id : null;
-  const retryUnavailable = !!retryId && (retryBindingUnavailable(pending) || reviewedInstallationFailed(pending) ||
-    (!!task && reviewedTaskUnsupported(pending, task.kind)));
+  // The daemon refuses this CLI until its installation is checked again. A plain retry only spends an attempt.
+  const recheckInstallation = failure && !!retryId && run?.failure_code === "CAPABILITY_UNSUPPORTED" &&
+    run.retry_evidence?.basis === "request_not_submitted";
+  const retryUnavailable = !!retryId && (retryBindingUnavailable(pending) || (!recheckInstallation &&
+    (reviewedInstallationFailed(pending) || (!!task && reviewedTaskUnsupported(pending, task.kind)))));
   const changed = !!replyId && (replyId !== askingBinding?.id || (!!nextBinding && replyKey !== assignmentKey(askingBinding)));
   // 동기화가 요청 완료 콜백보다 먼저 선택기를 제거할 수도 있다.
   useEffect(() => {
@@ -478,12 +487,14 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
       attempt: blockedInfo?.attempt ?? task?.attempt_count ?? 0,
     });
   } else if (planUnavailable) {
-    situation = t(questionWaiting ? "missions.decision.questionOffline" : question.error ? "missions.decision.planReadError"
+    situation = t(question.expired ? "missions.error.code.contentExpired"
+      : questionWaiting ? "missions.decision.questionOffline" : question.error ? "missions.decision.planReadError"
       : question.text === null ? "missions.decision.planLoading" : "missions.decision.planEmpty");
   } else if (plan && proposal) situation = t("missions.decision.situation.plan", { count: proposal.tasks.length });
   else if (plan && question.text !== null) situation = t("missions.decision.situation.planUnparsed");
   else if (unsent) situation = t("missions.decision.situation.unsent");
   else if (mayHaveSent) situation = t("missions.decision.situation.mayHaveSent");
+  else if (question.expired) situation = t("missions.error.code.contentExpired");
   else if (questionWaiting) situation = t("missions.decision.questionOffline");
   else if (question.error) situation = t("missions.decision.questionError");
   else if (decision.kind === "approval") {
@@ -546,6 +557,22 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
       if (!sessionCurrent() || assignmentEdited) return false;
       const state = useMissionStore.getState();
       const mission = state.missions[props.mission.id];
+      if (props.office && providerBlocked) {
+        const current = state.decisions[decision.id];
+        const recipient = task && state.tasks[task.id];
+        const previous = run && state.runs[run.id];
+        if (!mission || mission.archived_at || !["running", "paused", "pausing"].includes(mission.state) ||
+            !current || current.state !== "open" || current.mission_id !== mission.id || current.kind !== "recovery" ||
+            current.plan_revision !== mission.plan_revision || current.question_ref.id !== decision.question_ref.id ||
+            (current.candidate_id && current.candidate_id !== mission.candidate_id) ||
+            !current.options.some(option => option.id === optionId) ||
+            !recipient || recipient.mission_id !== mission.id || recipient.state !== "blocked" || recipient.active_run_id ||
+            recipient.blocked_code !== task?.blocked_code || !recipient.blocked_code?.startsWith("provider_blocked:") ||
+            current.affected_task_ids.length !== 1 || current.affected_task_ids[0] !== recipient.id ||
+            !previous || previous.mission_id !== mission.id || previous.task_id !== recipient.id ||
+            current.requesting_run_id !== previous.id || previous.state !== "succeeded" ||
+            previous.attempt !== recipient.attempt_count || previous.attempt !== run?.attempt) return false;
+      }
       // 충돌 후에도 사용자가 확인한 종료 증거와 배정으로만 새 시도를 시작한다.
       if (retryReconciled) {
         const current = state.decisions[decision.id];
@@ -612,6 +639,11 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
       if (!canResume()) throw new StaleActionError();
       // 본문은 한 번만 올린다 — CAS 재시도는 같은 불변 artifact를 다시 가리킨다.
       const answerRef = withText && trimmed ? await uploadTextArtifact(client, trimmed, { missionId: props.mission.id }) : null;
+      if (retryTask && recheckInstallation && reviewedId) {
+        const { installation, binding } = await client.bindingProbe({ binding_id: reviewedId });
+        if (installation !== "verified") throw new Error(t(`missions.settings.probeStatus.${installation}`));
+        if (!bindingSupportsTask(binding, task.kind)) throw new Error(t("missions.compatibility.recheckUnsupported"));
+      }
       const result = await mutateWithResync(props.mission.id, async (latest) => {
         if (!canResume()) throw new StaleActionError();
         // A settings edit in another window need not change the mission revision.
@@ -622,7 +654,7 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
           const fresh = bindings.find(binding => binding.id === reviewedId);
           // Codex can gain or lose an effort level when the CLI changes without a model edit.
           const matches = fresh && matchesReviewedBinding(pending, fresh, retrying ? task?.kind : undefined);
-          cliChanged = !!(fresh && matches && retrying && task && usesCodexLogin(fresh) &&
+          cliChanged = !!(fresh && matches && retrying && !recheckInstallation && task && usesCodexLogin(fresh) &&
             !matchesReviewedSession(pending, fresh, task.kind));
           if (!fresh || !matches || cliChanged) {
             connectionTurnedOff = fresh?.enabled === false;
@@ -729,6 +761,7 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
       : integrationRecovery && option.id === "retry_reconciled_task" ? t("missions.integration.rebuild")
       : collision && (option.id === "retry_failed_task" || option.id === "retry_reconciled_task")
         ? t("missions.detail.actionRetryAfterMove")
+      : option.id === "retry_failed_task" && recheckInstallation ? t("missions.compatibility.recheckRetry")
       : option.id === "retry_failed_task" && (historicalSession || retrySession)
         ? t("missions.codexSession.retry")
       : decisionOptionLabel(t, option, decision.kind);
@@ -835,7 +868,7 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
           {t("missions.detail.chooseRepository")}
         </button>
       )}
-      {missingRequest && question.error && !questionWaiting && !closed ? (
+      {missingRequest && question.error && !question.expired && !questionWaiting && !closed ? (
         <div className="mission-error-actions">
           <button type="button" aria-describedby={`decision-question-${fieldId}`} data-testid="decision-question-retry"
             disabled={busy} onClick={() => {
@@ -858,7 +891,9 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
           {t("missions.decision.failure.model", { model: runModelText(run) })}
         </p>}
       {failureRef && !(choosingFailureModel && retrySession && sessionReason) &&
-        (failureResult.text === null && (offline || !getMissionClient()) ? (
+        (failureResult.expired ? (
+        <p role="status">{t("missions.error.code.contentExpired")}</p>
+      ) : failureResult.text === null && (offline || !getMissionClient()) ? (
         <p role="status">{t("missions.board.runResultOffline")}</p>
       ) : failureResult.error ? (
         <div role="alert" className="mission-error-actions">
@@ -1068,6 +1103,7 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
         (pickerMode !== "remedy" || !failure || choosingFailureModel) ? (
         <ModelReassignPicker
           key={decision.id}
+          office={props.office && choosingBlockedModel}
           questionId={choosingQuestionModel ? decision.id : undefined}
           taskControl={choosingFailureModel ? {
             busy: controlBusy,
@@ -1121,6 +1157,7 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
         {decision.options.length > 0 || (limitDecision && !hasAdjustOption && !closed) ? (
           <div className="mission-decision-options">
             {decision.options.map((option) => {
+              if (foldRecovery && moreRecoveryId !== decision.id && secondaryRecovery(option.id)) return null;
               if (limitCode !== null && option.id === "adjust_limits") return null;
               const effectId = `decision-effect-${fieldId}-${option.id}`;
               return (
@@ -1148,6 +1185,10 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
                 </div>
               );
             })}
+            {foldRecovery && <button type="button" aria-expanded={moreRecoveryId === decision.id}
+              onClick={() => setMoreRecoveryId(moreRecoveryId === decision.id ? null : decision.id)}>
+              {t("missions.office.otherRecovery")}
+            </button>}
             {limitDecision && !hasAdjustOption && !closed ? (
               <div className="mission-decision-option">
                 <button

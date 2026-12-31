@@ -343,6 +343,18 @@ describe("mission selectors — 실행 중 작업 화면 보강", () => {
     expect(selectAutoSelectTaskId(useMissionStore.getState(), "m-2")).toBeNull();
   });
 
+  it("selectAutoSelectTaskId: 실행 중인 할 일이 없으면 배너가 먼저 여는 결정의 할 일을 고른다", () => {
+    const stuck = (id: string, taskId: string, blocking: boolean) =>
+      ({ ...decision(id, "m-1", "open"), kind: "product", blocking, affected_task_ids: [taskId], created_at: `2026-01-0${id.slice(-1)}T00:00:00Z` }) as Decision;
+    const state = useMissionStore.getState();
+    const decisions = { d1: stuck("d1", "t-1", false), d2: stuck("d2", "t-2", true) };
+    expect(selectAutoSelectTaskId({ ...state, decisions }, "m-1")).toBe("t-3");
+    const stopped = { ...state, tasks: { ...state.tasks, "t-3": task("t-3", "m-1", 3, "failed") } };
+    expect(selectAutoSelectTaskId({ ...stopped, decisions }, "m-1")).toBe("t-2");
+    expect(selectAutoSelectTaskId({ ...stopped, decisions: { d1: decisions.d1 } }, "m-1")).toBe("t-1");
+    expect(selectAutoSelectTaskId({ ...stopped, decisions: {} }, "m-1")).toBeNull();
+  });
+
   it("selectDecisionByAnswerMessage: 답변 기록 메시지로 결정을 찾는다", () => {
     useMissionStore.setState((state) => ({
       decisions: { ...state.decisions, d2: { ...state.decisions.d2, answer_message_id: "msg-9" } },

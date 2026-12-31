@@ -546,7 +546,7 @@ export function MissionBatch({ drafts, filteredMissions, incompleteResultsId, li
         : <button key="dismiss" type="button" disabled={dismissBlocked} onClick={batch.dismiss}>{t("missions.batch.dismiss")}</button>}
     </section>;
   }
-  if (drafts.length < 2) return null;
+  if (!drafts.length) return null;
   // 갱신 중에도 선택과 순서는 보존하되 이전 목록으로 일괄 변경하거나 시작하지 않는다.
   const blocked = !client || !listReady || !!listBlockId;
   const draftGuard = { orderedDrafts: chosen, onTargetsChanged: () => setSelectionChanged(true) };
@@ -642,10 +642,10 @@ export function MissionBatch({ drafts, filteredMissions, incompleteResultsId, li
       </>}
       {!client && <span role="alert">{t("missions.sync.noClient")}</span>}
       <FleetBatchButton {...draftGuard} actionKey={`${pickerScope}:${mode}`}
-        className="primary" disabled={blocked || chosen.length < 2}
+        className="primary" disabled={blocked || !chosen.length}
         aria-describedby={[listBlockId, changedId, selectionReduced && noticeId, outside && noticeId + "-outside"].filter(Boolean).join(" ") || undefined}
         onClick={event => {
-          if (event.detail > 1 || chosen.length < 2 || !checkSelection()) return;
+          if (event.detail > 1 || !chosen.length || !checkSelection()) return;
           restoreFocus.current = document.activeElement === event.currentTarget;
           startMissionBatch(chosen, mode);
           // 첫 저장이 막혀 요청을 보내지 못했다면 복구 후 같은 초안을 다시 선택할 수 있게 한다.

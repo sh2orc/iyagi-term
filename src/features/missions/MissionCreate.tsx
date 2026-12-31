@@ -57,6 +57,9 @@ import { repositoryName } from "./missionStatus";
 import { metadataText, safePath } from "../../store/metadata";
 import { MissionFallbacks, keepsTemplateModels } from "./MissionFallbacks";
 import { createMissionTeamSaver } from "./saveMissionTeam";
+import { RepositorySetup } from "./RepositorySetup";
+import { SwarmPicker, focusSwarm, type SwarmState } from "./SwarmPicker";
+import { lastCrew, rememberCrew, type SwarmDraft } from "./swarm";
 import { QuickSetup, type FocusAssignment, type PrepareRoles, type TeamModelSummary, type TeamOption } from "./QuickSetup";
 import { TeamSessionCheck, type TeamCheckAttention, type TeamCheckOptions } from "./TeamSessionCheck";
 import { TeamModelField } from "./TeamModelField";
@@ -77,6 +80,7 @@ import {
   REVIEWED_TEAM_ROLES,
   teamRequiresReview,
   RUN_TIME_LIMIT_CEILING_MS,
+  roleMembers,
 } from "./configuration";
 import {
   MissionErrorNotice,
@@ -124,6 +128,8 @@ let requirementKeySeed = 1;
 const MINUTE_MS = 60_000;
 const DEFAULT_TIME_LIMIT_MS = 60 * MINUTE_MS;
 const DEFAULT_MAX_PARALLEL = 4;
+/** The daemon's ceiling for one mission (limits.max_parallel_runs_per_mission). */
+const MAX_PARALLEL = 8;
 /** 실행 시간 제한(분)의 상한 — 데몬 policy ceiling(defaults.json)을 넘는 값은 생성이 거부된다. */
 const MAX_TIME_LIMIT_MINUTES = Math.max(1, Math.floor(RUN_TIME_LIMIT_CEILING_MS / MINUTE_MS));
 /** 숫자 입력에서 지수 표기·부호·소수점을 만드는 키. */
@@ -422,12 +428,18 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
   const [templateRefresh, setTemplateRefresh] = useState(0);
   /** 팀 템플릿 조회 실패(연결 없음 포함). */
   const [templateError, setTemplateError] = useState<MissionUiError | null>(null);
+  const [last] = useState(lastCrew);
   const [templateId, setTemplateId] = useState<string | null>(() => {
     if (restoredDraft && (restoredDraft.teamDraft || restoredDraft.pendingCreate || restoredDraft.createdMission)) {
       return restoredDraft.templateId;
     }
-    return restoredDraft?.templateId ?? props.initialTemplateId ?? null;
+    if (restoredDraft?.swarm) return null;
+    return restoredDraft?.templateId ?? props.initialTemplateId ?? (last && "templateId" in last ? last.templateId : null);
   });
+  /** CLIs that share this task. null while a saved team or a role-by-role team is chosen instead. */
+  const [swarm, setSwarm] = useState<SwarmDraft | null>(() => restoredDraft?.swarm
+    ?? (restoredDraft || templateId || props.sameGoalOf || (last && "templateId" in last) ? null : {}));
+  const [swarmState, setSwarmState] = useState<SwarmState>({ picks: [], hint: { message: "", loading: true } });
   const selectedTemplate = useMemo(
     () => templates?.find((template) => template.id === templateId) ?? null,
     [templates, templateId],
@@ -506,7 +518,10 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
       return invalid ? `${requirementErrorId}-${item.key}` : undefined;
     });
   }, [requirements, requirementErrorId]);
-  const [maxParallel, setMaxParallel] = useState(restoredDraft?.maxParallel ?? DEFAULT_MAX_PARALLEL);
+  // A swarm runs as many tasks as its CLIs can take until the person sets a number.
+  const [chosenParallel, setMaxParallel] = useState(restoredDraft && !restoredDraft.autoParallel ? restoredDraft.maxParallel : null);
+  const maxParallel = chosenParallel ?? (swarm
+    ? Math.min(MAX_PARALLEL, PER_BINDING_RUNS * Math.max(1, swarmState.picks.length)) : DEFAULT_MAX_PARALLEL);
   // Keep the legacy field for compatible saved drafts and daemon RPCs.
   const maxAttempts = restoredDraft?.maxAttempts ?? 2;
   // 지우고 다시 입력하는 동안에만 최소값 1을 입력칸에 채우지 않는다.
@@ -649,7 +664,7 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
       origin: { owner: draftOwner, path: initialRepositoryPath, goal: props.initialGoal, followUpOf,
         sameGoalOf: props.sameGoalOf, draftId: props.draftId },
       teamChosen,
-      limitsEdited: maxParallel !== DEFAULT_MAX_PARALLEL || timeLimitMs !== DEFAULT_TIME_LIMIT_MS,
+      limitsEdited: (chosenParallel !== null && maxParallel !== DEFAULT_MAX_PARALLEL) || timeLimitMs !== DEFAULT_TIME_LIMIT_MS,
       repositoryPath,
       humanDefaultsRepositoryId,
       locationOpen,
@@ -662,6 +677,8 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
       proposal,
       undo,
       templateId,
+      swarm: swarm ?? undefined,
+      autoParallel: chosenParallel === null || undefined,
       teamPreview,
       appliedTeam: !created && !pending && preparedTeamId === templateId ? appliedTeam : undefined,
       teamDraft,
@@ -701,6 +718,8 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
     proposal,
     undo,
     templateId,
+    swarm,
+    chosenParallel,
     teamPreview,
     appliedTeam,
     preparedTeamId,
@@ -818,7 +837,13 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
         });
         setTemplateError(null);
         // 삭제된 팀도 선택 이력은 보존한다. 재조회 때 첫 팀이나 감지된 CLI로 바꾸지 않는다.
-        setTemplateId(current => current ?? (teamDraft ? null : teams[0]?.id ?? null));
+        // 지난번 팀이 지워졌으면 그 기록만으로 막지 않고 CLI 스웜으로 연다.
+        const forgotten = !restoredDraft && !props.initialTemplateId && last && "templateId" in last && !!last.templateId &&
+          templateId === last.templateId && !teams.some(team => team.id === last.templateId);
+        if (forgotten) {
+          setSwarm({});
+          setTemplateId(null);
+        } else if (!swarm) setTemplateId(current => current ?? (teamDraft ? null : teams[0]?.id ?? null));
       })
       .catch((cause) => {
         if (alive) setTemplateError(missionError(t, cause));
@@ -890,9 +915,7 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
   const teamModels = useMemo(() => {
     const groups = new Map<string, Role[]>();
     for (const entry of templateRoles) {
-      const roles = groups.get(entry.primary_binding_id) ?? [];
-      roles.push(entry.role);
-      groups.set(entry.primary_binding_id, roles);
+      for (const id of roleMembers(entry)) groups.set(id, [...(groups.get(id) ?? []), entry.role]);
     }
     return [...groups];
   }, [templateRoles]);
@@ -1002,7 +1025,14 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
   const focusAssignment = useRef<FocusAssignment | null>(null);
   const pendingRepair = useRef<FailedSession | null>(null);
   const [roleHint, setRoleHint] = useState<{ message: string; loading: boolean } | null>(null);
-  const focusTeamIssue = () => focusTeamInput(quickSetup.current);
+  // The card that failed appears after this render: move there from the footer only then.
+  const [swarmFailed, setSwarmFailed] = useState(0);
+  useEffect(() => { if (swarmFailed) focusSwarm(quickSetup.current); }, [swarmFailed]);
+  const reportSwarm = (state: SwarmState) => {
+    setSwarmState(state);
+    setRolesReady(!state.hint);
+  };
+  const focusTeamIssue = () => swarm ? focusSwarm(quickSetup.current) : focusTeamInput(quickSetup.current);
   const focusFirstTeam = useRef(false);
   const focusTeamEditor = useRef(false);
   const focusEffortBinding = useRef<string | null>(null);
@@ -1091,7 +1121,13 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
     else if (teamDraft || id !== selectedTemplate?.id) clearModelError();
     setEditorOpen(false);
     setTeamDraft(undefined);
+    setSwarm(null);
     setTemplateId(id);
+  };
+  const chooseSwarm = () => {
+    selectSavedTeam(null);
+    setSwarm({});
+    clearModelError();
   };
   const applySavedTeam = (id: string) => {
     // Keep a pointer only. Restoring role edits still requires a matching team revision.
@@ -1140,6 +1176,7 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
     setTeamEdits(previous => previous.filter(item => item.templateId !== templateId && item.templateId !== template.id));
     setEditorOpen(false);
     setTeamDraft(undefined);
+    setSwarm(null);
     setConfiguredBindings(null);
     setTeamList((list) => {
       const current = list?.clientVersion === clientVersion ? list.teams : [];
@@ -1317,19 +1354,26 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
         return;
       }
       if (prepare && !assigned) {
-        quickSetup.current?.focus();
+        if (swarm) setSwarmFailed(count => count + 1);
+        else quickSetup.current?.focus();
         return;
       }
       // Resolving an explicit choice to the same ID must not change the saved retry policy.
       const unchanged = selectedTemplate && assigned && templateRoles.length === assigned.length &&
         templateRoles.every(entry => assigned.some(next => next.role === entry.role &&
           next.primary_binding_id === entry.primary_binding_id));
-      const team = assigned && !unchanged ? {
+      // The role editor shows one connection per role. A role left as it was keeps the CLIs that share its work.
+      const crew = assigned?.map(entry => {
+        const pool = templateRoles.find(before => before.role === entry.role &&
+          before.primary_binding_id === entry.primary_binding_id)?.pool_binding_ids;
+        return pool ? { ...entry, pool_binding_ids: pool } : entry;
+      });
+      const team = assigned && crew && !unchanged ? {
         id: null,
-        role_bindings: assigned,
+        role_bindings: crew,
         policy: {
           ...(selectedTemplate?.policy ?? missionPolicy()),
-          allowed_binding_ids: [...new Set(assigned.map(entry => entry.primary_binding_id))],
+          allowed_binding_ids: [...new Set(crew.flatMap(roleMembers))],
           allowed_roles: assigned.map(entry => entry.role),
         },
       } : selectedTemplate;
@@ -1407,7 +1451,7 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
           requireReview,
         ),
         role_bindings: missionRoleBindings(team.role_bindings, requireReview).map(entry =>
-          !useBackups && entry.fallback_binding_ids.length ? { ...entry, fallback_binding_ids: [] } : entry),
+          !useBackups && !swarm && entry.fallback_binding_ids.length ? { ...entry, fallback_binding_ids: [] } : entry),
         // 후속 작업일 때만 싣는다 — 구 데몬의 MissionCreateParams는 deny_unknown_fields라
         // `follow_up_of: null`만 보내도 모든 생성을 거절한다.
         ...(followUpBase ? { follow_up_of: followUpBase.missionId } : {}),
@@ -1427,7 +1471,8 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
       // Do not upload the goal, create a mission or consume an attempt on a rejected session.
       // A replay must keep using its receipt even if the provider is now offline.
       if (!replay) {
-        const targets = sessionTargets(options.role_bindings, [
+        const targets = sessionTargets(options.role_bindings.flatMap(entry =>
+          roleMembers(entry).map(id => ({ ...entry, primary_binding_id: id }))), [
           ...preparedBindings.values(), ...(configuredBindings ?? []),
         ]);
         for (const [index, target] of targets.entries()) {
@@ -1488,9 +1533,9 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
             return !sameBindingSelection(before, after) ||
               canAssignRole(before, entry.role) !== canAssignRole(after, entry.role);
           };
-          const primaryChanged = differs(entry.primary_binding_id, preparedBindings.get(entry.primary_binding_id));
+          const primaryChanged = roleMembers(entry).some(id => differs(id, preparedBindings.get(id)));
           if (primaryChanged) backupsOnly = false;
-          if (primaryChanged || entry.fallback_binding_ids.some(id => differs(id))) changed.push(entry.role);
+          if (primaryChanged || entry.fallback_binding_ids.some(id => differs(id, preparedBindings.get(id)))) changed.push(entry.role);
         }
         if (changed.length) {
           setConfiguredBindings(bindings);
@@ -1528,6 +1573,8 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
       setPendingCreate(null);
       // create 성공 → start. start 실패는 재시도 가능 상태로 남긴다(05 §3).
       const mission: CreatedMissionDraft = { id: created.mission_id, revision: created.revision, title };
+      if (swarm) rememberCrew({ swarm: { picks: swarmState.picks, lead: swarmState.lead } });
+      else if (!retryTeam) rememberCrew({ templateId: teamDraft ? null : selectedTemplate?.id ?? null });
       // 시작 재시도에서는 이후의 그룹 편집을 덮어쓰지 않고 생성 시점의 결과만 알린다.
       if (activeGroup) {
         const result = groupStore.attach(activeGroup, mission.id);
@@ -1645,7 +1692,8 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
   const quickSetupClient = getMissionClient();
   // 팀이 하나도 없거나 고른 팀의 역할 연결이 모자라면 이 자리에서 바로 팀을 만들게 한다.
   const showQuickSetup =
-    quickSetupClient !== null && templateError === null && templates !== null && (editingRoles || templates.length === 0 || missingRoles.length > 0);
+    quickSetupClient !== null && (!!swarm ||
+      templateError === null && templates !== null && (editingRoles || templates.length === 0 || missingRoles.length > 0));
   const directTeam = showQuickSetup && rolesReady;
   const startPending = createdMission !== null;
   const sessionIssue = validationError && !validationError.field && validationError.session ? validationError : null;
@@ -1743,7 +1791,7 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
         choose={applySharedModel} customize={() => editTeamModels()} /> : null;
   const rejected = sessionIssue?.rejectedEffort;
   const failedId = sessionIssue?.session?.id;
-  const canResetEffort = rejected && !startPending && (showQuickSetup ? rolesReady :
+  const canResetEffort = rejected && !swarm && !startPending && (showQuickSetup ? rolesReady :
     canEditSavedModels && !changedTeam && configuredBindings?.some(binding =>
       binding.id === failedId && binding.model_id === rejected.model && binding.effort === rejected.effort) &&
     rejected.roles.every(role => templateRoles.some(item => item.role === role && item.primary_binding_id === failedId)));
@@ -1770,6 +1818,8 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
   const handleSessionAction = (action: MissionErrorAction, target?: FailedSession, reason?: string | null) => {
     if (target && action === "open_settings") return openSessionSettings(target.id, reason ?? null);
     if (action === "change_model" && !startPending && quickSetupClient) {
+      // Only Codex keeps a sign-in session that a start can reject.
+      if (swarm) return focusSwarm(quickSetup.current, target && "codex");
       if (target) {
         const effort = reason === "codex_effort";
         const repair = effort || reason === "codex_model" || canSwitchSessionModel(reason ?? null) ? target : undefined;
@@ -1837,6 +1887,9 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
   } else if (!submitting) {
     if (directTeam) {
       if (followUp.kind === "loading") submitReason = t("missions.create.submitReason.followUpChecking");
+    } else if (swarm && quickSetupClient) {
+      submitReason = swarmState.hint?.message || t("missions.swarm.loading");
+      if (!swarmState.hint?.loading) focusBlocker = focusTeamIssue;
     } else if (!editingRoles && !templateError && !bindingError && connectedAlternatives?.size) {
       submitReason = alternativeTeam
         ? t("missions.create.teamAvailable", { team: alternativeName })
@@ -1911,7 +1964,9 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
       || (showQuickSetup ? !directTeam : !bindingReady || missingRoles.length > 0));
   const progressLabel = savingTeam ? t("missions.teamPicker.saving") : checkingSession ? checkingSession
     : creating ? t(restarting ? "missions.create.starting" : "missions.create.creating") : null;
-  const submitLabelKey = autoPlan ? "missions.create.startTask" : "missions.create.requestPlan";
+  const crewSize = swarm ? swarmState.picks.length : 0;
+  const submitLabel = crewSize > 1 ? t(autoPlan ? "missions.swarm.start" : "missions.swarm.requestPlan", { count: crewSize })
+    : t(autoPlan ? "missions.create.startTask" : "missions.create.requestPlan");
   const submissionError = validationError && !validationError.field ? validationError : null;
   const followUpRejected = submissionError?.reasonCode === "follow_up_not_accepted"
     || submissionError?.reasonCode === "follow_up_base_mismatch";
@@ -1981,7 +2036,7 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
     focusBlocker = focusRepository;
   }
   const notice = submissionError?.message === t("missions.error.generic")
-    ? { ...submissionError, message: t("missions.create.requestFailed", { action: t(submitLabelKey) }) }
+    ? { ...submissionError, message: t("missions.create.requestFailed", { action: submitLabel }) }
     : submissionError;
   const folderReady = !!repository && !checkingRepository && !repositoryError && !pathErrorId;
   // Keep submission enabled for retries. Only the jump button's completion
@@ -2035,7 +2090,7 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
 
   return (
     <div
-      className="mission-create mission-create-fleet"
+      className={`mission-create mission-create-fleet${swarm ? " is-swarm" : ""}`}
       data-testid="mission-create"
       onFocus={event => {
         // 좁은 화면에서는 고정 하단 영역을 피하도록 스크롤 여백을 반영한다.
@@ -2094,7 +2149,7 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
         <h2><MissionIcon name="mission" />{t(props.onBackToFleet && restoredDraft?.origin && hasMissionDraftContent(restoredDraft)
           ? "missions.fleet.resumeTitle" : "missions.create.title")}</h2>
         <button ref={closeButton} type="button" className="icon-button" disabled={submitting} onClick={closeIfIdle} aria-label={t("missions.common.close")}>×</button>
-        {!startPending && <div className="mission-jump" role="group" aria-label={t("missions.create.jump")}>
+        {!startPending && !swarm && <div className="mission-jump" role="group" aria-label={t("missions.create.jump")}>
           {([
             ["mission", t("missions.create.jumpGoal"), goalStatus, !goalProblem, () => goalInput.current?.focus()],
             ["folder", t("missions.create.jumpFolder"), folderLabel, folderReady, focusRepository],
@@ -2314,9 +2369,15 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
               />
             </div>
           ) : null}
+          {["not_a_repository", "no_commits"].includes((repositoryError ?? missingRepository)?.reasonCode ?? "") &&
+            <RepositorySetup key={repositoryPath} path={repositoryPath} disabled={inputsLocked} choose={chooseRepository} onReady={focus => {
+              if (focus) focusRepository();
+              void checkRepository();
+            }} />}
         </div>
 
         <div className="mission-create-field mission-create-team" ref={teamSection} tabIndex={-1}>
+          {swarm ? null : <>
           {compareTeams && templates && !startPending && !bindingError
             ? <SavedTeamChooser mode="select" teams={templates} bindings={configuredBindings}
                 review={reviewChoice} currentId={editingRoles ? undefined : selectedTemplate?.id}
@@ -2371,6 +2432,7 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
                 : savedOptions}
             </select>
           )}
+          </>}
           {bindingErrorIds && connectedAlternatives && connectedAlternatives.size > 1 && (
             <p className="muted" role="status">{t("missions.create.teamAlternative", { label: t("missions.create.teamConnected") })}</p>
           )}
@@ -2559,8 +2621,12 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
           {showQuickSetup && quickSetupClient ? (
             <div ref={quickSetup} tabIndex={-1} role="group" aria-label={t("missions.quickSetup.title")}
               className="mission-create-quick-setup" data-testid="create-quick-setup">
-              {templates?.length === 0 && !directTeam && <p className="muted">{t("missions.start.setup")}</p>}
-              <QuickSetup client={quickSetupClient} compact onTeamCreated={onTeamCreated} onOpenCodeSetup={openSettings}
+              {!swarm && templates?.length === 0 && !directTeam && <p className="muted">{t("missions.start.setup")}</p>}
+              {swarm ? <QuickSetup key="swarm" client={quickSetupClient} compact onOpenSettings={submitting ? undefined : openSettings}
+                renderTeam={found => <SwarmPicker {...found} client={quickSetupClient} draft={swarm} onDraft={draft => { clearModelError(); setSwarm(draft); }}
+                  last={last && "swarm" in last ? last.swarm : null} onState={reportSwarm} requireReview={requireReview} parallel={maxParallel}
+                  disabled={inputsLocked} prepare={prepareRoles} onOpenSettings={openSettings} />} />
+              : <QuickSetup key="team" client={quickSetupClient} compact onTeamCreated={onTeamCreated} onOpenCodeSetup={openSettings}
                 missionTeam={{ template: selectedTemplate, templates: templates ?? [], requireReview, disabled: inputsLocked,
                   changedBindings: changedTeam && !changedTeam.backupsOnly ? configuredBindings ?? undefined : undefined,
                   draft: teamDraft, onDraft: recordTeamDraft, onAssignmentChange: clearModelError,
@@ -2569,16 +2635,22 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
                   prepare: prepareRoles, sessionCheck, focusAssignment, onSessionSettings: openSessionSettings, onReady: setRolesReady, onHint: setRoleHint,
                   failedSession: sessionIssue?.session, onModelSummary: setModelSummary,
                   onSave: startPending ? undefined : saveRoleTeam, saving: savingTeam }}
-                onOpenSettings={submitting ? undefined : openSettings} />
+                onOpenSettings={submitting ? undefined : openSettings} />}
             </div>
           ) : null}
+          {quickSetupClient && !startPending && <button type="button" className="link mission-crew-mode" data-testid="create-crew-mode"
+            disabled={inputsLocked} onClick={() => {
+              if (swarm) selectSavedTeam(templates?.[0]?.id ?? null);
+              else chooseSwarm();
+              teamSection.current?.focus();
+            }}>{t(swarm ? "missions.swarm.useTeam" : "missions.swarm.useSwarm")}</button>}
           {bindingReady && configuredBindings && <MissionFallbacks roles={templateRoles} bindings={configuredBindings}
             custom={!retainModels} enabled={!primaryOnly} disabled={inputsLocked}
             onChange={enabled => {
               if (changedTeam?.backupsOnly) setValidationError(null);
               setPrimaryOnly(!enabled);
             }} />}
-          <details className="mission-create-team-help">
+          {!swarm && <details className="mission-create-team-help">
             <summary>{t("missions.create.teamOptions")}</summary>
             <button type="button" className="link" disabled={submitting} onClick={openSettings}>{t("missions.settings.manage")}</button>
             {teamWithoutIntegrator ? (
@@ -2586,7 +2658,7 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
                 {t("missions.create.noIntegrator")}
               </p>
             ) : null}
-          </details>
+          </details>}
         </div>
 
         <div className="mission-create-policy">
@@ -2661,13 +2733,13 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
                 <input
                   type="number"
                   min={1}
-                  max={4}
+                  max={MAX_PARALLEL}
                   value={emptyCount === "parallel" ? "" : maxParallel}
                   disabled={inputsLocked}
                   data-testid="create-parallel"
                   onChange={(e) => {
                     setEmptyCount(e.target.value === "" ? "parallel" : null);
-                    setMaxParallel(Math.min(4, Math.max(1, Math.trunc(Number(e.target.value)) || 1)));
+                    setMaxParallel(Math.min(MAX_PARALLEL, Math.max(1, Math.trunc(Number(e.target.value)) || 1)));
                   }}
                   onBlur={() => setEmptyCount(null)}
                 />
@@ -3035,7 +3107,7 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
           data-testid={startPending ? "create-retry-start" : "create-submit"}
         >
           {nextInput === "goal" ? goalStatus : nextInput === "folder" ? folderLabel
-            : progressLabel ?? t(startPending ? "missions.create.retryStart" : submitLabelKey)}
+            : progressLabel ?? (startPending ? t("missions.create.retryStart") : submitLabel)}
           {!progressLabel && !startPending && submissionError?.action === "retry" && ` · ${t("missions.error.action.retry")}`}
         </button>
         <button ref={cancelButton} type="button" disabled={submitting} onClick={closeIfIdle}

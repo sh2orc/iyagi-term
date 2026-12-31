@@ -90,7 +90,9 @@ export function RegroupDialog({ plan }: { plan: RegroupPlan }): JSX.Element {
             ))}
           </ul>
           <div className="modal-actions">
-            <button type="button" className="primary" autoFocus onClick={apply}>
+            {/* 미리보기를 연 Enter를 누른 채로 두면 그 반복이 초점을 받은 이 단추를 눌러, 계획을 보기도 전에 다시 묶였다. */}
+            <button type="button" className="primary" autoFocus onClick={apply}
+              onKeyDown={(event) => { if (event.key === "Enter" && event.repeat) event.preventDefault(); }}>
               {t("regroup.apply")}
             </button>
             <button type="button" onClick={closeModal}>

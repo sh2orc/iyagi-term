@@ -378,6 +378,36 @@ test("좁은 창의 AI 작업 목록에서 Esc로 검색어만 지우고 선택�
   await expect(dialog).toHaveCount(0);
 });
 
+test("좁은 창에서 End로 간 마지막 작업이 실제 높이로 바뀐 뒤에도 화면 안에 남는다", async ({ page }) => {
+  await prepare(page);
+  await page.evaluate(async () => {
+    const daemon = window.__mockDaemon!;
+    daemon.reset();
+    await daemon.seedMission({ agents: 1 });
+    const { client } = daemon;
+    const [sample] = (await client.missionList({ archived: false, cursor: null, limit: 1 })).items;
+    const items = Array.from({ length: 60 }, (_, i) => ({
+      ...sample, id: String(i), title: `작업 ${i}`, updated_at: new Date(1750000000000 - i * 60000).toISOString(),
+    }));
+    client.missionList = async () => ({ items, next_cursor: null });
+  });
+  await page.getByTestId("mission-list-button").press("Enter");
+  const list = page.getByTestId("mission-list");
+  await expect(list.locator(".mission-list-row")).toHaveCount(60);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await list.getByTestId("mission-list-search").press("ArrowDown");
+  await page.keyboard.press("End");
+  const last = list.locator(".mission-list-open:focus");
+  await expect(last.locator(".mission-list-title")).toHaveText("작업 59");
+  // 처음 그리는 둘레의 행이 예상 높이에서 실제 높이로 바뀌기 전에 통과하지 않도록 몇 프레임 기다린다.
+  await page.evaluate(() => new Promise<void>(resolve => {
+    let frames = 10;
+    const next = () => --frames ? requestAnimationFrame(next) : resolve();
+    next();
+  }));
+  await expect(last).toBeInViewport({ ratio: 0.99 });
+});
+
 test("네이티브 메뉴에서 AI 작업 목록을 열고 Escape로 닫으면 원래 탭에서 탐색을 이어간다", async ({ page }) => {
   await prepare(page);
   await expect(page.locator(".pane-body[data-phase=live] .xterm-helper-textarea:focus")).toHaveCount(1);
@@ -417,6 +447,13 @@ test("AI 작업 작성 중 목록을 키보드로 닫으면 목록을 연 단추
   await dialog.getByTestId("mission-list-new").press("Enter");
   await expect(goal).toBeFocused();
   await goal.fill("작성 중인 목표");
+
+  // WebKit은 목록을 한 번 연 뒤 낮은 창에서 숨긴 이름표만큼 본문을 늘려, 초점 이동이 앱 전체를 밀어 올렸다.
+  const size = page.viewportSize()!;
+  await page.setViewportSize({ width: 640, height: 400 });
+  await expect(goal).toBeInViewport();
+  expect(await page.locator("#root").evaluate(el => el.scrollHeight - el.clientHeight)).toBe(0);
+  await page.setViewportSize(size);
 
   await trigger.press("Enter");
   await expect(search).toBeFocused();

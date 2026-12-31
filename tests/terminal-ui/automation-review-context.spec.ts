@@ -348,6 +348,8 @@ test("같은 터미널의 AI 지시를 키보드로 구별하고 Enter 전송 �
   const tab = browserName === "webkit" ? "Alt+Tab" : "Tab";
   await expect(jump).toContainText("2건");
   await expect(header).toBeInViewport({ ratio: 1 });
+  // 문서가 화면보다 길면 초점 이동이 앱 전체를 밀어 올려 머리글이 사라지고, 휠로도 되돌릴 수 없다.
+  expect(await page.evaluate(() => document.documentElement.scrollHeight)).toBe(400);
   const ratios = await first.evaluate(row => {
     const luminance = (rgb: string) => {
       const [r, g, b] = rgb.match(/\d+/g)!.map(channel => {

@@ -175,3 +175,59 @@ it("버전 이름을 편집할 때 기존 게시·승인 시각을 다시 계산
   expect(list.textContent).not.toBe(korean);
   expect(format).toHaveBeenCalledWith("en");
 });
+
+it.each([["null", null], ["undefined", undefined], ["{}", {}]])("초안 저장에 빈 응답(%s)이 오면 저장으로 보지 않아 작성 폼과 편집 중인 초안을 지우지 않고, 다시 저장할 수 있다", async (_name, reply) => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const host = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(host);
+  onTestFinished(() => {
+    act(() => root.unmount());
+    host.remove();
+    vi.unstubAllGlobals();
+  });
+  const book: AutomationVersions = {
+    rule_id: null, revision: "1", current: null, draft: null, stage: null, rollback_from: null,
+    stale: false, history: [], active_version: null, rollout: null, candidate_policy: null, metrics: [],
+  };
+  const replies = [reply, { ...book, revision: "2", draft: spec, stage: "draft" }];
+  const automationVersions = vi.fn(async ({ action }: { action: string }) => action === "save" ? replies.shift() : book);
+  const client = { automationVersions, automationAiGet: async () => ({ config: null, endpoints: [] }) } as unknown as AutomationPageClient;
+  const incoming = { id: null, spec, onSaved: vi.fn() };
+  await act(async () => root.render(<VersionPanel client={client} rules={[]} incoming={incoming} labelFor={id => id} />));
+  const save = () => Array.from(host.querySelectorAll("button")).find(b => b.textContent === t("automation.ver.save"))!;
+  await act(async () => save().click());
+  expect(host.querySelector('[role="alert"]')?.textContent).toBe(t("automation.ver.requestError"));
+  // 작성 폼을 비우는 onSaved는 저장이 확인된 뒤에만 부른다.
+  expect(incoming.onSaved).not.toHaveBeenCalled();
+  expect(host.querySelector<HTMLInputElement>("fieldset input")?.value).toBe(spec.name);
+  expect(host.querySelector("textarea")?.value).toBe(spec.writer!.goal);
+  expect(save().disabled).toBe(false);
+  await act(async () => save().click());
+  expect(host.querySelector('[role="alert"]')).toBeNull();
+  expect(incoming.onSaved).toHaveBeenCalledTimes(1);
+  expect(automationVersions.mock.calls.filter(([request]) => request.action === "save")).toHaveLength(2);
+});
+
+it("버전 조회에 기록 없는 빈 응답이 와도 화면을 무너뜨리지 않고, 다시 조회하면 가져온 초안을 복구한다", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const host = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(host);
+  onTestFinished(() => {
+    act(() => root.unmount());
+    host.remove();
+    vi.unstubAllGlobals();
+  });
+  const client = {
+    automationVersions: vi.fn().mockResolvedValueOnce({})
+      .mockResolvedValueOnce({ current: null, draft: null, history: [], metrics: [] }),
+    automationAiGet: async () => ({ config: null, endpoints: [] }),
+  } as unknown as AutomationPageClient;
+  const incoming = { id: null, spec, onSaved: vi.fn() };
+  await act(async () => root.render(<VersionPanel client={client} rules={[]} incoming={incoming} labelFor={id => id} />));
+  expect(host.querySelector('[role="alert"]')?.textContent).toBe(t("automation.ver.loadError"));
+  const retry = Array.from(host.querySelectorAll("button")).find(b => b.textContent === t("automation.ver.reload"))!;
+  await act(async () => retry.click());
+  expect(host.querySelector('[role="alert"]')).toBeNull();
+  expect(host.querySelector("textarea")?.value).toBe(spec.writer!.goal);
+  expect(incoming.onSaved).not.toHaveBeenCalled();
+});

@@ -106,7 +106,7 @@ export function useModalFocusReturn(modal: ModalState | null) {
         origin.current.preserveOpener ||= modal.kind === "about" || modal.kind === "shortcut-help" || modal.kind === "palette" ||
           modal.kind === "memory-diagnostics" || modal.kind === "mission-list" || modal.kind === "quit" ||
           modal.kind === "search" || modal.kind === "agent-sessions" || modal.kind === "move-pane" ||
-          modal.kind === "merge-tab" || modal.kind === "regroup" || modal.kind === "terminal-overview" || modal.kind === "ai-office";
+          modal.kind === "merge-tab" || modal.kind === "regroup" || modal.kind === "terminal-overview";
       }
       return;
     }

@@ -103,6 +103,20 @@ pub fn rate_limit_runs(
         .collect()
 }
 
+/// Runs that may hold a seat, over the missions the scheduler loads. The caller
+/// applies `Run::holds_execution_slot`.
+pub fn seat_runs(
+    conn: &Connection,
+) -> MissionStoreResult<Vec<term_contracts::mission::types::Run>> {
+    let mut statement = conn.prepare_cached(
+        "SELECT r.document_json FROM orch_missions m JOIN orch_runs r ON r.mission_id = m.id
+         WHERE m.archived_at IS NULL AND r.state NOT IN ('succeeded', 'failed', 'cancelled')",
+    )?;
+    let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+    rows.map(|row| serde_json::from_str(&row?).map_err(|e| corrupt("seat run", e)))
+        .collect()
+}
+
 /// Materialize the current projection of one mission as entity values, with
 /// the read transaction's watermark (revision = event_seq).
 pub fn materialize(
@@ -341,17 +355,35 @@ pub fn list_missions(
     Ok((missions, next))
 }
 
+/// One `mission.progress` row with the live runs that produce no output: a
+/// prepared run is already starting, and a cancelled task keeps its run until
+/// the process stops.
+#[derive(Debug, serde::Serialize)]
+pub struct MissionProgressRow {
+    #[serde(flatten)]
+    progress: term_contracts::mission::rpc::MissionProgress,
+    starting: u32,
+    stopping: u32,
+    /// Tasks that start on their own when their turn comes: queued for a slot or
+    /// after another task. Automatic retries are in `automatic_wait`.
+    waiting: u32,
+    /// `{kind, task}` of the request to answer first; `task` is null unless it
+    /// concerns exactly one. Absent when nothing waits for an answer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    awaiting_request: Option<serde_json::Value>,
+}
+
 /// Read all visible cards in one statement. No runs, logs or artifacts are materialized.
 pub fn mission_progress(
     conn: &Connection,
     ids: &[Id],
-) -> MissionStoreResult<Vec<term_contracts::mission::rpc::MissionProgress>> {
+) -> MissionStoreResult<Vec<MissionProgressRow>> {
     let ids = serde_json::to_string(ids).map_err(|e| corrupt("progress ids", e))?;
     // A run can hold a slot while awaiting approval. Match only its current
     // requests, once per task, even when several approvals are outstanding.
     let mut query = conn.prepare_cached(
         "WITH activity AS (
-           SELECT t.id, t.mission_id, t.ordinal, CASE
+           SELECT t.id, t.mission_id, t.ordinal, json_extract(e.document_json, '$.ended_at') AS ended_at, CASE
              WHEN r.state IN ('prepared', 'starting', 'stopping') THEN r.state
              WHEN t.state = 'awaiting_input' OR r.state = 'awaiting_input' THEN 'awaiting_input'
              WHEN r.state = 'running' AND EXISTS (
@@ -362,9 +394,13 @@ pub fn mission_progress(
                    AND json_extract(d.document_json, '$.requesting_run_id') = r.id
                    AND t.id IN (SELECT value FROM json_each(d.document_json, '$.affected_task_ids'))
              ) THEN 'awaiting_input'
+             WHEN r.state = 'running' AND e.state = 'exited'
+                  AND json_extract(e.document_json, '$.ended_at') IS NOT NULL THEN 'finalizing'
              ELSE COALESCE(r.state, t.state) END AS state
            FROM orch_tasks t LEFT JOIN orch_runs r ON r.mission_id = t.mission_id
              AND r.task_id = t.id AND r.id = json_extract(t.document_json, '$.active_run_id')
+           LEFT JOIN orch_execs e ON e.id = json_extract(r.document_json, '$.exec_id')
+             AND e.run_id = r.id AND e.mission_id = r.mission_id
            WHERE t.mission_id IN (SELECT value FROM json_each(?1))
              AND t.state IN ('running', 'awaiting_input')
          )
@@ -378,7 +414,7 @@ pub fn mission_progress(
                 COUNT(*) FILTER (WHERE t.state = 'blocked'
                   AND json_extract(t.document_json, '$.active_run_id') IS NULL
                   AND json_extract(t.document_json, '$.blocked_code') IN
-                      ('provider_rate_limited', 'transient_retry', 'plan_format_repair')),
+                      ('provider_rate_limited', 'transient_retry', 'cli_exit_retry', 'plan_format_repair')),
                 GROUP_CONCAT(DISTINCT json_extract(t.document_json, '$.binding_id'))
                     FILTER (WHERE live.state = 'running'),
                 MAX(json_extract(t.document_json, '$.repair_cycle')) FILTER (
@@ -395,7 +431,36 @@ pub fn mission_progress(
                         AND json_extract(d.document_json, '$.state') = 'open'
                         AND json_extract(d.document_json, '$.kind') = 'plan'
                         AND t.id IN (SELECT value FROM json_each(d.document_json, '$.affected_task_ids')))),
-                COUNT(*) FILTER (WHERE live.state = 'awaiting_input')
+                COUNT(*) FILTER (WHERE live.state = 'awaiting_input'),
+                COUNT(*) FILTER (WHERE live.state = 'finalizing'),
+                MIN(live.ended_at) FILTER (WHERE live.state = 'finalizing'),
+                (SELECT COUNT(*) FROM orch_runs r
+                 WHERE r.mission_id = m.id AND r.state IN ('prepared', 'starting')),
+                (SELECT COUNT(*) FROM orch_runs r
+                 WHERE r.mission_id = m.id AND r.state = 'stopping'),
+                -- Same order as the inspector: blocking first, then oldest. A run's
+                -- question counts only while a task it concerns can still take the answer.
+                (SELECT json_object('kind', json_extract(d.document_json, '$.kind'), 'task',
+                   (SELECT substr(json_extract(task.document_json, '$.title'), 1, 160)
+                    FROM orch_tasks task
+                    WHERE json_array_length(d.document_json, '$.affected_task_ids') = 1
+                      AND task.id = json_extract(d.document_json, '$.affected_task_ids[0]')))
+                 FROM orch_entities d
+                 WHERE json_extract(m.document_json, '$.open_decision_count') > 0
+                   AND d.mission_id = m.id AND d.kind = 'decision'
+                   AND json_extract(d.document_json, '$.state') = 'open'
+                   AND (json_extract(d.document_json, '$.kind') NOT IN ('approval', 'product')
+                        OR json_extract(d.document_json, '$.requesting_run_id') IS NULL
+                        OR EXISTS (SELECT 1 FROM orch_tasks task
+                          WHERE task.state IN ('running', 'awaiting_input') AND task.id IN
+                            (SELECT value FROM json_each(d.document_json, '$.affected_task_ids'))))
+                 ORDER BY json_extract(d.document_json, '$.blocking') DESC,
+                          json_extract(d.document_json, '$.created_at'), d.id
+                 LIMIT 1),
+                COUNT(*) FILTER (WHERE t.state IN ('planned', 'ready')
+                  OR (t.state = 'blocked'
+                    AND json_extract(t.document_json, '$.active_run_id') IS NULL
+                    AND json_extract(t.document_json, '$.blocked_code') = 'awaiting_dependency'))
          FROM orch_missions m LEFT JOIN orch_tasks t
            ON t.mission_id = m.id AND t.state NOT IN ('cancelled', 'superseded')
          LEFT JOIN activity live ON live.id = t.id
@@ -406,13 +471,15 @@ pub fn mission_progress(
         // A Lead finishes producing the proposal before the user applies it.
         // An earlier proposal that was revised must not discount its successor.
         let pending: u32 = row.get(9)?;
-        Ok(term_contracts::mission::rpc::MissionProgress {
+        let progress = term_contracts::mission::rpc::MissionProgress {
             mission_id: row.get(0)?,
             revision: row.get(1)?,
             total: row.get(2)?,
             done: row.get::<_, u32>(3)? - pending,
             running: row.get(4)?,
             awaiting_input: row.get(10)?,
+            finalizing: row.get(11)?,
+            finalizing_since: row.get(12)?,
             current_task: row.get(5)?,
             automatic_wait: row.get(6)?,
             running_binding_ids: row
@@ -421,6 +488,15 @@ pub fn mission_progress(
                 .unwrap_or_default(),
             repair_cycle: row.get(8)?,
             repair_pending: pending > 0,
+        };
+        Ok(MissionProgressRow {
+            progress,
+            starting: row.get(13)?,
+            stopping: row.get(14)?,
+            waiting: row.get(16)?,
+            awaiting_request: row
+                .get::<_, Option<String>>(15)?
+                .and_then(|request| serde_json::from_str(&request).ok()),
         })
     })?;
     Ok(rows.collect::<Result<Vec<_>, _>>()?)

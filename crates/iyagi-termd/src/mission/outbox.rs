@@ -3,11 +3,9 @@
 //! and external effects. Never claims exactly-once to providers — the
 //! contract is no-duplicate-local-intent and no-auto-resend-on-unknown.
 
-use sha2::{Digest, Sha256};
 use term_contracts::mission::types::{
-    Entity, Id, Mission, MissionEventType, Run, RunDispatchState, RunState,
+    Entity, Run, RunDispatchState, RunState, Workspace, WorkspaceState,
 };
-use term_storage::mission::types::{ApplyMissionTransition, ApplyMode};
 
 use super::service::MissionService;
 
@@ -16,16 +14,21 @@ use super::service::MissionService;
 /// so cancelling a task and then its mission cannot enqueue two interrupts.
 pub(super) fn prepare_cancel(
     run: &Run,
+    workspaces: &[Workspace],
     now: &str,
-) -> (Run, Option<term_storage::mission::types::OutboxIntent>) {
+) -> (
+    Run,
+    Option<Entity>,
+    Option<term_storage::mission::types::OutboxIntent>,
+) {
     let mut next = run.clone();
     if !run.holds_execution_slot() {
-        return (next, None);
+        return (next, None, None);
     }
     if run.state == RunState::Prepared && run.dispatch_state == RunDispatchState::Unsent {
         next.state = RunState::Cancelled;
         next.ended_at = Some(now.into());
-        return (next, None);
+        return (next, release_unsent_workspace(run, workspaces), None);
     }
     if !matches!(run.state, RunState::Unknown | RunState::Interrupted) {
         next.state = RunState::Stopping;
@@ -40,7 +43,22 @@ pub(super) fn prepare_cancel(
         payload: serde_json::json!({ "run_id": run.id }),
         created_at: now.into(),
     };
-    (next, Some(intent))
+    (next, None, Some(intent))
+}
+
+/// Nothing was launched for an unsent run, so its workspace lease ends without
+/// exit evidence. Otherwise cleanup reports the workspace busy forever and the
+/// cancelled task can never be retried (04 §2, §8).
+pub(super) fn release_unsent_workspace(run: &Run, workspaces: &[Workspace]) -> Option<Entity> {
+    let mut workspace = workspaces
+        .iter()
+        .find(|w| {
+            Some(&w.id) == run.workspace_id.as_ref() && w.writer_run_id.as_ref() == Some(&run.id)
+        })?
+        .clone();
+    workspace.writer_run_id = None;
+    workspace.state = WorkspaceState::Retained;
+    Some(Entity::Workspace(Box::new(workspace)))
 }
 
 /// Recovery decision for one pending outbox row (cases.json R01–R05).
@@ -92,7 +110,12 @@ impl MissionService {
                     .mission_list(cursor, 50, archived)
                     .map_err(Self::store_error)?;
                 for listed in missions {
-                    let snapshot = super::workflow::load_entities(&self.storage, &listed.id)?;
+                    let mut snapshot = super::workflow::load_entities(&self.storage, &listed.id)?;
+                    // Replay only daemon-journaled, confirmed exits before the
+                    // generic unknown-outcome path quarantines their leases.
+                    if !archived && self.restore_pending_patches(&snapshot)? {
+                        snapshot = super::workflow::load_entities(&self.storage, &listed.id)?;
+                    }
                     let full = self
                         .storage
                         .mission_snapshot(&listed.id)
@@ -102,6 +125,9 @@ impl MissionService {
                     let mut upserts = Vec::new();
                     let mut updates = Vec::new();
                     for original in snapshot.runs.iter().filter(|r| r.holds_execution_slot()) {
+                        if self.saves.retained(&original.id) {
+                            continue;
+                        }
                         // A user's authorization belongs to this exact unsent run
                         // and survives another crash before its dispatch claim.
                         let authorized = snapshot.decisions.iter().any(|d| {
@@ -302,53 +328,6 @@ impl MissionService {
             }
         }
         Ok(report)
-    }
-
-    /// Cancellation propagation (02 §2 stopping): live runs get a cancel
-    /// outbox intent; unknown runs keep stopping until inspect resolves.
-    pub fn cancel_live_runs(
-        &self,
-        mission: &Mission,
-        live_runs: &[Run],
-    ) -> Result<usize, term_contracts::mission::error::MissionRpcError> {
-        if live_runs.is_empty() {
-            return Ok(0);
-        }
-        let mut next_mission = mission.clone();
-        next_mission.revision = term_contracts::ids::U64String::new(mission.revision.get() + 1)
-            .expect("fits SQLite bound");
-        next_mission.updated_at = term_storage::time::now_iso8601();
-        let mut upserts = vec![Entity::Mission(Box::new(next_mission))];
-        let mut outbox = Vec::new();
-        for run in live_runs {
-            let (run, intent) = prepare_cancel(run, &term_storage::time::now_iso8601());
-            upserts.push(Entity::Run(Box::new(run)));
-            outbox.extend(intent);
-        }
-        let transition = ApplyMissionTransition {
-            request_id: Id::generate(),
-            method: "engine.cancel_runs".into(),
-            fingerprint: format!(
-                "{:x}",
-                Sha256::digest(format!("{}:cancel", mission.id).as_bytes())
-            ),
-            mission_id: mission.id.clone(),
-            mode: ApplyMode::Mutate {
-                expected_revision: mission.revision.get(),
-            },
-            transaction_id: Id::generate(),
-            event_type: MissionEventType::Changed,
-            upserts,
-            deletes: Vec::new(),
-            changes_ref: None,
-            outbox,
-            outbox_updates: Vec::new(),
-            adopt_staged_artifacts: Vec::new(),
-            created_at: term_storage::time::now_iso8601(),
-        };
-        self.apply_timed_transition(transition)
-            .map_err(super::service::MissionService::store_error)?;
-        Ok(live_runs.len())
     }
 }
 

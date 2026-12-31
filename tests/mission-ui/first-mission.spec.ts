@@ -1,4 +1,6 @@
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { chromium, expect, type Page, test } from "@playwright/test";
 import { harnessMissions, keepCreateExtrasOpen, prepare } from "./helpers";
 
@@ -87,7 +89,7 @@ test("팀이 없는 첫 실행에서 작성 화면의 빠른 설정으로 팀을
   const submit = form.getByTestId("create-submit");
   await goal.fill("첫 작업으로 검색 결과를 정렬해 주세요.");
   await expect(form.getByTestId("auto-cli-team")).toContainText("Codex");
-  await expect(form.getByTestId("auto-cli-team")).toContainText("Claude Code");
+  await expect(form.getByTestId("auto-cli-team")).not.toContainText("Claude Code");
   await expect(submit).toBeEnabled();
   const location = form.getByTestId("create-location");
   if (!await location.evaluate(el => (el as HTMLDetailsElement).open)) await location.locator("summary").press("Enter");
@@ -151,7 +153,7 @@ test("뒤로 가기와 새로고침 후 입력을 복원하고 생성한 작업�
   await field("plan-auto").check();
   await page.getByTestId("edit-cli-team").press("Enter");
   await expect(page.getByTestId("assign-lead").locator("option:checked")).toContainText("Codex");
-  await expect(page.getByTestId("assign-builder").locator("option:checked")).toContainText("Claude Code");
+  await expect(page.getByTestId("assign-builder").locator("option:checked")).toContainText("Codex");
   await expect(field("submit")).toBeEnabled();
   await field("submit").press("Enter");
   await expect(page.getByTestId("mission-page")).toBeVisible();
@@ -210,10 +212,10 @@ async function openBlankMission(page: Page) {
   await expect(page.getByTestId("create-goal")).toHaveValue("");
 }
 
-test("새로고침 중 복제한 탭은 원본 초안을 복원하지 않는다", async ({ baseURL }, testInfo) => {
+test("새로고침 중 복제한 탭은 원본 초안을 복원하지 않는다", async ({ baseURL }) => {
   // window.open과 달리 실제 탭 복제는 방문 기록과 sessionStorage를 함께 복사한다.
-  const ext = testInfo.outputPath("duplicate");
-  mkdirSync(ext, { recursive: true });
+  // 시험 결과 폴더 이름에는 한글이 들어간다. 언어 설정이 없는 Linux에서는 Chromium이 그 경로를 읽지 못한다.
+  const ext = mkdtempSync(join(tmpdir(), "duplicate-tab-"));
   writeFileSync(ext + "/manifest.json", JSON.stringify({
     manifest_version: 3, name: "Duplicate tab", version: "1", background: { service_worker: "worker.js" },
   }));
@@ -254,6 +256,7 @@ test("새로고침 중 복제한 탭은 원본 초안을 복원하지 않는다"
     await expect(page.getByTestId("create-goal")).toHaveValue("원본 목표");
   } finally {
     await context.close();
+    rmSync(ext, { recursive: true, force: true });
   }
 });
 

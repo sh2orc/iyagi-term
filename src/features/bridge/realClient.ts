@@ -61,6 +61,8 @@ import type { AutomationCommitRequest } from "../../generated/AutomationCommitRe
 import type { AutomationCommitResult } from "../../generated/AutomationCommitResult";
 import type { AutomationContextResult } from "../../generated/AutomationContextResult";
 import type { AutomationProviderReport } from "../../generated/AutomationProviderReport";
+import type { TerminalLinkList } from "../../generated/TerminalLinkList";
+import type { TerminalLinkRequest } from "../../generated/TerminalLinkRequest";
 import type { TerminalProjectRequest } from "../../generated/TerminalProjectRequest";
 import type { TerminalProjectResult } from "../../generated/TerminalProjectResult";
 import type { PaletteRequest } from "../../generated/PaletteRequest";
@@ -125,7 +127,7 @@ import type { MissionEventsResult } from "../../generated/MissionEventsResult";
 import type { MissionFindingResolveParams } from "../../generated/MissionFindingResolveParams";
 import type { MissionListParams } from "../../generated/MissionListParams";
 import type { MissionListResult } from "../../generated/MissionListResult";
-import type { MissionProgress } from "../daemon/client";
+import type { MissionProgress, RunSaveStatus } from "../daemon/client";
 import type { MissionMessageParams } from "../../generated/MissionMessageParams";
 import type { MissionPlanApplyParams } from "../../generated/MissionPlanApplyParams";
 import type { MissionPolicyUpdateParams } from "../../generated/MissionPolicyUpdateParams";
@@ -894,6 +896,10 @@ export class RealDaemonClient implements DaemonClient {
     return this.rpc("terminal.palette", request, {}, request.action === "search");
   }
 
+  async terminalLink(request: TerminalLinkRequest): Promise<TerminalLinkList> {
+    return this.rpc("terminal.link", request, {}, request.action === "list");
+  }
+
   async automationFields(request: AutomationFieldRequest): Promise<AutomationFieldReport> {
     return this.rpc("automation.fields", request, {}, request.action === "preview");
   }
@@ -1039,7 +1045,27 @@ export class RealDaemonClient implements DaemonClient {
   }
 
   async missionList(params: MissionListParams): Promise<MissionListResult> {
-    return this.rpc<MissionListResult>("mission.list", params);
+    return this.missionPage<MissionListResult>("mission.list", params, "items");
+  }
+
+  /**
+   * 한 프레임보다 큰 기록은 데몬이 JSON 글을 조각(`part`)으로 나눠 보낸다. 모두 이어 그 기록 하나가 든 보통 쪽으로 돌려준다.
+   * 읽는 동안 기록이 바뀌면 데몬이 처음(`offset` 0)부터 다시 보낸다.
+   */
+  private async missionPage<T>(
+    method: string, params: MissionListParams | MissionSnapshotParams, records: "items" | "entities",
+  ): Promise<T> {
+    type Part = { part?: string; offset?: number; part_cursor?: string; snapshot_id?: string };
+    let page = await this.rpc<T & Part>(method, params);
+    if (page.part === undefined) return page;
+    let text = page.part;
+    while (page.part_cursor) {
+      page = await this.rpc<T & Part>(method, {
+        ...params, cursor: page.part_cursor, ...(page.snapshot_id && { snapshot_id: page.snapshot_id }),
+      });
+      text = page.offset ? text + page.part : page.part!;
+    }
+    return { ...page, [records]: [JSON.parse(text)] };
   }
 
   async missionProgress(params: { mission_ids: string[] }): Promise<{ items: MissionProgress[] }> {
@@ -1047,7 +1073,7 @@ export class RealDaemonClient implements DaemonClient {
   }
 
   async missionSnapshot(params: MissionSnapshotParams): Promise<SnapshotPage> {
-    return this.rpc<SnapshotPage>("mission.snapshot", params);
+    return this.missionPage<SnapshotPage>("mission.snapshot", params, "entities");
   }
 
   async missionEvents(params: MissionEventsParams): Promise<MissionEventsResult> {
@@ -1092,6 +1118,14 @@ export class RealDaemonClient implements DaemonClient {
 
   async missionActivity(params: MissionActivityParams): Promise<MissionActivityResult> {
     return this.rpc<MissionActivityResult>("mission.activity", params);
+  }
+
+  async missionRunSaveStatus(params: { mission_id: string; run_id: string }): Promise<RunSaveStatus> {
+    return this.rpc<RunSaveStatus>("mission.run.save_status", params);
+  }
+
+  async missionRunRetrySave(params: { mission_id: string; run_id: string; ticket: string }): Promise<RunSaveStatus> {
+    return this.rpc<RunSaveStatus>("mission.run.retry_save", params);
   }
 
   async missionRunAttestExited(params: MissionRunAttestExitedParams): Promise<MutationResult> {

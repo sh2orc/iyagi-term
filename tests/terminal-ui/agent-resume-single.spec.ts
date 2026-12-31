@@ -115,14 +115,27 @@ async function twoEndedPanes(page: Page): Promise<[string, string]> {
   })`);
 }
 
+/** 첫째를 시작한 뒤 메모리를 부족 상태로 만들어, 느린 컴퓨터에서도 둘째가 줄에서 기다리게 한다. */
+async function startFirstAndHoldSecond(page: Page, first: string, second: string) {
+  const resume = (leafId: string) => page.locator(`[data-leaf-id="${leafId}"]`).getByRole("button", { name: "이어서 열기", exact: true });
+  await resume(first).click();
+  await expect.poll(() => panePhases(page), { timeout: 10_000 }).toBe("live,exited");
+  await page.evaluate(() => {
+    const client = window.__mockDaemon!.client as unknown as { nextHostSample(): object; emitResourceSnapshot(): void };
+    const next = client.nextHostSample.bind(client);
+    client.nextHostSample = () => ({ ...next(), pressure: "CRITICAL" });
+    client.emitResourceSnapshot();
+  });
+  await expect.poll(() => page.evaluate(`import("/src/store/workbenchStore.ts").then((m) => m.useWorkbenchStore.getState().host?.pressure)`)).toBe("CRITICAL");
+  await resume(second).click();
+  await expect(page.locator(`[data-leaf-id="${second}"] .pane-overlay-waiting`)).toBeVisible();
+}
+
 test("대기 중 자리가 바뀌어 버려지면 '이어서 열기'를 다시 누르라고 알린다", async ({ page }) => {
   const [first, second] = await twoEndedPanes(page);
   const pane = (leafId: string) => page.locator(`[data-leaf-id="${leafId}"]`);
 
-  // 첫째는 바로 시작하고, 둘째는 시작 간격 때문에 줄에서 차례를 기다린다.
-  await pane(first).getByRole("button", { name: "이어서 열기", exact: true }).click();
-  await pane(second).getByRole("button", { name: "이어서 열기", exact: true }).click();
-  await expect(pane(second).locator(".pane-overlay-waiting")).toBeVisible();
+  await startFirstAndHoldSecond(page, first, second);
 
   // 기다리는 사이 자동 복구가 이 자리를 새 view로 바꿨다 — 항목은 시작하지 않고 버려진다.
   await page.evaluate(`import("/src/store/workbenchStore.ts").then((m) => {
@@ -149,9 +162,7 @@ test("대기 중 창을 직접 닫으면 알리지 않는다", async ({ page }) 
   const [first, second] = await twoEndedPanes(page);
   const pane = (leafId: string) => page.locator(`[data-leaf-id="${leafId}"]`);
 
-  await pane(first).getByRole("button", { name: "이어서 열기", exact: true }).click();
-  await pane(second).getByRole("button", { name: "이어서 열기", exact: true }).click();
-  await expect(pane(second).locator(".pane-overlay-waiting")).toBeVisible();
+  await startFirstAndHoldSecond(page, first, second);
 
   // 사용자가 직접 고른 일이다 — 버려진 이어서 열기에 다시 누르라는 안내를 띄우지 않는다.
   await pane(second).getByRole("button", { name: "닫기", exact: true }).click();

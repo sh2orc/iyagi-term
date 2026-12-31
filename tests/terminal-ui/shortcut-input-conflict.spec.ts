@@ -7,6 +7,7 @@ test("⌘Enter로 미션 메시지를 전송하면 도움말에 표시된 새 �
     Object.defineProperty(navigator, "userAgent", { value: "Mozilla/5.0 (Macintosh)" });
   });
   await prepare(page);
+  await expect(page.locator('.pane-body[data-phase="live"]')).toBeVisible();
   await page.addLocatorHandler(page.getByRole("dialog").filter({ hasText: "시작 터미널 선택" }),
     async shell => { await shell.getByRole("button", { name: "취소" }).click(); }, { times: 1 });
   await page.getByTestId("new-tab-button").click({ trial: true });

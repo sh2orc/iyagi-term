@@ -8,12 +8,20 @@ import { waitingForQuota } from "./executionKind";
 
 function dispatchAfter(task: Task, language: string) {
   const time = waitTime(task);
+  if (time !== null && task.blocked_code === "cli_exit_retry") {
+    const date = new Date(time);
+    if (date.toDateString() === new Date().toDateString()) {
+      return date.toLocaleTimeString(language, { hour: "numeric", minute: "2-digit", second: "2-digit" });
+    }
+  }
   // 알림·자동 입력의 끝 시각과 같은 표기(오늘이면 시각만, 다른 날은 "Dec 12"처럼) — "12/11/2026, 8:17:43 AM"은 월·일이 모호했다.
   return time === null ? null : endTimeText(time, Date.now(), language);
 }
 
-export function automaticWaitText(task: Task, { t, language }: ReturnType<typeof useI18n>) {
-  const after = dispatchAfter(task, language);
+export function automaticWaitText(task: Task, { t, language }: ReturnType<typeof useI18n>, after = dispatchAfter(task, language)) {
+  if (task.blocked_code === "cli_exit_retry") {
+    return after ? t("missions.notice.exitRetry", { after }) : t("missions.blocked.exitRetry");
+  }
   return task.blocked_code === "plan_format_repair" ? t("missions.planRepair.short")
     : task.blocked_code === "provider_rate_limited"
       ? after ? t("missions.notice.rateLimit", { reset: after }) : t("missions.notice.rateLimitUnknown")
@@ -51,17 +59,19 @@ export function RateLimitNotice({ task, onChangeModel, disabled, expanded, picke
 }
 
 export function RetryNotice({ task, onChangeModel }: { task: Task; onChangeModel?: () => void }): JSX.Element | null {
-  const { t, language } = useI18n();
-  if (task.state !== "blocked" || task.blocked_code !== "transient_retry") return null;
+  const i18n = useI18n();
+  const { t, language } = i18n;
+  const exited = task.blocked_code === "cli_exit_retry";
+  if (task.state !== "blocked" || task.active_run_id || (!exited && task.blocked_code !== "transient_retry")) return null;
   const after = dispatchAfter(task, language);
   return (
     <StatusNotice
       testId="retry-notice"
-      line={after ? t("missions.notice.retry", { after }) : t("missions.notice.retryUnknown")}
+      line={automaticWaitText(task, i18n, after)}
       actions={onChangeModel ? (
         <button type="button" onClick={onChangeModel} data-testid="retry-change-model">{t("missions.cost.changeModel")}</button>
       ) : undefined}
-      details={<p>{after && t("missions.retry.waiting", { after }) + " "}{t("missions.retry.options")}</p>}
+      details={<p>{exited ? t("missions.retry.exitReason") : after && t("missions.retry.waiting", { after })}{" "}{t("missions.retry.options")}</p>}
     />
   );
 }

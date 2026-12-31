@@ -67,7 +67,7 @@ test("전환 직후 프로젝트 조회가 한 번 실패해도 다시 전환할
   await interruptFirstProjectList(page);
   await name.fill("운영");
   await dialog.getByText("새 프로젝트 열기").click();
-  await expect(page.locator(".workspace-save-warning")).toBeVisible();
+  await expect(page.getByRole("button", { name: "배치 저장 확인" })).toBeVisible();
   await expect(live).toBeVisible();
   await openProjects(page);
   const current = dialog.locator('li[aria-current="true"] strong');
@@ -118,7 +118,7 @@ test("저장 경고에서 클릭으로 연 프로젝트 대화상자는 초점�
   await prepare(page);
   await interruptFirstProjectList(page);
   await page.reload();
-  const opener = page.locator(".workspace-save-warning").getByRole("button", { name: "프로젝트 워크스페이스" });
+  const opener = page.getByRole("button", { name: "배치 저장 확인" });
   const dialog = page.getByRole("dialog", { name: "프로젝트 워크스페이스", exact: true });
   const close = dialog.locator("header button");
   for (const action of ["Escape", "click"]) {

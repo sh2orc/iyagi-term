@@ -25,6 +25,7 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import type { ContextMenuEntry, ContextMenuItem } from "./contextMenuTypes";
+import { pointerMoved } from "./pointerMoved";
 
 const usePrePaintEffect = typeof window === "undefined" ? useEffect : useLayoutEffect;
 
@@ -256,7 +257,7 @@ export function ContextMenuList(props: ContextMenuListProps): JSX.Element {
         title={title}
         tabIndex={item.id === activeId ? 0 : -1}
         data-id={item.id}
-        onMouseEnter={item.disabled ? undefined : () => onActiveChange?.(item.id)}
+        onMouseMove={item.disabled ? undefined : () => { if (pointerMoved()) onActiveChange?.(item.id); }}
         onClick={() => activate(item)}
       >
         {!inRow && checkColumn ? (

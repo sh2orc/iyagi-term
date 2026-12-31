@@ -1,6 +1,6 @@
 //! User-owned policy changes and candidate-bound finding dispositions.
 use super::{
-    service::{ApplyPlan, Handled, MissionService},
+    service::{ApplyPlan, Handled, MissionService, MAX_CHANGED_BYTES},
     workflow,
 };
 use serde_json::Value;
@@ -173,7 +173,7 @@ impl MissionService {
                 // a model or Effort edit, even when the connection ID is stable.
                 || (item.previous_binding_id == item.binding_id && !binding_hold)
                 || !params.role_bindings.iter().any(|r| {
-                    Some(r.role) == task.role && r.primary_binding_id == item.binding_id
+                    Some(r.role) == task.role && r.members().any(|id| id == &item.binding_id)
                 })
             {
                 return Err(invalid("unstarted assignment is no longer applicable"));
@@ -247,9 +247,7 @@ impl MissionService {
             .map(|value| self.observed_binding(value))
             .collect::<Result<_, _>>()?;
         for role in &params.role_bindings {
-            for id in
-                std::iter::once(&role.primary_binding_id).chain(role.fallback_binding_ids.iter())
-            {
+            for id in role.members().chain(&role.fallback_binding_ids) {
                 if let Some(binding) = bindings.iter().find(|binding| &binding.id == id) {
                     self.require_binding_capability(
                         binding,
@@ -479,7 +477,7 @@ impl MissionService {
         )
     }
 
-    fn apply_user_configuration(
+    pub(super) fn apply_user_configuration(
         &self,
         method: &str,
         request_id: Id,
@@ -490,6 +488,9 @@ impl MissionService {
     ) -> Result<Handled, MissionRpcError> {
         mission.revision = U64String::new(expected_revision + 1).expect("revision bound");
         mission.updated_at = term_storage::time::now_iso8601();
+        if method == methods::MISSION_POLICY_UPDATE {
+            Self::check_record_size(&mission, MAX_CHANGED_BYTES)?;
+        }
         let id = mission.id.clone();
         upserts.insert(0, Entity::Mission(Box::new(mission)));
         let applied = self.apply(ApplyPlan {

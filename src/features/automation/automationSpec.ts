@@ -434,6 +434,9 @@ export function automationReasonText(reason: string | null | undefined, t: TFunc
     case "ai-turn-cancelled":
     case "ai-session-ended":
     case "session-exited":
+    case "fire-session-exited":
+    case "fire-target-excluded":
+    case "fire-target-done":
     case "session-gone":
     case "completed":
     case "sessions-exited":
@@ -512,7 +515,7 @@ export function holdNeedsAttention(reason: string | null | undefined): boolean {
   );
 }
 
-export function changeKey(change: AutomationChange): string {
+export function changeKey(change: AutomationChange | "not_run"): string {
   return `automation.change.${change}`;
 }
 
@@ -541,6 +544,25 @@ export function targetNeedsAttention(target: AutomationTargetState): boolean {
       // 민감·정책 차단으로 멈춘 대상은 다시 시도해도 같은 결과다 — 사람이 규칙을 고쳐야 한다.
       || target.reason_code === "ai-sensitive" || target.reason_code === "ai-policy-blocked"
       || target.review_status === "partial"));
+}
+
+/**
+ * 입력 권한·셸이 바뀌어 AI 작성이 취소된 채 멈춘 대상인가. 데몬은 결정 토큰 없이 멈춰 두고 스스로 다시 시도하지
+ * 않는다 — 사람이 확인해 재개해야 하므로 자동 입력 화면(카드·필터)과 상단 단추가 같이 ‘확인 필요’로 센다.
+ */
+export function targetLostInput(target: AutomationTargetState): boolean {
+  return target.phase === "paused" && (target.reason_code === "ai-owner-changed" || target.reason_code === "ai-shell-changed");
+}
+
+/**
+ * 작성이 취소된 채 사람의 재개·취소를 기다리는 대상의 결정 토큰 — 터미널 전환·직접 입력·터미널에서의 취소로 멈출 때
+ * 데몬이 함께 준다. 대상 행의 단추가 이 토큰으로 답하고, 카드·필터와 상단 단추는 토큰이 있는 대상을 ‘확인 필요’로 센다.
+ * 작성이 아직 끝나지 않았거나 검토 상태가 따로 있으면 없다.
+ */
+export function interruptionToken(state: AutomationTargetState) {
+  return state.phase === "paused" && !state.in_flight && !state.review_status &&
+    (state.reason_code === "ai-focus-changed" || state.reason_code === "ai-input-changed" ||
+      state.reason_code === "ai-input-cancelled") ? state.review_id : undefined;
 }
 
 /**
@@ -799,7 +821,7 @@ export function globalAutomationSummary(
     for (const target of rule.targets) {
       if (target.phase === "done") continue;
       if (target.review_status === "pending" || target.reason_code === "ai-approval") review += 1;
-      if (targetNeedsAttention(target)) attention += 1;
+      if (targetNeedsAttention(target) || targetLostInput(target) || interruptionToken(target)) attention += 1;
     }
   }
   const kind: GlobalAutomationKind = unconfirmed > 0 ? "unconfirmed"

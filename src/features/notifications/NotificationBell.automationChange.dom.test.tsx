@@ -110,6 +110,34 @@ it("자동 입력 알림 행은 실패·멈춤·끝을 사건 종류로 구분�
   expect(panel.textContent).not.toMatch(/automation\.change\./);
 });
 
+it("실행하지 못한 '지금 보내기'의 알림 행은 터미널 끝이나 실패가 아니라 미실행으로 적는다", async () => {
+  const h = harness();
+  publishTransportStatus({ connected: true, generation: 1 });
+  const stop = startAutomationSync(h.client);
+  try {
+    await settle();
+    // 터미널은 살아 있고 규칙의 대상에서만 빠졌다 — 데몬은 이것도 `target_done`으로 남긴다.
+    h.emit({ change: "target_done", session_id: "s-1", reason_code: "fire-target-excluded", at_ms: NOW + 1 });
+    // 쓰다가 결과를 모르게 된 전송.
+    h.emit({ change: "failed", session_id: "s-2", reason_code: "submit-timeout", at_ms: NOW + 2 });
+    // AI 작성 중에 끝난 터미널.
+    h.emit({ change: "target_done", session_id: "s-3", reason_code: "ai-session-ended", at_ms: NOW + 3 });
+    await settle();
+  } finally {
+    stop();
+  }
+
+  const panel = renderPanel();
+  expect(kindTexts(panel)).toEqual(["자동 입력 · 미실행", "자동 입력 · 실패", "자동 입력 · 터미널 끝"].sort());
+  // 이유는 행의 상세에 남는다.
+  expect(useNotificationStore.getState().items.find(item => item.automationChange === "not_run")?.detail)
+    .toBe("터미널이 규칙의 대상에서 빠져 예약한 ‘지금 보내기’를 실행하지 못했습니다");
+
+  act(() => useI18nStore.setState({ language: "en" }));
+  expect(kindTexts(panel)).toContain("Auto input · Not run");
+  expect(panel.textContent).not.toMatch(/automation\.change\./);
+});
+
 it("연결이 끊긴 사이의 변화를 다시 읽은 기록에서 복원한 알림도 사건 종류를 지킨다", async () => {
   const h = harness();
   publishTransportStatus({ connected: true, generation: 1 });

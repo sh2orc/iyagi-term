@@ -22,6 +22,9 @@ import type { Task } from "../../generated/Task";
 import { useI18n } from "../../i18n";
 import { useWorkbenchStore } from "../../store/workbenchStore";
 import { modelEfforts } from "../codexModels";
+import { useObservedUsage } from "../subscriptions/observedUsage";
+import { useLivenessNow } from "./lastOutput";
+import { recommendModel } from "./modelRecommendation";
 import { bindingSupportsRole, canAssignTask, installationCheckFailed, sameBindingSelection, validResourcePolicy } from "./bindingSupport";
 import { sameModelVersion, sameLaunchSettings, sameCostAndResources, effortVariants, isFailureAlternative } from "./retryBindings";
 import { getMissionClient, getMissionClientVersion, subscribeMissionClient } from "./clientAccess";
@@ -184,6 +187,7 @@ export function ModelReassignPicker(props: ModelReassignPickerProps): JSX.Elemen
   const beforeRefresh = useRef<PreviousAssignments | undefined>(undefined);
   const pickerRef = useRef<HTMLDivElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
+  const cliRef = useRef<HTMLSelectElement>(null);
   const clearSearchRef = useRef<HTMLButtonElement>(null);
   const unavailableRef = useRef<HTMLDetailsElement>(null);
   const searchStatusId = useId();
@@ -241,7 +245,7 @@ export function ModelReassignPicker(props: ModelReassignPickerProps): JSX.Elemen
   const [namedChoice, setNamedChoice] = useState<Binding>();
   const [selectionNotice, setSelectionNotice] = useState<"policy" | { removed: Binding } | { updatedId: string; cleared?: boolean }>();
   // 목록이 줄어든 뒤 검색어를 지워도 입력창과 키보드 초점을 유지한다.
-  const [filters, setFilters] = useState<{ query: string; runtime?: Binding["runtime"]; effort?: string }>();
+  const [filters, setFilters] = useState<{ query: string; runtime?: Binding["runtime"]; effort?: string; keepSearch?: boolean }>();
   const { query = "", runtime, effort } = filters ?? {};
   const filteredBySetting = runtime !== undefined || effort !== undefined;
   useEffect(() => setFilters(undefined), [props.task.id, props.mission.id, props.action, clientVersion]);
@@ -475,7 +479,7 @@ export function ModelReassignPicker(props: ModelReassignPickerProps): JSX.Elemen
   const defaultEffort = defaultEffortLabel.normalize("NFC").toLowerCase();
   // “Effort 기본값”을 입력하는 도중에도 다른 강도가 없는 모델이 검색에서 빠지지 않게 한다.
   const searchingDefault = effort === "" || terms.includes("effort") || terms.includes(defaultEffort);
-  const searchable = options.length > 4 || filters !== undefined;
+  const searchable = options.length > 4 || !!query || !!filters?.keepSearch;
   const runtimes = [...new Set(options.map(binding => binding.runtime))].sort();
   // 빈 문자열은 연결에 저장된 기본 강도다. 전체 선택과 구분하고 목록 갱신 뒤에도 조건을 유지한다.
   const efforts = [...new Set(options.map(binding => binding.effort ?? ""))];
@@ -535,6 +539,12 @@ export function ModelReassignPicker(props: ModelReassignPickerProps): JSX.Elemen
   const noMatches = catalog.status === "ready" && filtering && matchCount === 0;
   const retryIssue = (binding: Binding) => repeatsFailure(binding) || reusesAuth(binding) || modelUnavailable(binding) ||
     !!rejection(binding) || rejectsBinding(bindingErrors.get(binding));
+  const providers = useObservedUsage(state => state.providers);
+  const history = useMissionStore(state => props.office && catalog.status === "ready" ? state.runs : null);
+  const now = useLivenessNow(!!history);
+  const recommended = history && !reviewing && visibleBindings.length
+    ? recommendModel(props.task, visibleBindings.filter(binding => !retryIssue(binding)), Object.values(history), providers, now)
+    : undefined;
   // 실패 설정을 피할 수 있는 목록을 우선하고, 두 목록의 조건이 같으면 현재 CLI를 유지한다.
   const bestMatch = (matches: Binding[]) => {
     let rank = 0;
@@ -601,17 +611,17 @@ export function ModelReassignPicker(props: ModelReassignPickerProps): JSX.Elemen
     target?.focus();
   };
   const search = (value: string, settings = { runtime, effort }) => {
-    setFilters({ query: value, ...settings });
+    setFilters({ query: value, ...settings, keepSearch: searchable });
     if (updatedGrant?.enabled) setSelectionNotice(undefined);
     setSelected(null);
   };
   const clearSearch = () => {
-    searchRef.current?.focus();
+    (searchRef.current ?? cliRef.current ?? pickerRef.current)?.focus();
     search("", { runtime: undefined, effort: undefined });
   };
   const resetSearch = () => {
     if (!clearQueryOnly && !otherEfforts && !otherRuntimes && !clearBoth) return clearSearch();
-    searchRef.current?.focus();
+    (searchRef.current ?? cliRef.current ?? pickerRef.current)?.focus();
     if (clearQueryOnly) return search("");
     search(query, { runtime: otherEfforts ? runtime : undefined, effort: otherRuntimes ? effort : undefined });
   };
@@ -629,7 +639,7 @@ export function ModelReassignPicker(props: ModelReassignPickerProps): JSX.Elemen
         } else search("", { runtime: undefined, effort: undefined });
       } else setSelected(null);
     });
-    (optionButton(binding) ?? searchRef.current)?.focus();
+    (optionButton(binding) ?? searchRef.current ?? cliRef.current ?? pickerRef.current)?.focus();
   };
   const failureMarker = (binding: Binding) => t(failedBinding?.id === binding.id
     ? "missions.detail.lastFailedBinding" : "missions.detail.sameFailedSettings");
@@ -1119,7 +1129,8 @@ export function ModelReassignPicker(props: ModelReassignPickerProps): JSX.Elemen
         }
         return;
       }
-      if (!sessionCurrent() || !pickerRef.current) return;
+      // 재시도가 성공하면 할 일 상태와 함께 action이 바뀌어 연결 목록을 새로 읽는다. 목록 세션으로 판단하면 선택기가 남는다.
+      if (!connected() || !pickerRef.current) return;
       props.onDone?.(binding.id);
       // 할 일을 바꾸면 이전 선택기는 사라지지만 RunDetail의 열림 상태는 공유된다.
       // 늦게 끝난 배정이 새로 연 선택기를 닫지 않도록 요청한 선택기가 남아 있을 때만 닫는다.
@@ -1182,7 +1193,7 @@ export function ModelReassignPicker(props: ModelReassignPickerProps): JSX.Elemen
     // 로그인 등 외부 조치 후 사용자가 직접 새로고침하면 이전 거절 표시도 초기화한다.
     setBindingErrors(new Map());
     // 검색 중이면 다시 입력하거나 아래쪽 방향키로 갱신된 결과를 탐색할 수 있게 한다.
-    (searchRef.current ?? pickerRef.current)?.focus();
+    (searchRef.current ?? cliRef.current ?? pickerRef.current)?.focus();
     refreshCatalog();
   };
 
@@ -1393,10 +1404,30 @@ export function ModelReassignPicker(props: ModelReassignPickerProps): JSX.Elemen
       {!checking && !needsSync && !props.office && !browsing && props.action === "retry" && !props.failureDecision && visibleSupported &&
         conflict !== "git" && (!reviewTarget || conflict === "workspace") &&
         <p className="muted">{t(retryHint)}</p>}
-      {!needsSync && !disconnected && searchable &&
+      {!needsSync && !disconnected && (searchable || runtimes.length > 0 || showRuntime || showEffort) &&
         <div className="mission-model-search">
-          <input ref={searchRef} type="search" disabled={busy || props.taskControl?.busy} value={query} autoComplete="off"
-            onFocus={() => setFilters(current => current ?? { query: "" })}
+          {(showRuntime || runtimes.length === 1) && <label className="mission-model-cli">
+            AI CLI
+            {showRuntime ? <select ref={cliRef} aria-label={t("missions.detail.filterCli")} value={runtime ?? ""}
+              aria-describedby={filtering && catalog.status === "ready" ? searchStatusId : undefined}
+              disabled={busy || props.taskControl?.busy || catalog.status !== "ready"}
+              onChange={event => search(query, { runtime: runtimes.find(item => item === event.target.value), effort })}>
+              <option value="">{t("missions.detail.allCli")}</option>
+              {runtime && !runtimes.includes(runtime) && <option value={runtime} disabled>{runtimeNames[runtime]}</option>}
+              {runtimes.map(item => <option key={item} value={item}>{runtimeNames[item]}</option>)}
+            </select> : <strong>{runtimeNames[runtimes[0]]}</strong>}
+          </label>}
+          {showEffort && <select aria-label={t("missions.detail.filterEffort")} value={effort ?? "*"}
+            aria-describedby={filtering && catalog.status === "ready" ? searchStatusId : undefined}
+            disabled={busy || props.taskControl?.busy || catalog.status !== "ready"}
+            onChange={event => search(query, { runtime, effort: event.target.value === "*" ? undefined : event.target.value })}>
+            <option value="*">{t("missions.detail.allEfforts")}</option>
+            {effort !== undefined && !efforts.includes(effort) &&
+              <option value={effort} disabled>Effort {effort || defaultEffortLabel}</option>}
+            {efforts.map(item => <option key={item} value={item}>Effort {item || defaultEffortLabel}</option>)}
+          </select>}
+          {searchable && <input ref={searchRef} type="search" disabled={busy || props.taskControl?.busy} value={query} autoComplete="off"
+            onFocus={() => setFilters(current => ({ ...current, query: current?.query ?? "", keepSearch: true }))}
             aria-label={t("missions.detail.modelSearch")} placeholder={t("missions.detail.modelSearch")}
             aria-describedby={catalog.status === "ready" && filtering ? searchStatusId : undefined}
             onChange={event => search(event.target.value)}
@@ -1415,24 +1446,7 @@ export function ModelReassignPicker(props: ModelReassignPickerProps): JSX.Elemen
                 if (noMatches && event.key === "ArrowDown") clearSearchRef.current?.focus();
                 else focusMatch();
               }
-            }} />
-          {showRuntime && <select aria-label={t("missions.detail.filterCli")} value={runtime ?? ""}
-            aria-describedby={filtering && catalog.status === "ready" ? searchStatusId : undefined}
-            disabled={busy || props.taskControl?.busy || catalog.status !== "ready"}
-            onChange={event => search(query, { runtime: runtimes.find(item => item === event.target.value), effort })}>
-            <option value="">{t("missions.detail.allCli")}</option>
-            {runtime && !runtimes.includes(runtime) && <option value={runtime} disabled>{runtimeNames[runtime]}</option>}
-            {runtimes.map(item => <option key={item} value={item}>{runtimeNames[item]}</option>)}
-          </select>}
-          {showEffort && <select aria-label={t("missions.detail.filterEffort")} value={effort ?? "*"}
-            aria-describedby={filtering && catalog.status === "ready" ? searchStatusId : undefined}
-            disabled={busy || props.taskControl?.busy || catalog.status !== "ready"}
-            onChange={event => search(query, { runtime, effort: event.target.value === "*" ? undefined : event.target.value })}>
-            <option value="*">{t("missions.detail.allEfforts")}</option>
-            {effort !== undefined && !efforts.includes(effort) &&
-              <option value={effort} disabled>Effort {effort || defaultEffortLabel}</option>}
-            {efforts.map(item => <option key={item} value={item}>Effort {item || defaultEffortLabel}</option>)}
-          </select>}
+            }} />}
           {(filteredBySetting || noMatches || hiddenGrant || hiddenAlternative) && <button type="button" ref={clearSearchRef}
             aria-describedby={hiddenAlternative && catalog.status === "ready" ? searchStatusId : undefined}
             onClick={() => revealTarget ? revealOption(revealTarget) : resetSearch()}
@@ -1548,6 +1562,12 @@ export function ModelReassignPicker(props: ModelReassignPickerProps): JSX.Elemen
                 <use href="#office-bot" width="160" height="100" />
               </svg>}
               {optionLabel(binding)}
+              {recommended?.binding === binding && <small className="office-recommendation">
+                {t("missions.office.recommended")}
+                {recommended.remaining !== undefined && <> · {t("missions.office.remaining", { percent: Math.floor(recommended.remaining * 100) / 100 })}</>}
+                {!!recommended.recent && <> · {t("missions.office.succeededHere")}</>}
+                {!recommended.recent && recommended.successes > 0 && <> · {t("missions.office.successCount", { count: recommended.successes })}</>}
+              </small>}
               {binding === assigned && <> · {t("missions.detail.assignedConnection")}</>}
               {binding === added && <> · {t("missions.detail.newlyAllowed")}</>}
               {!supported ? <> — {unavailable}</> : null}

@@ -272,9 +272,10 @@ fn guarded_input_expires_instead_of_waiting_on_a_program_that_does_not_read() {
     journal.wait_for("READY");
     let reviewed = journal.settle(Duration::from_millis(200));
 
-    // Fill the tty input queue from outside the writer thread.
+    // Fill the tty input queue from outside the writer thread. Linux buffers
+    // more than 64 KiB before the PTY pushes back; macOS stops much earlier.
     let filler_pty = Arc::clone(&pty);
-    let filler = std::thread::spawn(move || filler_pty.write_input(&[b'x'; 8192]));
+    let filler = std::thread::spawn(move || filler_pty.write_input(&vec![b'x'; 256 * 1024]));
     let deadline = Instant::now() + Duration::from_secs(3);
     while handle.input_blocked_for().is_none() {
         assert!(Instant::now() < deadline, "tty input queue never filled");

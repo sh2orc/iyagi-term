@@ -327,6 +327,13 @@ export function CommandEditor({ client, target, session, view, navigate }: Props
     if (document.activeElement === document.body) pinButton.current?.focus();
   }, [pinned]);
   const deleteButton = useRef<HTMLButtonElement>(null);
+  // 삭제를 누른 수단은 pointerdown에서 읽는다 — WebKit은 두드림의 클릭을 mouse로 알린다.
+  const deletePointer = useRef("");
+  const deleteTapAt = useRef(-Infinity);
+  // 삭제 확인은 새로 누른 것만 받는다 — 더블클릭의 둘째 클릭이 확인을 도로 닫거나 그 자리에 온 '삭제 확인'을 누르지 않게 한다.
+  // shortcut: 터치는 둘째 두드림이 누름 횟수 1로 오기도 해(WebKit) 터치로 띄운 뒤 0.5초 안의 누름도 받지 않는다, 횟수 2로 알리면 뺀다.
+  const carriedPress = (event: { detail: number; timeStamp: number }) =>
+    event.detail > 1 || (event.detail > 0 && event.timeStamp - deleteTapAt.current < 500);
   const deleteStatus = useRef<HTMLParagraphElement>(null);
   // 확인 단추가 비활성화돼도 Escape가 편집기를 거치도록 초점을 유지한다.
   useLayoutEffect(() => {
@@ -487,7 +494,12 @@ export function CommandEditor({ client, target, session, view, navigate }: Props
         {unchanged ? <>
           <button ref={pinButton} type="button" onClick={() => void send({ action: "pin", id: entry.id, pinned: !pinned })}>{t(pinned ? "library.unpin" : "library.pin")}</button>
           <button ref={deleteButton} type="button" aria-expanded={deleting} aria-controls={deleting ? id + "-delete" : undefined}
-            onClick={() => { reset(); setDeleting(!deleting); }}>{t("library.delete")}</button>
+            onPointerDown={event => { deletePointer.current = event.pointerType; }}
+            onClick={event => {
+              if (carriedPress(event)) return;
+              deleteTapAt.current = event.detail > 0 && deletePointer.current === "touch" ? event.timeStamp : -Infinity;
+              reset(); setDeleting(!deleting);
+            }}>{t("library.delete")}</button>
         </> : <>
           <label htmlFor={id + "-pin"}><input id={id + "-pin"} type="checkbox" checked={pinned} onChange={e => setPinned(e.target.checked)} />{t("library.pin")}</label>
           <button type="button" disabled={!ready || !trimmedName} onClick={() => void send({ action: "save", name: title, pattern, pinned })}>
@@ -500,7 +512,8 @@ export function CommandEditor({ client, target, session, view, navigate }: Props
         </button>
       </div>
       {deleting && entry && <div id={id + "-delete"} className="library-nav" role="group"
-        aria-labelledby={id + "-delete-name"} onKeyDown={cyclePanelTab}>
+        aria-labelledby={id + "-delete-name"} onKeyDown={cyclePanelTab}
+        onClickCapture={event => { if (carriedPress(event)) event.stopPropagation(); }}>
         <strong id={id + "-delete-name"}>{title}</strong>
         <button type="button" autoFocus aria-keyshortcuts="Escape" onClick={cancelDelete}>{t("terminal.close.cancel")}</button>
         <button type="button" aria-describedby={id + "-delete-name"} onClick={event => {

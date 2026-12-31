@@ -205,6 +205,52 @@
   font-size: 12px;
 }
 
+/* ---- 보관 되돌리기 토스트 -------------------------------------------------- */
+
+/* 토스트를 쌓는 자리. 위치는 .toast를 그대로 따르고 상자는 토스트마다 그린다. 최근 것이 아래라 먼저
+   끝나는 위쪽이 사라져도 남은 단추는 움직이지 않고, 창보다 길어지면 최근 것부터 보인다. */
+.toast.mission-undo-toasts {
+  display: flex;
+  flex-direction: column-reverse;
+  align-items: flex-end;
+  gap: 8px;
+  max-height: calc(100dvh - 96px);
+  overflow-y: auto;
+  border: 0;
+  background: none;
+  pointer-events: none;
+}
+
+.mission-undo-toasts .toast {
+  position: static;
+  pointer-events: auto;
+}
+
+.mission-undo-toast {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  cursor: default;
+}
+
+.mission-undo-toast-title {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.mission-undo-toast .mission-error-notice {
+  flex-basis: 100%;
+}
+
+.mission-undo-toast-close {
+  margin-left: auto;
+  padding: 0 4px;
+  border: 0;
+  background: transparent;
+}
+
 .mission-undo-toast-hint {
   flex-basis: 100%;
   color: var(--fg-muted);

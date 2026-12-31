@@ -11,9 +11,9 @@ import "./missionShell.css";
 
 const usePrePaintEffect = typeof document === "undefined" ? useEffect : useLayoutEffect;
 
-type Props =
-  | { location: "empty"; cliMissing: boolean }
-  | { location: "settings"; onOpenSetup: () => void; team?: Pick<TeamTemplate, "id" | "label">; checkingTeam: boolean; teamLoadFailed?: boolean; preparedTeamId: string | null };
+type Props = { cliMissing: boolean } & (
+  | { location: "empty" }
+  | { location: "settings"; onOpenSetup: () => void; team?: Pick<TeamTemplate, "id" | "label">; checkingTeam: boolean; teamLoadFailed?: boolean; preparedTeamId: string | null });
 
 /** 기존 탐지·저장 결과만 사용한다. CLI가 보인다고 로그인이나 역할 연결이 끝난 것은 아니다. */
 export function MissionStartSteps(props: Props) {
@@ -75,7 +75,10 @@ export function MissionStartSteps(props: Props) {
     ? props.checkingTeam && !team
     : terminal && !creating && entry.enabled && !!client && savedTeam === null;
   const justPrepared = props.location === "settings" && !!team && team.id === props.preparedTeamId;
-  const next = blocked ? null : management && !justPrepared ? "manage" : checking ? null : team || failed ? "create" : "setup";
+  // 작성 화면은 저장된 팀이 없어도 로그인된 CLI로 시작한다. 설치된 CLI가 없을 때만 설정부터 안내한다.
+  const setupOptional = !props.cliMissing && !team && !failed && !checking;
+  const next = blocked ? null : management && !justPrepared ? "manage" : checking ? null
+    : team || failed || setupOptional ? "create" : "setup";
   const recover = next === "manage" && management === "failed";
   const action = (step: string) => ({
     // 작성 패널을 닫고 초점을 돌려준 직후 팀을 다시 조회한다. disabled는 그 초점을 잃게 한다.
@@ -90,12 +93,12 @@ export function MissionStartSteps(props: Props) {
       {reason && <p id={id + "-reason"}>{reason}</p>}
       <ol>
         <li aria-current={next === "setup" ? "step" : undefined}>
-          <p id={id + "-setup"} role={failed ? "alert" : undefined}>{next === "setup" && <strong>{t("missions.start.next")} </strong>}{checking
+          <p id={id + "-setup"} role={failed ? "alert" : undefined}>{next === "setup" && <strong>{t("missions.start.next")} </strong>}{setupOptional && t("missions.start.optional") + " "}{checking
             ? <span role="status">{t("missions.create.submitReason.checking")}</span>
             : failed ? t("missions.start.teamFailed", { action: t("app.empty.missionNew") })
             : team ? t("missions.start.team", { team: team.label })
-            : props.location === "empty" && props.cliMissing ? t("missions.start.install") : t("missions.start.setup")}</p>
-          {(props.location === "empty" || next === "setup") && <button type="button" {...action("setup")}
+            : props.cliMissing ? t("missions.start.install") : t("missions.start.setup")}</p>
+          {(props.location === "empty" || next === "setup" || setupOptional) && <button type="button" {...action("setup")}
             onClick={props.location === "settings" ? props.onOpenSetup : () => useWorkbenchStore.getState().openSettings("missions")}>
             {t("missions.start.openSetup")}
           </button>}

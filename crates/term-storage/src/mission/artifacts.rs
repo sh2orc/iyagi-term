@@ -2,7 +2,9 @@
 //! progression, atomic commit, and reads. File bytes live on disk under the
 //! daemon's data root; this module owns only the rows (single writer).
 
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use std::collections::HashSet;
+
+use rusqlite::{params, types::ValueRef, Connection, OptionalExtension, TransactionBehavior};
 use term_contracts::mission::types::Id;
 
 use super::types::{MissionStoreError, MissionStoreResult};
@@ -326,6 +328,150 @@ pub fn expire_display_body(conn: &mut Connection, upload_id: &Id) -> MissionStor
     Ok(())
 }
 
+/// Add every id written in `text` (the hyphenated form ids are stored in).
+pub fn collect_ids(text: &[u8], ids: &mut HashSet<String>) {
+    let mut at = 0;
+    while let Some(window) = text.get(at..at + 36) {
+        let is_id = window.iter().enumerate().all(|(i, byte)| match i {
+            8 | 13 | 18 | 23 => *byte == b'-',
+            _ => byte.is_ascii_hexdigit(),
+        });
+        if is_id {
+            ids.insert(String::from_utf8_lossy(window).to_ascii_lowercase());
+            at += 36;
+        } else {
+            at += 1;
+        }
+    }
+}
+
+/// Every id a record outside the artifact tables names. It reads all tables,
+/// so one added later cannot be forgotten here.
+pub fn named_ids(conn: &Connection) -> MissionStoreResult<HashSet<String>> {
+    let tables = conn
+        .prepare(
+            "SELECT name FROM sqlite_master WHERE type = 'table'
+             AND name NOT IN ('orch_artifacts', 'orch_uploads')",
+        )?
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut ids = HashSet::new();
+    for table in tables {
+        let mut statement = conn.prepare(&format!("SELECT * FROM \"{table}\""))?;
+        let columns = statement.column_count();
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            for column in 0..columns {
+                if let ValueRef::Text(value) | ValueRef::Blob(value) = row.get_ref(column)? {
+                    collect_ids(value, &mut ids);
+                }
+            }
+        }
+    }
+    Ok(ids)
+}
+
+/// Unpinned mission bodies created before `cutoff_iso` that `named` lacks, as
+/// `(id, bytes)`.
+pub fn unnamed_artifacts(
+    conn: &Connection,
+    cutoff_iso: &str,
+    named: &HashSet<String>,
+) -> MissionStoreResult<Vec<(Id, u64)>> {
+    let mut statement = conn.prepare(
+        "SELECT id, bytes FROM orch_artifacts WHERE content_state = 'available'
+         AND pinned = 0 AND mission_id IS NOT NULL AND created_at < ?1",
+    )?;
+    let mut rows = statement.query([cutoff_iso])?;
+    let mut unnamed = Vec::new();
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        if !named.contains(&id) {
+            let id = Id::parse(&id).map_err(|e| MissionStoreError::Corrupt(e.to_string()))?;
+            unnamed.push((id, row.get::<_, i64>(1)?.max(0) as u64));
+        }
+    }
+    Ok(unnamed)
+}
+
+/// Ended missions that hold an unpinned body created before `cutoff_iso`.
+pub fn ended_missions_with_bodies(
+    conn: &Connection,
+    cutoff_iso: &str,
+) -> MissionStoreResult<Vec<Id>> {
+    let mut statement = conn.prepare(
+        "SELECT m.id FROM orch_missions AS m
+         WHERE m.state IN ('completed','failed','cancelled')
+         AND json_extract(m.document_json, '$.content_pinned_at') IS NULL AND EXISTS (
+             SELECT 1 FROM orch_artifacts AS a WHERE a.mission_id = m.id
+             AND a.content_state = 'available' AND a.pinned = 0 AND a.created_at < ?1)",
+    )?;
+    let ids = statement.query_map([cutoff_iso], |row| row.get::<_, String>(0))?;
+    ids.map(|id| Id::parse(&id?).map_err(|e| MissionStoreError::Corrupt(e.to_string())))
+        .collect()
+}
+
+/// Expire a mission's unpinned bodies created before `cutoff_iso` while their
+/// files still exist; [`closed_bodies`] lists them until the files are gone.
+/// The user may have pinned the mission since the sweep read its list.
+fn close_bodies(conn: &Connection, mission: &Id, cutoff_iso: &str) -> MissionStoreResult<()> {
+    conn.execute(
+        "UPDATE orch_artifacts SET content_state = 'expired' WHERE mission_id = ?1
+         AND content_state = 'available' AND pinned = 0 AND created_at < ?2
+         AND NOT EXISTS (SELECT 1 FROM orch_missions WHERE id = ?1
+             AND json_extract(document_json, '$.content_pinned_at') IS NOT NULL)",
+        params![mission.as_str(), cutoff_iso],
+    )?;
+    Ok(())
+}
+
+/// Whether the retention period already took everything a pin could keep.
+pub fn only_expired_bodies(conn: &Connection, mission: &Id) -> MissionStoreResult<bool> {
+    Ok(conn.query_row(
+        "SELECT COUNT(*) > 0 AND SUM(content_state = 'available') = 0
+         FROM orch_artifacts WHERE mission_id = ?1 AND pinned = 0",
+        [mission.as_str()],
+        |row| row.get(0),
+    )?)
+}
+
+/// Expired artifacts whose files are still to be deleted, as `(id, bytes)`.
+pub fn closed_bodies(conn: &Connection) -> MissionStoreResult<Vec<(Id, u64)>> {
+    // An artifact keeps the id of its upload.
+    let mut statement = conn.prepare(
+        "SELECT a.id, a.bytes FROM orch_artifacts AS a JOIN orch_uploads AS u ON u.id = a.id
+         WHERE a.content_state = 'expired'",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+    })?;
+    rows.map(|row| {
+        let (id, bytes) = row?;
+        let id = Id::parse(&id).map_err(|e| MissionStoreError::Corrupt(e.to_string()))?;
+        Ok((id, bytes.max(0) as u64))
+    })
+    .collect()
+}
+
+/// Close artifacts whose files were removed: their rows stay as `expired`,
+/// their upload rows go.
+fn expire_artifacts(conn: &mut Connection, ids: &[Id]) -> MissionStoreResult<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    for id in ids {
+        tx.execute(
+            "UPDATE orch_artifacts SET content_state = 'expired' WHERE id = ?1",
+            [id.as_str()],
+        )?;
+        // An artifact keeps the id of its upload.
+        tx.execute(
+            "DELETE FROM orch_uploads WHERE id = ?1 AND committed_artifact_id = ?1",
+            [id.as_str()],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 /// A commit may have won since the sweep read the list. Keep the row
 /// discoverable by the next sweep if unlinking fails or the daemon exits.
 fn claim_expired_upload(conn: &mut Connection, id: &Id) -> MissionStoreResult<()> {
@@ -368,6 +514,13 @@ pub enum UploadOp {
     Drop(Id),
     /// [`expire_display_body`].
     ExpireDisplay(Id),
+    /// [`expire_artifacts`].
+    Expire(Vec<Id>),
+    /// [`close_bodies`].
+    Close {
+        mission: Id,
+        cutoff_iso: String,
+    },
 }
 
 pub fn apply_upload_op(conn: &mut Connection, op: &UploadOp) -> MissionStoreResult<()> {
@@ -381,5 +534,48 @@ pub fn apply_upload_op(conn: &mut Connection, op: &UploadOp) -> MissionStoreResu
         UploadOp::ClaimExpired(id) => claim_expired_upload(conn, id),
         UploadOp::Drop(id) => drop_upload(conn, id),
         UploadOp::ExpireDisplay(id) => expire_display_body(conn, id),
+        UploadOp::Expire(ids) => expire_artifacts(conn, ids),
+        UploadOp::Close {
+            mission,
+            cutoff_iso,
+        } => close_bodies(conn, mission, cutoff_iso),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ids_are_found_in_every_table_except_the_artifact_tables() {
+        let id = |n: u8| format!("0000000{n}-0000-4000-8000-000000000000");
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(&format!(
+            "CREATE TABLE orch_artifacts (id TEXT); INSERT INTO orch_artifacts VALUES ('{}');
+             CREATE TABLE orch_uploads (id TEXT); INSERT INTO orch_uploads VALUES ('{}');
+             CREATE TABLE \"later table\" (n INTEGER, document TEXT, raw BLOB);
+             INSERT INTO \"later table\" VALUES (1, '{{\"a\":\"{}\",\"b\":\"x{}{}-\"}}', NULL);
+             INSERT INTO \"later table\" VALUES (2, NULL, CAST('{}' AS BLOB));",
+            id(1),
+            id(2),
+            id(3),
+            id(4),
+            id(5),
+            id(6),
+        ))
+        .unwrap();
+        assert_eq!(
+            named_ids(&conn).unwrap(),
+            HashSet::from([id(3), id(4), id(5), id(6)])
+        );
+
+        let mut found = HashSet::new();
+        collect_ids(b"ABCDEF01-0000-4000-8000-00000000000", &mut found);
+        assert!(found.is_empty(), "one digit short");
+        collect_ids(b"ABCDEF01-0000-4000-8000-000000000000", &mut found);
+        assert_eq!(
+            found,
+            HashSet::from(["abcdef01-0000-4000-8000-000000000000".to_owned()])
+        );
     }
 }

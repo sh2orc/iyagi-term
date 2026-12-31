@@ -37,6 +37,13 @@ export interface NotificationItem {
   at: string;
   /** 연결할 수 있는 세션(있으면). 클릭 시 해당 pane으로 이동한다. */
   sessionId: string | null;
+  /**
+   * 제목에 든 터미널 — `key`는 호스트를 가린 세션 키, `name`은 알림이 온 때의 이름(제목 안의 그 글자). 이름의 순번은
+   * 탭에 놓인 자리로 세어 같은 제목의 터미널을 닫으면 바뀐다 — 알림 센터가 그 터미널의 지금 이름으로 고쳐 보이고,
+   * 탭에서 빠졌으면 닫힘 표시를 붙인다(terminalNames.ts). 갈 곳을 정하는 sessionId와는 따로다.
+   * CLI·데몬이 쓴 제목(훅 알림)에는 터미널 이름이 없다 — `name`이 null이고, 알림 센터가 이름을 제목 앞에 붙인다.
+   */
+  terminal?: { key: string; name: string | null };
   /** 개입 종류(permission/question/stop/notification) — 라벨용. */
   interventionKind?: string;
   /** CLI가 분류한 알림 종류 원문(예: Claude의 quota_auto_resume_stale) — 액션 노출 판정용. */
@@ -56,7 +63,7 @@ export interface NotificationItem {
   automationRuleId?: string;
   draftText?: string;
   /** 자동 입력 알림의 사건 종류(실패·멈춤·끝 등) — 토스트가 사라진 뒤에도 행에서 구분한다. */
-  automationChange?: AutomationChange;
+  automationChange?: AutomationChange | "not_run";
   /** 사용자가 확인했는지(패널 열람·항목 클릭). */
   acknowledged: boolean;
   /** 이력에서 복원한 알림은 미읽음이어도 새 도착으로 공지하지 않는다. */

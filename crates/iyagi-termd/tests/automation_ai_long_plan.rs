@@ -28,6 +28,11 @@ const PASTE_CLI: &str = "printf \"\\033[?2004hREADY\"; cat -v";
 #[cfg(unix)]
 const STALL_CLI: &str = "printf \"\\033[?2004hREADY\"; head -c 4096 | cat -v; sleep 3; cat -v";
 
+/// 가짜 AI CLI: 첫 줄을 읽고 0.3초 쉰 뒤 나머지를 읽으며, 받은 줄마다 길이를 찍는다 — 바쁘지만
+/// 멈추지는 않은 CLI다. 셸이 직접 읽는다: 읽는 프로세스가 바뀌면 규칙이 다른 까닭으로 멈춘다.
+#[cfg(target_os = "linux")]
+const SLOW_CLI: &str = "printf \"\\033[?2004hREADY\"; nap=0.3; while IFS= read -r line; do echo \"LEN-${#line}.\"; [ $nap = 0 ] || sleep $nap </dev/null; nap=0; done";
+
 /// One AI-written fire against a live echo shell: the loopback provider answers
 /// with a plan whose `next` is `instruction`, and the daemon must type it.
 struct Fired {
@@ -288,6 +293,23 @@ fn a_long_multiline_plan_is_typed_as_one_bracketed_paste() {
     // `cat -v`가 표식을 `^[[200~`·`^[[201~`로 보여 준다.
     wait_journal(&mut fired.client, &fired.session, "^[[200~");
     wait_journal(&mut fired.client, &fired.session, "^[[201~");
+    assert_eq!(fires(&mut fired.client, &fired.rule_id), 1);
+}
+
+/// CLI가 앞 청크를 아직 읽는 중이면 규칙은 읽기를 기다렸다가 이어 쓴다 — 글을 반쯤 남기고 멈추지
+/// 않고, 같은 글자를 두 번 쓰지도 않는다. Linux의 PTY는 읽기 전에 쓰기를 끝내 늘 이 틈이 생긴다
+/// (macOS에서는 이 CLI가 쉬려고 띄우는 `sleep`이 AI 입력의 소유권 확인에 걸린다. 막힌 쓰기는
+/// `terminal_link`의 긴 답 시험이 본다).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_long_paste_continues_after_a_busy_cli_catches_up() {
+    let long = format!("{HEAD}\n{}\n{TAIL}", "x".repeat(12_000));
+    let mut fired = fire_plan_with("ai-long-plan-busy-cli", &long, Some(SLOW_CLI));
+    assert_eq!(fired.event["change"], "fired", "{}", fired.event);
+    // 가운데 줄은 정확히 12,000자, 마지막 줄은 TAIL과 붙여넣기 종료 표식(6바이트)이다.
+    wait_journal(&mut fired.client, &fired.session, "LEN-12000.");
+    let last = format!("LEN-{}.", TAIL.len() + 6);
+    wait_journal(&mut fired.client, &fired.session, &last);
     assert_eq!(fires(&mut fired.client, &fired.rule_id), 1);
 }
 

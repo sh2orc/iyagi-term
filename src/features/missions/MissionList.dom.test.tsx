@@ -22,7 +22,7 @@ import type { SessionController } from "../terminal/sessionController";
 import { loadedProjectId } from "../../store/workspaceStorage";
 import { makeLeaf, split } from "../terminal/splitTree";
 import { activitySessionKey, useTerminalActivity } from "../terminal/activity";
-import { MAX_MISSION_TABS, useWorkbenchStore, type TabState, type WorkbenchState } from "../../store/workbenchStore";
+import { selectActiveTab, MAX_MISSION_TABS, useWorkbenchStore, type TabState, type WorkbenchState } from "../../store/workbenchStore";
 import { missionListReturn, openFailedMissionFleet, openFleetOffice, openMissionFleet, openMissionList, openMissionRecoveryList, rememberMissionList, restoreMissionList, returnToMissionFleet } from "./entryPoints";
 import { OrchestrationBoard } from "./OrchestrationBoard";
 import { dismissArchiveUndoToast } from "./ArchiveUndoToast";
@@ -86,6 +86,13 @@ function resetWorkbench(patch: Partial<WorkbenchState> = {}): void {
 
 function rows(container: HTMLElement): HTMLElement[] {
   return [...container.querySelectorAll<HTMLElement>("[data-testid=mission-list-row]")];
+}
+
+/** 통합 관제는 보는 동안 자리를 지킨다. 서버 목록을 바꾸고 갱신을 눌러 다시 정렬한다. */
+async function resortFleet(container: HTMLElement, fake: FakeListClient, active: Mission[]): Promise<void> {
+  fake.lists.active = active;
+  click([...container.querySelectorAll(".mission-list-header button")].find(button => button.textContent === t("missions.result.refresh"))!);
+  await flushAsync();
 }
 
 function holdFleetButton(button: HTMLButtonElement, input: "Space" | "포인터") {
@@ -658,7 +665,7 @@ describe("통합 관제의 터미널 에이전트", () => {
       expect(document.activeElement).toBe(search);
       pressKey(search, "Enter");
       expect(document.activeElement).toBe(result);
-      expect(useWorkbenchStore.getState().modal?.kind).toBe("mission-list");
+      expect(selectActiveTab(useWorkbenchStore.getState())?.kind).toBe("fleet");
       click(ui.container.querySelector("[data-filter=waiting]"));
       expect(status.textContent).toBe(t("missions.agents.filteredMatches", {
         filter: t("missions.agents.waiting"), count: 1,
@@ -716,7 +723,7 @@ describe("통합 관제의 터미널 에이전트", () => {
       expect(document.activeElement).toBe(search);
       expect(search.value).toBe("");
       expect(ui.container.querySelector("[data-filter=waiting]")?.getAttribute("aria-pressed")).toBe("true");
-      expect(useWorkbenchStore.getState().modal?.kind).toBe("mission-list");
+      expect(selectActiveTab(useWorkbenchStore.getState())?.kind).toBe("fleet");
     } finally { ui.unmount(); }
   });
 
@@ -2790,10 +2797,11 @@ describe("MissionList 탭 열기", () => {
       expect(detail.modal).toBeNull();
       ui.rerender(<section />);
       if (method !== "목록 버튼") {
-        useWorkbenchStore.setState({ activeTabId: null });
+        useWorkbenchStore.setState({ activeTabId: detail.tabs.find(tab => tab.kind === "fleet")?.id ?? null });
         restoreMissionList(detail, 3);
       } else openMissionList();
-      expect(useWorkbenchStore.getState().modal?.kind).toBe("mission-list");
+      if (fleet) expect(selectActiveTab(useWorkbenchStore.getState())?.kind).toBe("fleet");
+      else expect(useWorkbenchStore.getState().modal?.kind).toBe("mission-list");
       ui.rerender(list);
       if (moved || backToSearch) sort().focus();
       if (backToSearch) search().focus();
@@ -2818,7 +2826,7 @@ describe("MissionList 탭 열기", () => {
     "관제 상세에서 뒤로 갈 때 최신 검색 결과에서 열었던 카드를 찾는다 (%s)", async scenario => {
       const missions = Array.from({ length: 8 }, (_, i) => fakeMission({ id: `task-${i}`, title: "배포" }));
       const fromFirst = scenario === "다음 페이지로 이동";
-      const target = missions[fromFirst ? 0 : 7];
+      const target = missions[fromFirst ? 5 : 6];
       const client = installListClient(missions, [], { missionSnapshot: async () => ({ entities: [], next_cursor: null }) });
       const historyState = vi.spyOn(window.history, "state", "get").mockReturnValue({ iyagiPosition: 5 });
       openMissionFleet();
@@ -2838,19 +2846,14 @@ describe("MissionList 탭 열기", () => {
         click(card());
         const detail = useWorkbenchStore.getState();
         ui.rerender(<section />);
-        // 대상 또는 나머지 작업이 갱신되면 동명 작업들의 최근 변경순이 뒤바뀐다.
-        client.lists.active = missions.map(m => {
-          const changed = fromFirst ? m !== target : m === target;
-          if (!changed) return m;
-          return {
-            ...m, revision: "6", updated_at: "2026-09-14T01:00:00.000Z",
-            title: scenario === "작업 제외" ? "문서 정리" : m.title,
-          };
-        });
+        // 갱신만으로는 자리가 바뀌지 않는다. 떠나 있는 사이 작업이 생기거나 사라지면 카드의 페이지가 바뀐다.
+        client.lists.active = fromFirst ? [fakeMission({ id: "task-new", title: "배포" }), ...missions]
+          : scenario !== "작업 제외" ? missions.slice(1)
+          : missions.map(m => m === target ? { ...m, revision: "6", updated_at: "2026-09-14T01:00:00.000Z", title: "문서 정리" } : m);
         Element.prototype.scrollIntoView = function (this: Element) {
           if (this.matches(".mission-list-open")) revealed = this;
         };
-        useWorkbenchStore.setState({ activeTabId: null });
+        useWorkbenchStore.setState({ activeTabId: detail.tabs.find(tab => tab.kind === "fleet")!.id });
         restoreMissionList(detail, 5);
         ui.rerender(list);
         if (scenario === "정렬에 초점") sort().focus();
@@ -7931,8 +7934,11 @@ describe("미션 통합 관제", () => {
       act(() => button.focus());
       expect(button.title).toBe(b.title);
       const release = holdFleetButton(button, input);
-      // B의 결정이 해소되면 표시 순서가 A, C, B로 바뀐다.
+      // B의 결정이 해소돼도 보는 동안은 A, B, C 자리를 지킨다. 조치 필요 목적지만 바뀐다.
       act(() => upsertMissionSummaries([{ ...b, revision: "6", open_decision_count: 0 }]));
+      expect(button.title).toBe(mode === "조치 필요" ? replacement.title : b.title);
+      // B가 보관돼 목록에서 빠지면 이전·다음 목적지도 바뀐다.
+      act(() => upsertMissionSummaries([{ ...b, revision: "7", open_decision_count: 0, archived_at: "2026-09-14T00:00:00.000Z" }]));
       expect(button.title).toBe(replacement.title);
       release();
       expect(panel.querySelector("h3")?.textContent).toBe(start.title);
@@ -7968,14 +7974,14 @@ describe("미션 통합 관제", () => {
       expect(panel.querySelector("h3")?.textContent).toBe(missions[1].title);
       release();
       expect(panel.textContent).toContain(t("missions.fleet.destinationChanged"));
-      expect(useWorkbenchStore.getState().tabs).toHaveLength(0);
-      expect(useWorkbenchStore.getState().modal?.kind).toBe("mission-list");
+      expect(useWorkbenchStore.getState().tabs.filter(tab => tab.kind === "mission")).toHaveLength(0);
+      expect(selectActiveTab(useWorkbenchStore.getState())?.kind).toBe("fleet");
       expect(close).not.toHaveBeenCalled();
       click(button);
       if (mode === "팀 관제") {
         expect(close).toHaveBeenCalledTimes(1);
-        expect(useWorkbenchStore.getState().tabs).toMatchObject([{ kind: "mission", missionId: "b" }]);
-      } else expect(useWorkbenchStore.getState().modal).toEqual({ kind: "ai-office", missionId: "b" });
+        expect(selectActiveTab(useWorkbenchStore.getState())).toMatchObject({ kind: "mission", missionId: "b" });
+      } else expect(selectActiveTab(useWorkbenchStore.getState())).toMatchObject({ kind: "ai-office", missionId: "b" });
     } finally { ui.unmount(); }
   });
 
@@ -8378,7 +8384,7 @@ describe("미션 통합 관제", () => {
       const enter = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true });
       act(() => { if (card.dispatchEvent(enter)) card.click(); });
       expect(card.getAttribute("aria-pressed")).toBe("true");
-      expect(useWorkbenchStore.getState().tabs).toHaveLength(0);
+      expect(useWorkbenchStore.getState().tabs.filter(tab => tab.kind === "mission")).toHaveLength(0);
       expect(ui.container.querySelector(".fleet-inspector")).toBeNull();
       pressKey(card, "Escape");
       expect(hint()).toBe(t("missions.list.keyboardHint"));
@@ -8756,11 +8762,11 @@ describe("미션 통합 관제", () => {
   });
 
   it.each(["cards", "spaces", "status", "repository"] as const)(
-    "%s에서 실시간 정렬로 가려진 키보드 탐색 작업만 드러내고 수동 스크롤은 유지한다", async view => {
+    "%s에서 갱신으로 다시 정렬해 가려진 키보드 탐색 작업만 드러내고 수동 스크롤은 유지한다", async view => {
       const first = fakeMission({ title: "Build", updated_at: "2026-09-13T03:00:00.000Z" });
       const inspected = fakeMission({ title: "Deploy", updated_at: "2026-09-13T02:00:00.000Z" });
       const target = fakeMission({ title: "Review", updated_at: "2026-09-13T01:00:00.000Z" });
-      installListClient([first, inspected, target], [], {
+      const fake = installListClient([first, inspected, target], [], {
         missionProgress: async () => ({ items: [] }),
         missionSnapshot: async () => ({ entities: [], next_cursor: null }),
       });
@@ -8781,20 +8787,35 @@ describe("미션 통합 관제", () => {
         grid.getBoundingClientRect = () => ({ top: 100, bottom: 300 } as DOMRect);
         const measure = vi.fn(() => ({ top: 100 - grid.scrollTop, bottom: 230 - grid.scrollTop } as DOMRect));
         active.getBoundingClientRect = measure;
-        const update = (revision: string, updated_at: string) =>
-          act(() => upsertMissionSummaries([{ ...target, revision, updated_at }]));
-        update("6", "2026-09-13T04:00:00.000Z");
+        const refresh = [...ui.container.querySelectorAll<HTMLButtonElement>(".mission-list-header button")]
+          .find(button => button.textContent === t("missions.result.refresh"))!;
+        // 요약이 갱신돼도 보는 동안은 자리를 지키고, 갱신을 누를 때만 다시 정렬한다.
+        const update = async (revision: string, updated_at: string, moves = true) => {
+          const kept = [...items()];
+          const top = grid.scrollTop;
+          const changed = { ...target, revision, updated_at };
+          act(() => upsertMissionSummaries([changed]));
+          expect([...items()]).toEqual(kept);
+          expect(grid.scrollTop).toBe(top);
+          expect(refresh.hasAttribute("data-reorder")).toBe(moves);
+          expect(refresh.title).toBe(moves ? t("missions.fleet.keptOrder") : "");
+          fake.lists.active = [first, inspected, changed];
+          click(refresh);
+          await flushAsync();
+          expect(refresh.hasAttribute("data-reorder")).toBe(false);
+        };
+        await update("6", "2026-09-13T04:00:00.000Z");
         expect(items()[0]).toBe(active);
         expect(document.activeElement).toBe(active);
         expect(grid.scrollTop).toBe(0);
         expect(ui.container.querySelector(".fleet-inspector h3")?.textContent).toBe(inspected.title);
 
         grid.scrollTop = 160;
-        update("7", "2026-09-13T05:00:00.000Z");
+        await update("7", "2026-09-13T05:00:00.000Z", false);
         expect(grid.scrollTop).toBe(160);
         const search = ui.container.querySelector<HTMLInputElement>(".mission-list-search")!;
         act(() => search.focus());
-        update("8", "2026-09-13T02:30:00.000Z");
+        await update("8", "2026-09-13T02:30:00.000Z");
         expect(items()[1]).toBe(active);
         expect(document.activeElement).toBe(search);
         expect(grid.scrollTop).toBe(160);
@@ -8805,7 +8826,7 @@ describe("미션 통합 관제", () => {
 
   it("상세 작업과 키보드로 탐색 중인 카드가 함께 36개 밖으로 밀려도 두 작업을 구별한다", async () => {
     const missions = Array.from({ length: 45 }, (_, i) => fakeMission({ title: "Build " + i }));
-    installListClient(missions, [], {
+    const fake = installListClient(missions, [], {
       missionProgress: async () => ({ items: [] }),
       missionSnapshot: async () => ({ entities: [], next_cursor: null }),
     });
@@ -8819,7 +8840,12 @@ describe("미션 통합 관제", () => {
       click(inspected);
       act(() => cursor.focus());
       const changed = [inspected, cursor].map(card => missions.find(m => m.id === card.dataset.cardId)!);
-      act(() => upsertMissionSummaries(changed.map(m => ({ ...m, state: "failed", phase: "done", revision: "6" }))));
+      const ended = changed.map(m => ({ ...m, state: "failed" as const, phase: "done" as const, revision: "6" }));
+      act(() => upsertMissionSummaries(ended));
+      // 상태가 바뀌어도 보는 동안은 제자리다. 갱신하면 완료 묶음으로 옮겨져 36개 밖으로 밀린다.
+      expect(cards().indexOf(inspected)).toBe(0);
+      expect(cards()).toHaveLength(36);
+      await resortFleet(ui.container, fake, missions.map(m => ended.find(end => end.id === m.id) ?? m));
 
       expect(cards()).toHaveLength(38);
       expect(cards().filter(card => card.tabIndex === 0)).toEqual([cursor]);
@@ -8837,9 +8863,9 @@ describe("미션 통합 관제", () => {
     } finally { ui.unmount(); }
   });
 
-  it("실시간으로 36개 밖으로 밀린 선택은 유지하고 검색에서 제외된 선택은 해제한다", async () => {
+  it("갱신으로 36개 밖으로 밀린 선택은 유지하고 검색에서 제외된 선택은 해제한다", async () => {
     const missions = Array.from({ length: 45 }, (_, i) => fakeMission({ title: "Item " + i }));
-    installListClient(missions, [], { missionProgress: async () => ({ items: [] }) });
+    const fake = installListClient(missions, [], { missionProgress: async () => ({ items: [] }) });
     openMissionFleet();
     const ui = renderUi(<MissionList onClose={vi.fn()} />);
     try {
@@ -8848,7 +8874,8 @@ describe("미션 통합 관제", () => {
       const target = ui.container.querySelector<HTMLButtonElement>("[data-card-id]")!;
       const mission = missions.find(m => m.id === target.dataset.cardId)!;
       click(target);
-      act(() => upsertMissionSummaries([{ ...mission, revision: "6", state: "failed", phase: "done" }]));
+      const ended = { ...mission, revision: "6", state: "failed" as const, phase: "done" as const };
+      await resortFleet(ui.container, fake, missions.map(m => m === mission ? ended : m));
       expect(target.isConnected).toBe(true);
       expect(target.getAttribute("aria-pressed")).toBe("true");
       expect(ui.container.querySelector(".fleet-selection [role=status]")?.textContent).toBe(t("missions.fleet.chosen", { count: 1 }));
@@ -8908,7 +8935,9 @@ describe("미션 통합 관제", () => {
       switchView("status");
       expect(target.isConnected).toBe(false);
       await tick(300);
-      expect(missionProgress).not.toHaveBeenCalled();
+      // ☰ 목록은 보이는 실행 중 작업의 상태를 한 번 읽고, 카드가 없는 보기는 읽지 않는다.
+      const listReads = mode === "작업 목록" ? 1 : 0;
+      expect(missionProgress).toHaveBeenCalledTimes(listReads);
       if (mode === "검색 변경") setValue(ui.container.querySelector<HTMLInputElement>(".mission-list-search")!,
         missions.find(m => m.id === other)!.title);
       if (mode === "상세 열기") click(ui.container.querySelector(`[data-map-id="${other}"]`));
@@ -8924,7 +8953,7 @@ describe("미션 통합 관제", () => {
       if (changed) expect(grid().scrollTop).toBe(0);
       grid().scrollTop = 420;
       await tick(150);
-      expect(missionProgress).toHaveBeenCalledTimes(1);
+      expect(missionProgress).toHaveBeenCalledTimes(listReads + 1);
       expect(grid().querySelectorAll(".fleet-fraction")).toHaveLength(30);
       expect(grid().scrollTop).toBe(420);
     } finally {
@@ -8973,7 +9002,7 @@ describe("미션 통합 관제", () => {
 
   it.each(["순서 변경", "상세 열기"] as const)("다른 보기에서 %s 후에는 이전 스크롤을 적용하지 않고 현재 작업으로 Tab 진입한다", async change => {
     const missions = Array.from({ length: 20 }, () => fakeMission());
-    installListClient(missions, [], {
+    const fake = installListClient(missions, [], {
       missionProgress: async () => ({ items: [] }),
       missionSnapshot: async () => ({ entities: [], next_cursor: null }),
     });
@@ -8991,7 +9020,7 @@ describe("미션 통합 관제", () => {
       grid().scrollTop = 300;
       view("status");
       if (change === "상세 열기") click(ui.container.querySelector(`[data-map-id="${other.id}"]`));
-      else act(() => upsertMissionSummaries([{ ...mission, revision: "6", state: "failed", phase: "done" }]));
+      else await resortFleet(ui.container, fake, missions.map(m => m === mission ? { ...m, revision: "6", state: "failed", phase: "done" } : m));
       view("cards");
       if (change === "상세 열기") expect(grid().querySelector("[aria-expanded=true]")?.getAttribute("data-card-id")).toBe(other.id);
       else expect(grid().querySelector("[data-card-id]")?.getAttribute("data-card-id")).not.toBe(mission.id);
@@ -11887,7 +11916,7 @@ describe("미션 통합 관제", () => {
   it.each([
     ["pause", "running", "paused"],
     ["resume", "paused", "running"],
-  ] as const)("일괄 %s 대기 중 실행 상태가 바뀌었다 돌아온 작업은 건너뛰고 제목만 바뀐 작업은 최신 버전으로 제어한다",
+  ] as const)("일괄 %s 대기 중 실행 상태가 바뀌었다 돌아온 작업은 건너뛰고 제목만 바뀐 작업은 일시정지만 최신 버전으로 보낸다",
     async (action, state, changed) => {
       const missions = Array.from({ length: 8 }, (_, i) => fakeMission({ title: "Deploy " + i, state }));
       let release!: () => void;
@@ -11922,14 +11951,15 @@ describe("미션 통합 관제", () => {
         toggle();
         await act(async () => release());
         await flushAsync();
-        expect(control).toHaveBeenCalledTimes(7);
-        expect(control.mock.calls.some(([p]) => p.mission_id === restored.id)).toBe(false);
-        expect(control).toHaveBeenLastCalledWith(expect.objectContaining({
-          mission_id: renamed.id, action, expected_revision: "6",
-        }));
+        const revisions = (m: Mission) => control.mock.calls.filter(([p]) => p.mission_id === m.id).map(([p]) => p.expected_revision);
+        expect(revisions(restored)).toEqual([]);
+        // 재개는 그사이 새로 일시정지했는지 알 수 없어 보내지 않는다.
+        const sent = action === "pause" ? 7 : 6;
+        expect(control).toHaveBeenCalledTimes(sent);
+        expect(revisions(renamed)).toEqual(action === "pause" ? ["6"] : []);
         expect(ui.container.querySelector("[data-testid=fleet-control-result]")?.textContent).toBe([
-          t("missions.fleet.controlResult", { action: t(`missions.control.${action}`), succeeded: 7, failed: 0 }),
-          t("missions.fleet.controlUnsent", { count: 1 }),
+          t("missions.fleet.controlResult", { action: t(`missions.control.${action}`), succeeded: sent, failed: 0 }),
+          t("missions.fleet.controlUnsent", { count: 8 - sent }),
         ].join(" · "));
       } finally { release(); ui.unmount(); }
     },
@@ -12194,7 +12224,7 @@ describe("미션 통합 관제", () => {
           .mockImplementationOnce(async () => {
             await lastPage;
             if (mode === "조회 실패") throw new Error("offline");
-            const items = [{ ...kept, revision: "8" }];
+            const items = [kept];
             if (mode === "대기 중 상태 변경") items.push({ ...removed, revision: "8" });
             return { items, next_cursor: null };
           });
@@ -12245,7 +12275,7 @@ describe("미션 통합 관제", () => {
           expect(control.mock.calls.map(([p]) => p.mission_id).sort()).toEqual(expected.map(m => m.id).sort());
           if (mode !== "조회 실패") {
             expect(control).toHaveBeenLastCalledWith(expect.objectContaining({
-              action: "resume", mission_id: kept.id, expected_revision: "8",
+              action: "resume", mission_id: kept.id, expected_revision: kept.revision,
             }));
             expect(ui.container.querySelector("[data-testid=fleet-control-result]")?.textContent)
               .toContain(t("missions.fleet.controlUnsent", { count: 1 }));
@@ -13127,7 +13157,7 @@ describe("미션 통합 관제", () => {
   it.each([
     ["pause", "running", "paused"],
     ["resume", "paused", "running"],
-  ] as const)("일괄 %s 충돌 후 상태가 바뀌었다 돌아온 작업은 건너뛰고 제목만 바뀐 작업은 재전송한다",
+  ] as const)("일괄 %s 충돌 후 상태가 바뀌었다 돌아온 작업은 건너뛰고 제목만 바뀐 작업은 일시정지만 재전송한다",
     async (action, state, changed) => {
       const restored = fakeMission({ title: "API", state });
       const renamed = fakeMission({ title: "UI", state });
@@ -13159,10 +13189,15 @@ describe("미션 통합 관제", () => {
           .filter(([p]) => p.mission_id === id && p.action === action)
           .map(([p]) => p.expected_revision);
         expect(revisions(restored.id)).toEqual(["5"]);
-        expect(revisions(renamed.id)).toEqual(["5", "7"]);
-        expect(ui.container.querySelector("[data-fleet-inspect-error]")).toBeNull();
+        // 재개는 그사이 새로 일시정지했는지 알 수 없어 다시 보내지 않고 알린다.
+        const resent = action === "pause";
+        expect(revisions(renamed.id)).toEqual(resent ? ["5", "7"] : ["5"]);
+        expect(ui.container.querySelector<HTMLElement>("[data-fleet-inspect-error]")?.dataset.fleetInspectError)
+          .toBe(resent ? undefined : renamed.id);
         expect(ui.container.querySelector("[data-testid=fleet-control-result]")?.textContent).toBe(
-          t("missions.fleet.controlResult", { action: t(`missions.control.${action}`), succeeded: 1, failed: 1 }),
+          t("missions.fleet.controlResult", {
+            action: t(`missions.control.${action}`), succeeded: resent ? 1 : 0, failed: resent ? 1 : 2,
+          }),
         );
       } finally {
         ui.unmount();
@@ -14110,10 +14145,10 @@ describe("미션 통합 관제", () => {
       click(node());
       if (destination === "팀 관제") {
         click(ui.container.querySelector(".fleet-inspector-actions .primary"));
-        expect(useWorkbenchStore.getState().tabs[0]).toMatchObject({ kind: "mission", missionId: target.id });
+        expect(selectActiveTab(useWorkbenchStore.getState())).toMatchObject({ kind: "mission", missionId: target.id });
       } else {
         click([...ui.container.querySelectorAll(".fleet-inspector-actions button")].find(b => b.textContent === t("missions.office.title"))!);
-        expect(useWorkbenchStore.getState().modal).toEqual({ kind: "ai-office", missionId: target.id });
+        expect(selectActiveTab(useWorkbenchStore.getState())).toMatchObject({ kind: "ai-office", missionId: target.id });
       }
       ui.rerender(<div />);
       openMissionFleet();
@@ -14176,7 +14211,7 @@ describe("미션 통합 관제", () => {
         expect(entry[0].dataset.officeId).toBe(room.dataset.spaceId);
         act(() => entry[0].focus());
         click(entry[0]);
-        expect(useWorkbenchStore.getState().modal).toEqual({ kind: "ai-office", missionId: room.dataset.spaceId });
+        expect(selectActiveTab(useWorkbenchStore.getState())).toMatchObject({ kind: "ai-office", missionId: room.dataset.spaceId });
       } else click([...ui.container.querySelectorAll(".fleet-inspector-actions button")]
         .find(button => button.textContent === t("missions.office.title"))!);
       expect(readScroll).not.toHaveBeenCalled();
@@ -14186,8 +14221,14 @@ describe("미션 통합 관제", () => {
       });
       if (destination === "팀 관제") {
         const target = missions.find(m => m.id === room.dataset.spaceId)!;
+        // 단계는 읽은 보드에만 있다.
+        act(() => useMissionStore.setState(s => ({
+          sync: { ...s.sync, [target.id]: { ...s.sync[target.id], hasSnapshot: true, error: null } },
+        })));
         ui.rerender(<OrchestrationBoard mission={target} decisions={[]} disconnected={false}
           open={vi.fn()} openTab={vi.fn()} openDecision={vi.fn()} openLead={vi.fn()} />);
+        expect(ui.container.querySelector('[data-testid="board-overview"]')?.getAttribute("aria-pressed")).toBe("true");
+        click(ui.container.querySelector('[data-testid="board-detailed"]'));
         expect(ui.container.querySelector('.mission-flow [aria-current="step"]')?.getAttribute("aria-expanded")).toBe("true");
         click([...ui.container.querySelectorAll(".orchestration-summary button")]
           .find(button => button.textContent?.includes(t("missions.fleet.backToSpaces")))!);
@@ -14326,7 +14367,7 @@ describe("미션 통합 관제", () => {
       expect(ui.container.querySelectorAll("[data-card-id]")).toHaveLength(1);
       click(ui.container.querySelector("[data-card-id]"));
       click([...ui.container.querySelectorAll(".fleet-inspector button")].find(b => b.textContent === t("missions.office.title"))!);
-      expect(useWorkbenchStore.getState().modal).toEqual({ kind: "ai-office", missionId: done.id });
+      expect(selectActiveTab(useWorkbenchStore.getState())).toMatchObject({ kind: "ai-office", missionId: done.id });
       ui.rerender(<div />);
       openMissionFleet();
       ui.rerender(list);
@@ -14946,7 +14987,7 @@ describe("미션 통합 관제", () => {
       expect(request.goal).toContain(goal);
       expect(request.followUpOf).toBe(state === "completed" ? mission.id : undefined);
       expect(request.sameGoalOf).toBe(state === "completed" ? undefined : mission.id);
-      expect(useWorkbenchStore.getState().tabs).toHaveLength(0);
+      expect(useWorkbenchStore.getState().tabs.filter(tab => tab.kind === "mission")).toHaveLength(0);
       expect(create).not.toHaveBeenCalled();
       expect(control).not.toHaveBeenCalled();
       act(() => returnToMissionFleet(request));
@@ -15548,7 +15589,7 @@ describe("미션 통합 관제", () => {
       expect(panel().querySelector("[data-option-id=accept]")).toBeNull();
       expect(panel().textContent).toContain(t("missions.office.requestEnded"));
       expect(answer).toHaveBeenCalledTimes(1);
-      expect(useWorkbenchStore.getState().tabs).toHaveLength(0);
+      expect(useWorkbenchStore.getState().tabs.filter(tab => tab.kind === "mission")).toHaveLength(0);
       expect(close).not.toHaveBeenCalled();
     } finally { ui.unmount(); stop(); client.dispose(); }
   });
@@ -15635,7 +15676,7 @@ describe("미션 통합 관제", () => {
       expect(ui.container.querySelector("[data-fleet-next-request]")?.getAttribute("data-fleet-next-request")).toBe(budget.id);
       expect(text().value).toBe("비공개 답변 초안");
       expect(answer).not.toHaveBeenCalled();
-      expect(useWorkbenchStore.getState().tabs).toHaveLength(0);
+      expect(useWorkbenchStore.getState().tabs.filter(tab => tab.kind === "mission")).toHaveLength(0);
       setValue(text(), "");
       click(ui.container.querySelector("[data-option-id=keep]"));
       await flushAsync();
@@ -15989,6 +16030,8 @@ describe("미션 통합 관제", () => {
       expect(card(failed.id)).toContain(t("missions.fleet.afterFailure", { action: t("missions.outcome.sameGoal") }));
       click(ui.container.querySelector("[data-testid=mission-list-filter-running]"));
       expect(summary()?.textContent).toBe(t("missions.fleet.pageSummary", { running: 2, waiting: 1, failed: 0 }));
+      act(() => upsertMissionSummaries([{ ...running, revision: "6", state: "pausing" }]));
+      expect(summary()?.textContent).toBe(t("missions.fleet.pageSummary", { running: 2, waiting: 1, failed: 0 }));
       act(() => upsertMissionSummaries([{ ...waiting, revision: "6", open_decision_count: 1 }]));
       await flushAsync();
       expect(summary()).toBeNull();
@@ -16205,6 +16248,7 @@ describe("미션 통합 관제", () => {
       expect(header.textContent).toContain("checkout");
       expect(header.querySelector('[title="/work/checkout"]')).not.toBeNull();
       expect(header.textContent).toContain(label);
+      click(ui.container.querySelector("[data-testid=board-detailed]"));
       click(ui.container.querySelector(`[data-board-task="${task.id}"] .orchestration-title`));
       expect(ui.container.querySelector(".mission-detail-meta")?.textContent).toContain(cli);
     } finally {
@@ -16468,7 +16512,7 @@ describe("미션 통합 관제", () => {
       await pending;
       return { mission_id, revision: "6", event_seq: "6", entity_ids: [] };
     });
-    installListClient([busy, ready, opposite, fakeMission({ state: "pausing" })], [], {
+    installListClient([busy, ready, opposite, fakeMission({ state: "stopping" })], [], {
       missionControl: control, missionSnapshot: async () => ({ entities: [], next_cursor: null }),
     });
     const ui = renderUi(<MissionList onClose={vi.fn()} />);
@@ -17011,6 +17055,7 @@ describe("미션 통합 관제", () => {
       expect(tab.missionId).toBe(mission.id);
       ui.rerender(<MissionPage missionId={tab.missionId} />);
       await flushAsync();
+      click(find("board-detailed"));
       click(ui.container.querySelector(`[data-board-task="${task.id}"] .orchestration-title`));
       expect(find("task-retry")?.disabled).toBe(state === "failed");
       // 변경 알림 없이 응답만으로 이미 열린 관제 카드와 상세가 함께 갱신돼야 한다.
@@ -17316,7 +17361,7 @@ describe("미션 통합 관제", () => {
     const cards = () => [...ui.container.querySelectorAll(".mission-fleet-grid button")].map(card => card.getAttribute("data-mission-id"));
     try {
       await flushAsync();
-      expect(filter("running")?.textContent).toBe(t("missions.missionState.running") + "2");
+      expect(filter("running")?.textContent).toBe(t("missions.missionState.running") + "4");
       expect(filter("failed")?.textContent).toBe(t("missions.missionState.failed") + "2");
       const pending = { ...active, phase: "awaiting_acceptance" as const, revision: "6" };
       act(() => upsertMissionSummaries([pending]));
@@ -17325,7 +17370,7 @@ describe("미션 통합 관제", () => {
       click(ui.container.querySelector(".mission-fleet-pages button:last-child"));
       click(filter("running"));
       expect(filter("running").getAttribute("aria-pressed")).toBe("true");
-      expect(cards().sort()).toEqual([active.id, decision.id].sort());
+      expect(cards().sort()).toEqual([active, decision, ...others.filter(m => m.state === "pausing" || m.state === "stopping")].map(m => m.id).sort());
       const hint = t("missions.fleet.reviewResult", { result: t("missions.result.title") });
       expect(ui.container.querySelector(`[data-mission-id="${active.id}"]`)?.textContent).toContain(hint);
       expect(ui.container.querySelector(`[data-mission-id="${decision.id}"]`)?.textContent).not.toContain(hint);
@@ -17351,7 +17396,7 @@ describe("미션 통합 관제", () => {
       expect(cards().sort()).toEqual([active.id, failed.id].sort());
       expect(filter("acceptance").classList.contains("attention")).toBe(false);
       expect(ui.container.textContent).not.toContain(hint);
-      expect(filter("running").querySelector(".mission-list-count")?.textContent).toBe("1");
+      expect(filter("running").querySelector(".mission-list-count")?.textContent).toBe("3");
       expect(filter("failed").querySelector(".mission-list-count")?.textContent).toBe("2");
       click(ui.container.querySelector("[data-testid=toggle-fleet]"));
       expect(filter("failed")).toBeNull();
@@ -19571,7 +19616,7 @@ describe("미션 통합 관제", () => {
         ] };
       },
     });
-    const close = vi.fn();
+    const close = vi.fn(useWorkbenchStore.getState().closeModal);
     const ui = renderUi(<MissionList onClose={close} />);
     try {
       await flushAsync();
@@ -19817,12 +19862,12 @@ describe("미션 통합 관제", () => {
       setValue(ui.container.querySelector("select")!, "title");
       click(ui.container.querySelector(".mission-fleet-pages button:last-child"));
       click(ui.container.querySelector(".mission-fleet-grid button"));
-      expect(useWorkbenchStore.getState().tabs[0]).toMatchObject({ kind: "mission", missionId: missions[0].id });
+      expect(selectActiveTab(useWorkbenchStore.getState())).toMatchObject({ kind: "mission", missionId: missions[0].id });
       expect(useWorkbenchStore.getState().modal).toBeNull();
       ui.rerender(<OrchestrationBoard mission={missions[0]} decisions={[]} disconnected={false}
         open={vi.fn()} openTab={vi.fn()} openDecision={vi.fn()} openLead={vi.fn()} />);
       click([...ui.container.querySelectorAll("button")].find(b => b.textContent === t("missions.fleet.title"))!);
-      expect(useWorkbenchStore.getState().modal?.kind).toBe("mission-list");
+      expect(selectActiveTab(useWorkbenchStore.getState())?.kind).toBe("fleet");
       ui.rerender(list);
       await flushAsync();
       expect(ui.container.querySelector("input")?.value).toBe("Demo");

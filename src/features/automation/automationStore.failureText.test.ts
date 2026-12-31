@@ -13,15 +13,21 @@ import type { AutomationRule } from "../../generated/AutomationRule";
 import { useNotificationStore } from "../notifications/notificationStore";
 import { useWorkbenchStore, type PaneMeta } from "../../store/workbenchStore";
 import { makeLeaf } from "../terminal/splitTree";
-import { resolveLanguage, t, useI18nStore } from "../../i18n";
+import { resolveLanguage, t, translate, useI18nStore } from "../../i18n";
 import { publishTransportStatus, resetTransportFeedForTests } from "../daemon/transportFeed";
-import { automationLoopStatus } from "./automationLoopStatus";
+import { automationFailureText, automationLoopStatus } from "./automationLoopStatus";
 import { startAutomationSync, useAutomationStore } from "./automationStore";
 
 const NOW = 1_800_000_000_000;
 const WAITING = "the AI asked to wait for the user (Which database should I migrate?) — asking again later";
 const BAD_INSTRUCTION = "invalid next instruction";
 const UNSCHEDULABLE = "local scheduler cannot admit this model call";
+// 키체인이 저장된 AI 키 읽기를 거절했을 때 데몬이 남기는 문장(2026-12-24 실제 로그의 OS 상태 코드).
+const KEY_DENIED = "the saved API key could not be read from the OS credential store (credential_denied -25293)";
+const keyDenied = (language: "ko" | "en") => [
+  translate(language, "automation.ai.storeError.read"), translate(language, "automation.ai.storeError.cause.denied"),
+  translate(language, "automation.ai.storeError.status", { status: -25293 }),
+].join(" ");
 
 function pane(leafId: string, sessionId: string): PaneMeta {
   return { leafId, sessionId, title: "zsh", phase: "live" } as unknown as PaneMeta;
@@ -71,6 +77,8 @@ it.each([
   ["en", WAITING, "The AI asked to wait for the user (Which database should I migrate?) — it will be asked again later"],
   ["ko", BAD_INSTRUCTION, "AI가 보낸 다음 지시 형식이 올바르지 않아 보내지 않았습니다"],
   ["ko", UNSCHEDULABLE, "이 컴퓨터의 자원 한도로 AI 호출을 할 수 없습니다"],
+  ["ko", KEY_DENIED, keyDenied("ko")],
+  ["en", KEY_DENIED, keyDenied("en")],
 ])("AI 실패 결과가 대상 상태·토스트·알림 센터·상단 바 요약에 실린다 (%s, %s)", async (language, detail, cause) => {
   useI18nStore.setState({ language: language as "ko" | "en" });
   const rule = failedRule("sess-2", detail);
@@ -104,6 +112,38 @@ it.each([
   }
 });
 
+it("AI가 기다리자고 한 이유에 비밀번호 같은 낱말이 있어도 기다린다는 사실은 알리고 이유만 가린다", async () => {
+  // 에이전트에게 없는 비밀번호가 필요할 때 데몬이 그대로 보내는 문장 — 값은 없다.
+  const reason = "The agent needs the production database password to run the migration";
+  const detail = `the AI asked to wait for the user (${reason}) — asking again later`;
+  const rule = failedRule("sess-4", detail);
+  const h = harness(() => Promise.resolve({ rules: [rule], history: [] }));
+  useWorkbenchStore.setState({
+    tabs: [{ kind: "terminal", id: "tab-4", title: "web", root: makeLeaf("d", "view-d") }],
+    panes: { d: pane("d", "sess-4") },
+    toast: null,
+  });
+  publishTransportStatus({ connected: true, generation: 1 });
+  const stop = startAutomationSync(h.client);
+  try {
+    await settle();
+    h.emit({ session_id: "sess-4", reason_code: "ai-error", name: "driver", detail, at_ms: NOW + 1 });
+    await settle();
+    const cause = "AI가 사용자 응답을 기다리자고 답했습니다 ([redacted]) — 잠시 뒤 다시 묻습니다";
+    const text = `${t("automation.reason.ai-error")}: ${cause}`;
+    expect(useWorkbenchStore.getState().toast).toBe(t("automation.toast.failed", { rule: "driver · zsh", reason: text }));
+    expect(useNotificationStore.getState().items).toMatchObject([{ detail: text }]);
+    // 규칙 줄·상단 바가 읽는 대상 상태도 같다: 원인은 남고, 모델이 쓴 이유는 어디에도 없다.
+    const loop = automationLoopStatus(useAutomationStore.getState().rules, NOW);
+    expect(loop).toMatchObject({ failures: 1, cause: "hold" });
+    expect(automationFailureText(loop.detail, "ko")).toBe(cause);
+    expect(JSON.stringify([useAutomationStore.getState().rules, useNotificationStore.getState().items, useWorkbenchStore.getState().toast]))
+      .not.toContain("password");
+  } finally {
+    stop();
+  }
+});
+
 it("모르는 실패 문장은 앱 상태의 원문 그대로 알린다", async () => {
   const detail = "policy refused";
   const rule = failedRule("sess-3", detail);
@@ -123,6 +163,38 @@ it("모르는 실패 문장은 앱 상태의 원문 그대로 알린다", async 
     expect(useWorkbenchStore.getState().toast).toBe(t("automation.toast.failed", { rule: "driver · zsh", reason }));
     expect(automationLoopStatus(useAutomationStore.getState().rules, NOW)).toMatchObject({ failures: 1, cause: "unknown" });
     expect(resolveLanguage(useI18nStore.getState().language)).toBe("ko");
+  } finally {
+    stop();
+  }
+});
+
+it.each([
+  // 비밀값이 없는 지시지만 "token " 때문에 화면 가림에 걸린다. 이름 없는 규칙은 보낸 글이 알림의 이름이 된다.
+  ["가려진 글", "Review the token refresh flow and run the basic tests", t("automation.title")],
+  ["가려지지 않은 글", "npm test", "npm test"],
+])("이름 없는 규칙의 알림은 가림 표시가 아니라 고정된 이름으로 규칙을 부른다 (%s)", async (_case, sent, label) => {
+  const named = failedRule("sess-5", "");
+  const rule: AutomationRule = { ...named, spec: { ...named.spec, name: "" }, targets: [{ session_id: "sess-5", phase: "watching", fires: 0 }] };
+  const h = harness(() => Promise.resolve({ rules: [rule], history: [] }));
+  useWorkbenchStore.setState({
+    tabs: [{ kind: "terminal", id: "tab-5", title: "web", root: makeLeaf("e", "view-e") }],
+    panes: { e: pane("e", "sess-5") },
+    toast: null,
+  });
+  publishTransportStatus({ connected: true, generation: 1 });
+  const stop = startAutomationSync(h.client);
+  try {
+    await settle();
+    // 터미널에 쓰지 못한 실패에는 데몬이 보내려던 글을 싣는다(이름은 없다).
+    h.emit({ session_id: "sess-5", reason_code: "write-failed", text: sent, at_ms: NOW + 1 });
+    await settle();
+    const reason = t("automation.reason.write-failed");
+    expect(useWorkbenchStore.getState().toast).toBe(t("automation.toast.failed", { rule: `${label} · zsh`, reason }));
+    expect(useNotificationStore.getState().items).toMatchObject([{ title: `${label} · zsh`, detail: reason }]);
+    // 가린 글은 이름 자리로도 새지 않는다.
+    const shown = JSON.stringify([useNotificationStore.getState().items, useWorkbenchStore.getState().toast]);
+    if (label !== sent) expect(shown).not.toContain("token");
+    expect(shown).not.toContain("[redacted]");
   } finally {
     stop();
   }

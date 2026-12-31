@@ -2356,6 +2356,83 @@ describe("DecisionPanel 실패·한도 결정", () => {
     } finally { ui.unmount(); client.dispose(); }
   });
 
+  // CLI가 스스로 업데이트되면 데몬은 설치를 다시 확인할 때까지 실행을 거절한다. 확인 없는 재시도는 시도 횟수만 쓴다.
+  it.each([
+    ["verified", "claude"], ["verified", "codex"], ["timed_out", "claude"], ["다른 실패", "claude"],
+  ] as const)("실행 전 호환성 확인에서 막힌 실패는 설치를 확인한 뒤에만 재시도한다 · %s · %s", async (outcome, runtime) => {
+    const client = installMockClient();
+    const mission = fakeMission();
+    const old = { ...compatibleBinding(), revision: "2", runtime_version: "1.0.0", ...(runtime === "claude"
+      ? { runtime, provider_id: "anthropic", model_id: "opus" }
+      : { runtime, provider_id: "openai", model_id: "builder", auth_route: "subscription" as const }) };
+    const updated = { ...old, revision: "3", runtime_version: "1.0.1" };
+    mission.policy.allowed_binding_ids = [old.id];
+    const task = fakeTask(mission.id, "failed", { binding_id: old.id, active_run_id: null });
+    const run = fakeRun(mission.id, task, "failed", {
+      failure_code: outcome === "다른 실패" ? "PROVIDER_UNAVAILABLE" : "CAPABILITY_UNSUPPORTED", binding_snapshot: old,
+      retry_evidence: { basis: "request_not_submitted", observed_at_unix_ms: "1", retry_after_unix_ms: null },
+    });
+    task.active_run_id = null;
+    const decision = fakeDecision(mission.id, { kind: "recovery", affected_task_ids: [task.id], requesting_run_id: run.id,
+      options: [{ id: "retry_failed_task", label: "Retry" }, { id: "stop_failed_mission", label: "Stop" }] });
+    seedStore({ missions: [mission], tasks: [task], runs: [run], decisions: [decision] });
+    let stored = old;
+    vi.spyOn(client, "bindingList").mockImplementation(async () => ({ bindings: [stored] }));
+    const probe = vi.spyOn(client, "bindingProbe").mockImplementation(async () => {
+      if (outcome === "timed_out") return { binding: old, models: [], installation: outcome };
+      stored = updated;
+      return { binding: updated, models: [], installation: "verified" };
+    });
+    const answer = vi.spyOn(client, "missionDecisionAnswer").mockResolvedValue(mutationResult(mission));
+    const ui = renderUi(<DecisionPanel mission={mission} decision={decision} currentDecisionId={null} onJumpToCurrent={vi.fn()} />);
+    try {
+      await flushAsync();
+      const retry = ui.container.querySelector<HTMLButtonElement>("[data-option-id=retry_failed_task]")!;
+      expect(retry.textContent).toBe(t(outcome === "다른 실패" ? "missions.decision.retryFailedTask" : "missions.compatibility.recheckRetry"));
+      click(retry);
+      await flushAsync(8);
+      if (outcome === "다른 실패") expect(probe).not.toHaveBeenCalled();
+      else expect(probe.mock.calls[0]).toEqual([{ binding_id: old.id }]);
+      if (outcome === "timed_out") {
+        expect(answer).not.toHaveBeenCalled();
+        expect(ui.container.textContent).toContain(t("missions.settings.probeStatus.timed_out"));
+        expect(retry.disabled).toBe(false);
+      } else {
+        expect(answer).toHaveBeenCalledTimes(1);
+        expect(answer.mock.calls[0][0]).toMatchObject({ option_id: "retry_failed_task", expected_binding_revision: stored.revision });
+      }
+    } finally { ui.unmount(); client.dispose(); }
+  });
+
+  it("저장된 설치 확인이 실패로 남아 있어도 막힌 실패는 다시 확인하고 재시도할 수 있다", async () => {
+    const client = installMockClient();
+    const mission = fakeMission();
+    const binding = { ...compatibleBinding(), runtime: "claude" as const, provider_id: "anthropic", model_id: "opus" };
+    mission.policy.allowed_binding_ids = [binding.id];
+    const task = fakeTask(mission.id, "failed", { binding_id: binding.id, active_run_id: null });
+    const run = fakeRun(mission.id, task, "failed", { failure_code: "CAPABILITY_UNSUPPORTED", binding_snapshot: binding,
+      retry_evidence: { basis: "request_not_submitted", observed_at_unix_ms: "1", retry_after_unix_ms: null } });
+    task.active_run_id = null;
+    const decision = fakeDecision(mission.id, { kind: "recovery", affected_task_ids: [task.id], requesting_run_id: run.id,
+      options: [{ id: "retry_failed_task", label: "Retry" }, { id: "stop_failed_mission", label: "Stop" }] });
+    seedStore({ missions: [mission], tasks: [task], runs: [run], decisions: [decision] });
+    let installed = false;
+    vi.spyOn(client, "bindingList").mockImplementation(async () => ({
+      bindings: [installed ? binding : { ...binding, runtime_version: null }] }));
+    vi.spyOn(client, "bindingProbe").mockImplementation(async () => {
+      installed = true;
+      return { binding, models: [], installation: "verified" };
+    });
+    const answer = vi.spyOn(client, "missionDecisionAnswer").mockResolvedValue(mutationResult(mission));
+    const ui = renderUi(<DecisionPanel mission={mission} decision={decision} currentDecisionId={null} onJumpToCurrent={vi.fn()} />);
+    try {
+      await flushAsync();
+      click(ui.container.querySelector("[data-option-id=retry_failed_task]"));
+      await flushAsync(8);
+      expect(answer).toHaveBeenCalledTimes(1);
+    } finally { ui.unmount(); client.dispose(); }
+  });
+
   it.each(["모델 변경", "Effort 변경", "Effort 기본값", "인증 변경", "이름만 변경", "선택 직전 재편집"] as const)(
     "실패한 연결을 편집하면 실행 설정이 바뀐 버전만 재시도한다 · %s", async mode => {
       const client = installMockClient();

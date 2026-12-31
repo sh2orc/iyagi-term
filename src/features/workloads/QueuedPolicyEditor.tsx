@@ -41,6 +41,12 @@ export function QueuedPolicyEditor(props: {
   title: string;
   hostLabel: string | null;
 }): JSX.Element | null {
+  const { workload } = props;
+  // 못 바꾸게 되면 편집기를 통째로 내린다 — 다른 기기가 정책을 바꿔 행은 남고 단추와 폼만 사라질 때도 아래 초점 규칙이 돈다.
+  return canChangeQueuedPolicy(workload) ? <Editor {...props} workload={workload} /> : null;
+}
+
+function Editor(props: { workload: WorkloadSummary; title: string; hostLabel: string | null }): JSX.Element {
   const { workload, title, hostLabel } = props;
   const { t } = useI18n();
   const controller = useController();
@@ -49,12 +55,40 @@ export function QueuedPolicyEditor(props: {
   const [pending, setPending] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
   const form = useRef<HTMLFormElement>(null);
-  usePrePaintEffect(() => () => {
-    // 적용 뒤 작업이 대기열에서 빠져 행이 사라져도 초점을 잃지 않는다(QueueCancelButton과 같은 규칙).
-    const row = form.current?.closest(".queue-entry");
-    if (row?.contains(document.activeElement)) row.closest<HTMLElement>(".queue-list")?.focus({ preventScroll: true });
+  const toggle = useRef<HTMLButtonElement>(null);
+  // 적용하는 동안 칸과 단추가 비활성이 되면 브라우저가 초점을 뺀다 — 적용을 시작한 자리를 기억해 돌려준다.
+  const applyFocus = useRef<HTMLElement | null>(null);
+  useEffect(() => {
+    const target = applyFocus.current;
+    if (pending || !target) return;
+    applyFocus.current = null;
+    // 그사이 사용자가 옮긴 초점은 빼앗지 않는다.
+    const active = document.activeElement;
+    if (active !== document.body && active !== target) return;
+    // 값이 그대로면 적용 단추는 계속 비활성이다 — 이어서 고칠 수 있는 첫 칸으로 간다.
+    (target.matches(":disabled") ? form.current?.querySelector("input") : target)?.focus();
+  }, [pending]);
+  usePrePaintEffect(() => {
+    // 자리는 지금 잡아 둔다 — 정리 때 ref가 아직 붙어 있는지에 기대지 않는다(QueueCancelButton과 같은 방식).
+    const button = toggle.current;
+    const row = button?.closest<HTMLElement>(".queue-entry");
+    const list = row?.closest<HTMLElement>(".queue-list");
+    return () => {
+      // 단추와 폼이 사라지기 직전이다. 그 안에 있던 초점만 옮긴다 — 같은 행의 다른 단추에 있는 초점은 둔다.
+      // 폼은 열렸을 때만 있어 미리 잡지 못하니 이 행 안의 자원 폼인지로 가린다. 적용 중이면 초점은 비활성화로 이미 빠져 있다.
+      const active = document.activeElement;
+      const inEditor = active === button || (row?.contains(active) && active?.closest(".queue-policy"));
+      if (!inEditor && !(applyFocus.current && active === document.body)) return;
+      // 행이 남는지는 이번 변경이 끝난 뒤의 DOM으로 가린다 — 부모·형제 컴포넌트가 정리되는 순서에 기대지 않는다.
+      // 행이 남으면 그 행으로(여러 작업이 대기 중이어도 Tab이 같은 자리에서 이어진다), 행째 사라졌으면 목록으로.
+      queueMicrotask(() => {
+        // 그사이 다른 규칙(QueueCancelButton)이 옮긴 초점은 빼앗지 않는다.
+        const now = document.activeElement;
+        if (now && now !== document.body && now.isConnected) return;
+        (row?.isConnected ? row : list)?.focus({ preventScroll: true });
+      });
+    };
   }, []);
-  if (!canChangeQueuedPolicy(workload)) return null;
 
   const { reservation, slots } = draft;
   const reservationBytes = GiB_TEXT.test(reservation.trim()) ? Math.round(Number(reservation) * BYTES_PER_GIB) : NaN;
@@ -70,6 +104,7 @@ export function QueuedPolicyEditor(props: {
     const reason = invalid();
     setProblem(reason);
     if (reason !== null || pending || unchanged) return;
+    applyFocus.current = form.current?.contains(document.activeElement) ? document.activeElement as HTMLElement : null;
     setPending(true);
     const policy: Policy = {
       reservation_bytes: String(reservationBytes), cpu_slots: cpuSlots, enforcement: workload.enforcement,
@@ -90,7 +125,7 @@ export function QueuedPolicyEditor(props: {
   });
   return (
     <>
-      <button type="button" aria-expanded={open} aria-label={actionLabel}
+      <button ref={toggle} type="button" aria-expanded={open} aria-label={actionLabel}
         onClick={() => {
           if (!open) {
             const shown = String(bytesToGib(workload.reservation_bytes) ?? "");
@@ -103,7 +138,9 @@ export function QueuedPolicyEditor(props: {
         {t("app.resources.change")}
       </button>
       {open ? (
-        <form ref={form} className="queue-policy" onSubmit={(event) => { event.preventDefault(); apply(); }}>
+        <form ref={form} className="queue-policy" onSubmit={(event) => { event.preventDefault(); apply(); }}
+          // 길게 누른 Enter의 반복은 다시 보내지 않는다 — 거절된 적용 뒤 초점이 제자리로 돌아오면 반복마다 요청이 나간다.
+          onKeyDown={(event) => { if (event.key === "Enter" && event.repeat) event.preventDefault(); }}>
           <label>{t("hosts.resourceMemory")}
             <input type="text" inputMode="decimal" value={reservation} disabled={pending}
               onChange={(event) => { setDraft({ ...draft, reservation: event.target.value }); setProblem(null); }} />

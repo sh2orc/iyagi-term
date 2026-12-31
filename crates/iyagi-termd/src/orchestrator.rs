@@ -631,8 +631,20 @@ fn launch_shell(
     // `commit_running` keeps the exit path's race safe — a shell that
     // finished while the actor was starting already moved the row on, and
     // whoever comes second finds it done.
+    //
+    // 이어 받을 대화를 적어 보낸 실행은 RUNNING이 보이기 전에 그 대화를 찍는다: RUNNING 통지와 그 뒤의
+    // 스냅샷이 처음부터 싣고, 세션 액터가 이미 떠 있어 찍힌 세션에 곧바로 연결할 수 있다.
+    let stamped = crate::agent_watch::stamp_shell_resume(
+        state,
+        &workload_id,
+        &request.program,
+        &request.argv,
+        pty.pid().unwrap_or(0),
+    );
     match commit_running(state, &workload_id) {
         Ok(true) => state.workload_state_changed(&workload_id),
+        // 종료 경로가 대화 기록을 닫은 뒤에 위에서 다시 열었을 수 있다 — 한 번 더 닫는다.
+        Ok(false) if stamped => close_agent_sessions(state, &workload_id),
         // The exit path already committed and is finalizing this workload.
         Ok(false) => {}
         Err(e) => {
@@ -2319,6 +2331,7 @@ fn register_workload(
             })
             .cloned(),
         agent: None,
+        launch_stamp: None,
         heavy_task: None,
         finalized: false,
         // 선택자(비밀 아님)만 남긴다. redactor는 토큰 사본을 쥐므로 곧바로

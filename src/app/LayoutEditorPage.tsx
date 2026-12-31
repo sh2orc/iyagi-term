@@ -12,8 +12,10 @@
  */
 
 import {
+  createContext,
   memo,
   useCallback,
+  useContext,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -25,6 +27,7 @@ import {
 } from "react";
 import { useI18n } from "../i18n";
 import { useController } from "./controllerContext";
+import { ignoreHeldEnter, ignoreSecondClick } from "./confirmGestures";
 import { useLayoutGroupHistory } from "./layoutGroupHistory";
 import { startLayoutDrag } from "./layoutDragSession";
 import { isPosixPath, tailPath } from "./layoutPath";
@@ -34,6 +37,8 @@ import { flushWorkspaceSave, getWorkspaceSaveIssue, subscribeWorkspaceSaveIssue 
 import type { TerminalProjects } from "../store/terminalProjects";
 import { useWorkbenchStore, type PaneMeta, type TabState } from "../store/workbenchStore";
 import { usePreferences } from "../store/preferences";
+import { createQuietPanesSelector } from "../features/automation/quietPanes";
+import { isTauri } from "../features/bridge/ipc";
 import { AgentIcon } from "../features/terminal/AgentIcon";
 import { numberDuplicateLabels } from "../features/terminal/numberDuplicateLabels";
 import { layoutTabName } from "../features/terminal/layoutDrag";
@@ -47,11 +52,30 @@ import "./layoutEditor.css";
 function LayoutSaveStatus({ projects }: { projects: TerminalProjects }) {
   const { t } = useI18n();
   const status = useSyncExternalStore(projects.subscribe, projects.layoutSaveStatus, () => null);
+  const failed = useSyncExternalStore(projects.subscribe, projects.failed, () => false);
   const issue = useSyncExternalStore(subscribeWorkspaceSaveIssue, getWorkspaceSaveIssue, () => null);
+  // 저장 실패를 알리는 아래 표시줄은 이 화면에서 보이지 않는다 — 같은 안내를 여기에 둔다.
+  if (failed && !issue) return (
+    <small role="status">
+      <button type="button" className="layout-save-failed" aria-haspopup="dialog" title={t("project.failed")}
+        onClick={event => {
+          event.currentTarget.focus({ preventScroll: true });
+          useWorkbenchStore.getState().openModal({ kind: "projects" });
+        }}>
+        {t("project.syncFailed")}
+      </button>
+    </small>
+  );
   return <small role="status">{!issue && status && t(status === "saving" ? "layoutEditor.saving" : "layoutEditor.saved")}</small>;
 }
 
-export function LayoutEditorPage({ platform }: { platform: Platform }): JSX.Element {
+export function LayoutEditorPage(props: { platform: Platform }): JSX.Element {
+  // 선택자는 화면이 쥔다 — 모듈에 두면 화면을 닫은 뒤에도 마지막으로 읽은 터미널 목록이 남는다.
+  const quietPanes = useMemo(createQuietPanesSelector, []);
+  return <QuietPanes.Provider value={quietPanes}><LayoutEditorScreen {...props} /></QuietPanes.Provider>;
+}
+
+function LayoutEditorScreen({ platform }: { platform: Platform }): JSX.Element {
   const { t } = useI18n();
   const controller = useController();
   const tabs = useWorkbenchStore((s) => s.tabs);
@@ -97,7 +121,13 @@ export function LayoutEditorPage({ platform }: { platform: Platform }): JSX.Elem
         </div>
       </header>
       <div className="layout-editor-body">
-        <section ref={boardRef} className="layout-board" tabIndex={-1} onKeyDown={history.onKeyDown} aria-label={t("layoutEditor.groups")}>
+        <section ref={boardRef} className="layout-board" tabIndex={-1} aria-label={t("layoutEditor.groups")}
+          onKeyDown={event => {
+            // ×로 지우면 초점이 옆 그룹의 열기(없으면 새 그룹)로 간다 — 누르고 있던 Enter의 반복이 그것을 눌러
+            // 편집기를 떠나고 그 그룹의 터미널에 Enter를 넣지 않게 한다.
+            ignoreHeldEnter(event);
+            history.onKeyDown(event);
+          }}>
           {tabs.map((tab, index) => (
             <LayoutGroupCard
               key={tab.id}
@@ -303,6 +333,8 @@ const LayoutGroupCard = memo(function LayoutGroupCard({
           className="layout-group-delete"
           aria-label={deleteLabel}
           title={deleteLabel}
+          // 지우면 옆 그룹의 ×가 이 자리로 온다 — 같은 두 번 누르기·두드리기의 나머지가 그 그룹까지 지우지 않게 한다.
+          onClickCapture={ignoreSecondClick}
           onClick={() => onDelete(tab.id)}
         >
           ×
@@ -340,10 +372,17 @@ function LayoutMiniNode(props: { node: SplitNode; tabId: string; highlighted: st
   );
 }
 
+// 작업 중인 CLI는 제목 맨 앞 스피너를 초당 한 번 바꾼다. 블록의 글이 바뀔 때마다 WebKit은 보드의 카드 전체를 다시
+// 배치하고 칠한다(행 높이가 내용으로 정해지는 격자라서) — 작업 중인 터미널 128개에서 프레임이 밀렸다. 보드와 목록이
+// 같은 목록을 읽어 스피너 프레임과 사용량 표본은 건너뛰고, 두 곳의 제목이 늘 같게 한다.
+// 화면 밖에서 그리면 걸러내지 않은 목록을 읽는다.
+const QuietPanes = createContext<ReturnType<typeof createQuietPanesSelector>>((state) => state.panes);
+
 function LayoutBlock(props: { leafId: string; tabId: string; highlighted: boolean }): JSX.Element {
   const { leafId, tabId, highlighted } = props;
   const controller = useController();
-  const pane = useWorkbenchStore((s) => s.panes[leafId]);
+  const quietPanes = useContext(QuietPanes);
+  const pane = useWorkbenchStore((s) => quietPanes(s)[leafId]);
   const focused = useWorkbenchStore((s) => s.focusedLeafId === leafId);
   return (
     <LayoutBlockView
@@ -417,7 +456,8 @@ export function LayoutBlockView({ leafId, pane, focused, highlighted, onPointerD
 const LayoutRosterPanel = memo(function LayoutRosterPanel({ onHighlight }: { onHighlight: (leafId: string | null) => void }): JSX.Element {
   const controller = useController();
   const tabs = useWorkbenchStore((s) => s.tabs);
-  const panes = useWorkbenchStore((s) => s.panes);
+  const quietPanes = useContext(QuietPanes);
+  const panes = useWorkbenchStore(quietPanes);
   const workloads = useWorkbenchStore((s) => s.workloads);
   const workloadMemory = useWorkbenchStore((s) => s.workloadMemory);
   const roster = useMemo(
@@ -681,12 +721,18 @@ function GroupNameEditor({ value, label, onCommit, onCancel }: GroupNameEditorPr
       settleRef.current(true);
       flushWorkspaceSave();
     };
-    // 워크벤치의 beforeunload 저장 검사보다 먼저 편집 중인 이름을 확정한다.
-    const commitName = () => settleRef.current(true);
-    window.addEventListener("beforeunload", commitName, true);
+    // Chromium은 창 이벤트를 등록 순서로 불러 워크벤치의 beforeunload 저장 검사가 먼저 끝난다. 이름을 확정한 뒤 다시 검사한다.
+    const commitName = (event: BeforeUnloadEvent) => {
+      settleRef.current(true);
+      flushWorkspaceSave();
+      if (isTauri() || !getWorkspaceSaveIssue()) return;
+      event.preventDefault();
+      event.returnValue = true;
+    };
+    window.addEventListener("beforeunload", commitName);
     window.addEventListener("pagehide", finish);
     return () => {
-      window.removeEventListener("beforeunload", commitName, true);
+      window.removeEventListener("beforeunload", commitName);
       window.removeEventListener("pagehide", finish);
       // 뒤로 가기로 화면이 사라지면 blur가 생략된다.
       if (useWorkbenchStore.getState().page !== "layout") settleRef.current(true);

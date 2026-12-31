@@ -13,6 +13,7 @@ import type { AgentActivity } from "../terminal/agentNames";
 import { screenTextBoundary, screenTextTail } from "../terminal/screenExcerpt";
 import type { SessionController } from "../terminal/sessionController";
 import { fleetShell } from "./fleetShell";
+import { recipientBlock } from "./recipientBlock";
 import { fleetSearchFilter, foldMissionSearch } from "./viewUtils";
 
 const tick = createVisibleTicker(1000);
@@ -287,9 +288,9 @@ function selectedOutput(button: HTMLButtonElement): string | undefined {
   return singleLine(range.toString()).trim();
 }
 
-const TalkCard = memo(function TalkCard({ recipient, session, leafId, writable, label, activity, estimated, prefix, outputId,
+const TalkCard = memo(function TalkCard({ recipient, session, leafId, writable, blocked, label, activity, estimated, prefix, outputId,
   screen, update, paused, picked, busy, connected, deliveryId, deliveryState, actions }: {
-  recipient: string; session?: string | null; leafId: string; writable: boolean; label: string; activity: Member["activity"]; estimated: Member["estimated"];
+  recipient: string; session?: string | null; leafId: string; writable: boolean; blocked?: string; label: string; activity: Member["activity"]; estimated: Member["estimated"];
   prefix: string; outputId: string; screen?: Screen; update?: DisplayScreen["update"];
   paused?: HeldScreen["mode"]; picked: boolean; busy: boolean; connected: boolean;
   deliveryId?: string; deliveryState?: Receipt["state"]; actions: CardActions;
@@ -304,10 +305,13 @@ const TalkCard = memo(function TalkCard({ recipient, session, leafId, writable, 
   const quoteHint = t("missions.talk.quoteHint", { count: quoteTailLength });
   const statusId = update ? outputId + "-status" : undefined;
   const deliveryStatusId = deliveryId && deliveryId + "-status";
+  // 고를 수 없는 이유는 꺼진 체크박스의 설명으로도 잇는다 — 보이는 글만으로는 어느 조작에 딸린 말인지 전해지지 않는다.
+  const blockedId = blocked && outputId + "-blocked";
+  const openLabel = t(writable ? "missions.agents.open" : "missions.agents.observe");
   return <article id={deliveryId} data-picked={picked || undefined} style={fleetShell("pane-" + leafId)}>
     <label>
       <input type="checkbox" checked={picked} disabled={busy || !connected || !writable || !screen}
-        aria-describedby={deliveryStatusId}
+        aria-describedby={[blockedId, deliveryStatusId].filter(Boolean).join(" ") || undefined}
         onChange={event => actions.pick(recipient, event.target.checked)} />
       <DeskFigure prefix={prefix} compact output={activity === "working"} />
       <b>{label}</b>
@@ -318,6 +322,8 @@ const TalkCard = memo(function TalkCard({ recipient, session, leafId, writable, 
         {t(activity === "waiting" ? "missions.talk.waiting" : `missions.agents.${activity}`)}{estimated && " *"}
       </small>}
     </label>
+    {/* shortcut: 줄바꿈 규칙을 fleetAgents.css 대신 여기 둔다(긴 기기 이름·경로가 카드 밖으로 넘친다), 그 스타일시트를 다음에 고칠 때 옮긴다. */}
+    {blocked && <small id={blockedId} data-recipient-blocked style={{ overflowWrap: "anywhere" }}>{blocked}</small>}
     {deliveryState && <small id={deliveryStatusId} data-last-send={deliveryState}>
       {t("missions.talk.lastSend")} · {t(`missions.talk.${deliveryState}`)}
     </small>}
@@ -325,8 +331,9 @@ const TalkCard = memo(function TalkCard({ recipient, session, leafId, writable, 
       statusId={statusId} text={screen?.text || t("missions.fleet.waitingOutput")}
       paused={paused} onPause={pause => actions.hold(recipient, pause && screen ? { screen, mode: "scroll" } : undefined)} />
     <footer>
-      <button type="button" onClick={() => actions.open(recipient)}>
-        {t(writable ? "missions.agents.open" : "missions.agents.observe")} ↗
+      {/* Named per terminal like the freeze button: equal names on every card cannot be told apart in a button list. */}
+      <button type="button" aria-label={openLabel + " · " + label} onClick={() => actions.open(recipient)}>
+        {openLabel} ↗
       </button>
       <button type="button" className={paused ? "link" : "fleet-talk-freeze"} aria-controls={outputId}
         disabled={!paused && !screen?.text} aria-keyshortcuts={paused ? "End" : undefined}
@@ -337,6 +344,7 @@ const TalkCard = memo(function TalkCard({ recipient, session, leafId, writable, 
         {paused ? t("missions.talk.latest") + " ↓" : t("missions.talk.freeze")}
       </button>
       <button type="button" disabled={busy || !screen?.text} title={quoteHint} aria-description={quoteHint}
+        aria-label={t("missions.talk.quote") + " · " + label}
         onPointerDown={event => {
           // The selection, live output and card label can all change before click.
           if (event.button === 0) pressedQuote.current = { keyboard: false, text: quoteText(event.currentTarget) };
@@ -1135,13 +1143,15 @@ export function FleetTalk({ members, prefix, session, direct }: {
     const delivery = deliveries.get(key);
     const current = screens.get(key);
     const frozen = paused.get(key);
-    return <TalkCard key={key} recipient={key} leafId={pane.leafId} writable={canWrite(pane)}
+    const writable = canWrite(pane);
+    return <TalkCard key={key} recipient={key} leafId={pane.leafId} writable={writable}
+      blocked={writable ? undefined : recipientBlock(pane, label, t)}
       session={activityKey}
       label={label} activity={activity} estimated={estimated}
       prefix={prefix} outputId={outputId(index)} screen={frozen?.screen ?? current} update={current?.update}
       paused={frozen?.mode} picked={selected.has(key)} busy={busy} connected={!!controller}
       deliveryId={delivery?.id} deliveryState={delivery?.receipt.state} actions={actions} />;
-  }), [roster, deliveries, screens, paused, prefix, outputId, selected, busy, controller, actions]);
+  }), [roster, deliveries, screens, paused, prefix, outputId, selected, busy, controller, actions, t]);
 
   return <div className="fleet-talk" data-direct={!!direct || undefined} onKeyDown={event => {
     if (!event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.defaultPrevented ||

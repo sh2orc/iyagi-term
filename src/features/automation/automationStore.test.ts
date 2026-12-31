@@ -12,10 +12,11 @@ import { useNotificationStore } from "../notifications/notificationStore";
 import { useWorkbenchStore, type PaneMeta } from "../../store/workbenchStore";
 import { makeLeaf } from "../terminal/splitTree";
 import { t } from "../../i18n";
+import { resetTerminalNamesForTests } from "../notifications/terminalNames";
 import { publishTransportStatus, resetTransportFeedForTests } from "../daemon/transportFeed";
 import { restoreReviewDraft, saveReviewReload } from "./reviewReload";
 import { defaultForm } from "./automationForm";
-import { BACKGROUND_REFRESH_MS, beginFieldMutation, changeRuleStatus, confirmProviderPause, forgetFailureNotices, pauseAllActiveRules, pollAutomation, refreshReviewIfCurrent, regenerateReview, resumeAllPausedRules, retryTarget, startAutomationSync, submitReview, useAutomationStore } from "./automationStore";
+import { BACKGROUND_REFRESH_MS, beginFieldMutation, changeRuleStatus, confirmProviderPause, forgetFailureNotices, forgetResumeFailure, pauseAllActiveRules, pollAutomation, refreshReviewIfCurrent, regenerateReview, resumeAllPausedRules, retryTarget, startAutomationSync, submitReview, useAutomationStore } from "./automationStore";
 
 const EMPTY: AutomationListResult = { rules: [], history: [] };
 
@@ -53,9 +54,11 @@ async function settle(): Promise<void> {
 const initialTabs = useWorkbenchStore.getState().tabs;
 
 afterEach(() => {
-  useAutomationStore.setState({ rules: [], reviewSyncRequired: false, reviewRequests: [], fieldMutations: [], regenerations: [], pauseFailures: new Map(), providerPaused: false, providerRevision: null, ruleStatusFilter: "all", ruleSort: "priority", history: [], loaded: false, unsupported: false, error: null });
+  useAutomationStore.setState({ rules: [], reviewSyncRequired: false, reviewRequests: [], fieldMutations: [], regenerations: [], pauseFailures: new Map(), resumeFailures: new Map(), providerPaused: false, providerRevision: null, ruleStatusFilter: "all", ruleSort: "priority", history: [], loaded: false, unsupported: false, error: null });
   useNotificationStore.setState({ items: [], panelOpen: false });
   useWorkbenchStore.setState({ toast: null, panes: {}, tabs: initialTabs });
+  // 앞 시험에서 탭에서 빠진 터미널의 이름이 다음 시험의 알림에 붙지 않게 한다(터미널을 비운 뒤에 지운다).
+  resetTerminalNamesForTests();
   vi.useRealTimers();
   vi.restoreAllMocks();
   resetTransportFeedForTests();
@@ -447,6 +450,87 @@ describe("useAutomationStore.refresh", () => {
     const { failed } = await resumeAllPausedRules(client);
     expect(failed).toEqual([{ status: "rejected", reason: lost }]);
     expect(useAutomationStore.getState().rules.map(rule => rule.status)).toEqual(["active", "paused"]);
+  });
+
+  it("재개가 거절된 규칙마다 이유를 남기고 재개되거나 켜지거나 사라지면 지운다", async () => {
+    const paused = ["a", "b", "c", "d"].map(rule_id => ({ rule_id, status: "paused", targets: [] } as unknown as AutomationRule));
+    const { client, automationList } = harness(async () => ({ rules: paused, history: [] }));
+    const refusals = new Map<string, Error>([["b", new Error("late")], ["c", new Error("moved")], ["d", new Error("gone")]]);
+    client.automationUpdate = vi.fn(async ({ rule_id }: { rule_id: string }) => {
+      const refusal = refusals.get(rule_id);
+      if (refusal) throw refusal;
+      return { ...paused.find(rule => rule.rule_id === rule_id)!, status: "active" };
+    }) as unknown as typeof client.automationUpdate;
+    const { refresh } = useAutomationStore.getState();
+    await refresh(client);
+    const failures = () => [...useAutomationStore.getState().resumeFailures];
+
+    // 화면과 무관하게 스토어에 남는다: 어느 규칙이 왜 거절됐는지.
+    const { ids, failed } = await resumeAllPausedRules(client);
+    expect(ids).toEqual(["a", "b", "c", "d"]);
+    expect(failed).toHaveLength(3);
+    expect(failures()).toEqual([["b", refusals.get("b")], ["c", refusals.get("c")], ["d", refusals.get("d")]]);
+
+    // 다시 거절되면 새 이유로 바뀌고, 재개되면 그 규칙의 이유만 사라진다.
+    const again = new Error("late again");
+    refusals.set("b", again);
+    await expect(changeRuleStatus(client, "b", "resume")).rejects.toBe(again);
+    expect(failures()).toEqual([["b", again], ["c", refusals.get("c")], ["d", refusals.get("d")]]);
+    refusals.delete("b");
+    await changeRuleStatus(client, "b", "resume");
+    expect(failures().map(([id]) => id)).toEqual(["c", "d"]);
+
+    // 다른 창에서 켜졌거나(c) 삭제된(d) 규칙의 이유는 목록을 다시 읽을 때 지운다. 조회가 실패한 동안은 그대로 둔다.
+    automationList.mockRejectedValueOnce(new Error("offline"));
+    await refresh(client);
+    expect(failures().map(([id]) => id)).toEqual(["c", "d"]);
+    const [a, b, c] = paused.map(rule => ({ ...rule, status: "active" as const }));
+    automationList.mockResolvedValue({ rules: [a, b, c], history: [] });
+    await refresh(client);
+    expect(failures()).toEqual([]);
+    // 켜졌던 규칙이 다시 멈춰도 지난 이유는 돌아오지 않는다.
+    automationList.mockResolvedValue({ rules: [a, b, { ...c, status: "paused" }], history: [] });
+    await refresh(client);
+    expect(failures()).toEqual([]);
+  });
+
+  it("편집이 저장된 규칙의 재개 거절 이유만 지우고 지운 것이 있었는지 알린다", () => {
+    const moved = new Error("moved");
+    useAutomationStore.setState({ resumeFailures: new Map([["a", new Error("late")], ["b", moved]]) });
+    expect(forgetResumeFailure("a")).toBe(true);
+    const kept = useAutomationStore.getState().resumeFailures;
+    expect([...kept]).toEqual([["b", moved]]);
+    // 이유가 없던 규칙의 편집은 스토어를 건드리지 않는다.
+    expect(forgetResumeFailure("a")).toBe(false);
+    expect(useAutomationStore.getState().resumeFailures).toBe(kept);
+  });
+
+  it("멈춤 거절과 이전 연결의 재개 거절은 재개 이유로 남기지 않고 연결이 바뀌면 비운다", async () => {
+    const rules = [
+      { rule_id: "on", status: "active", targets: [] },
+      { rule_id: "off", status: "paused", targets: [] },
+    ] as unknown as AutomationRule[];
+    const { client } = harness(async () => ({ rules, history: [] }));
+    const refused = new Error("refused");
+    client.automationUpdate = vi.fn().mockRejectedValue(refused);
+    const { refresh } = useAutomationStore.getState();
+    await refresh(client);
+    const failures = () => [...useAutomationStore.getState().resumeFailures.keys()];
+
+    await expect(changeRuleStatus(client, "on", "pause")).rejects.toBe(refused);
+    expect(failures()).toEqual([]);
+    await expect(changeRuleStatus(client, "off", "resume")).rejects.toBe(refused);
+    expect(failures()).toEqual(["off"]);
+
+    // 연결이 바뀐 뒤 도착한 이전 연결의 거절은 새 데몬의 규칙에 붙이지 않는다.
+    let refuse!: (reason: Error) => void;
+    client.automationUpdate = () => new Promise((_, reject) => { refuse = reject; });
+    const stale = changeRuleStatus(client, "off", "resume");
+    await refresh(harness(async () => ({ rules, history: [] })).client);
+    expect(failures()).toEqual([]);
+    refuse(refused);
+    await expect(stale).rejects.toBe(refused);
+    expect(failures()).toEqual([]);
   });
 
   it.each(["새 상태", "데몬 교체", "규칙 삭제"])("%s 뒤에 도착한 옛 멈춤 응답은 반영하지 않는다", async kind => {

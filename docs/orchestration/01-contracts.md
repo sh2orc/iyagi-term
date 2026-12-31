@@ -6,7 +6,7 @@
 
 Mission = 사용자 목표, Task = 검증 가능한 하위 계약, Run = 그 계약의 한 실행 시도다. 기존 R1 Task/Attempt와 별개이며 DB 접두사는 `orch_`다. 재시도는 동일 Task에 새 Run/attempt 번호를 만든다. 종료된 Run은 다시 running으로 변경하지 않는다. 모델 교체도 새 Run이다.
 
-RoleBinding은 template 참조이고 Run.binding_snapshot은 실제 사용 설정의 불변 복사본이다. binding 수정은 실행 중 Run에 적용하지 않는다. `credential_ref`만 저장하며 비밀값을 복사하지 않는다. provider_session_id는 표시용 UUID 검사를 하지 않고 길이 512 bytes/control 문자 없음으로 검사한다. argv에 넣을 때는 해당 adapter의 별도 입력 검사를 통과해야 한다.
+RoleBinding은 template 참조이고 Run.binding_snapshot은 실제 사용 설정의 불변 복사본이다. `pool_binding_ids`(선택)는 primary와 함께 그 역할의 새 할 일을 나눠 맡는 연결이다. 중복과 primary는 넣을 수 없고 모두 `allowed_binding_ids`에 있어야 한다. 값이 없으면 필드를 보내지 않는다. binding 수정은 실행 중 Run에 적용하지 않는다. `credential_ref`만 저장하며 비밀값을 복사하지 않는다. provider_session_id는 표시용 UUID 검사를 하지 않고 길이 512 bytes/control 문자 없음으로 검사한다. argv에 넣을 때는 해당 adapter의 별도 입력 검사를 통과해야 한다.
 
 모든 ID는 UUID v4, wire sequence/revision/bytes는 10진 문자열, DB는 signed INTEGER다. JS에서는 BigInt로 비교하고 Number 변환하지 않는다. mission revision과 event seq는 생성 시 1, mission transaction당 함께 1 증가한다. timestamp는 UTC이고 timeout은 monotonic으로 계산한다. 재시작 중 경과 시간은 active_time에 추측해 더하지 않는다.
 
@@ -39,6 +39,8 @@ state 변경 helper마다 event를 만들지 말고 상위 transaction당 한 ev
 
 snapshot의 Entity 하나는 encoded JSON 48 KiB 이하로 제한한다. 여러 작은 필드의 합도 검사한다. 본문은 artifact로 분리하며 한 entity가 frame보다 커서 pagination으로도 읽을 수 없는 상태를 저장하지 않는다. projection 전체가 snapshot 예산에 근접하면 새 task/message 접수를 차단하고 보존된 실행 이력을 정리할 수 있는 관리 안내를 낸다. 실행 완료·취소·복구 기록용으로 마지막2MiB를 예약하여 일반 접수에는6MiB까지만 사용한다. 상한 예측이 불가능한 생성 결과는 artifact 본문으로 저장하고 projection에는 작은 ref만 추가한다.
 
+이 검사 전에 저장되어 한 프레임을 넘는 기록은 `mission.list`와 `mission.snapshot`이 자르지 않고 나눠 보낸다. 그 쪽에는 `items`/`entities`와 `next_cursor` 대신 기록 하나의 JSON 글 조각 `part`, 그 시작 위치 `offset`(UTF-8 bytes), 다음 조각의 cursor `part_cursor`가 있다. 마지막 조각에는 `part_cursor`가 없고 다음 쪽의 `next_cursor`가 있다. 클라이언트는 조각을 이어 기록 하나로 읽으며, `offset`이 0이면 읽는 동안 기록이 바뀐 것이므로 앞의 조각을 버린다.
+
 artifact 업로드:
 
 1. begin에서 예상 bytes/hash/media_type 검사, 임시 파일 생성; mission_id=null은 생성 전 staging 전용.
@@ -65,6 +67,8 @@ binding.save는 revision=0으로 생성, 기존은 CAS다. 실제 CLI의 runtime
 
 binding.list/save/probe 응답과 새 Run 예약은 관측의 형식·대상·OS를 확인하고 현재 서버 registry에서 capability를 다시 계산한다. 레거시 binding의 public checked_at/capability만으로는 지원을 인정하지 않는다. 실행 준비에서는 immutable Run의 버전·확인 시각과도 일치하는 관측만 사용하며 이전 Run 기록을 덮어쓰지 않는다. DB 원문에 보존된 예전 capability는 실행 권한의 근거가 아니다. 시작·계획 적용·정책 변경·재시도·모델 재배정과 실행 예약/준비에서 역할 또는 실제 TaskKind의 필수 capability를 검사한다. 부족하면 CAPABILITY_UNSUPPORTED 또는 capability_* 대기로 남긴다. adapter.start 직전 worker는 같은 상한의 로컬 버전 조회를 다시 수행하며 조회 실패나 버전 불일치는 미전송 실패로 저장한다. 동일 버전을 보고하는 다른 파일과 조회/시작 사이의 교체를 막는 executable identity 고정은 남아 있다. binding mutation의 request cache는 mission_id 없이 같은 중복 규칙을 사용한다.
 
+**연결 사용 현황(`BindingListResult.usage`).** binding.list는 저장 문서 옆에 연결별 `{binding_id, held_runs, rate_limited_until_unix_ms}`를 함께 돌려준다. `held_runs`는 보관되지 않은 모든 작업에서 스케줄러 상한이 세는 자리 수(`Run::holds_execution_slot`)이고, `rate_limited_until_unix_ms`는 보관된 작업까지 포함해 지금 설정과 같은 연결이 알린 가장 늦은 해제 시각이다(지났거나 없으면 null). `binding_id`가 null인 행은 daemon이 직접 처리하는 검증·통합 실행이다. `Binding`은 binding.save로 되돌아오는 문서라 이 값을 넣지 않는다. 읽은 시점의 값이며 배정 판정은 매번 다시 계산한다. 구 daemon과 사용 현황을 읽지 못한 응답은 `usage`를 생략하고 연결 목록은 그대로 준다.
+
 template.save와 verification.save도 신규 expected_revision=0/기존 CAS를 사용한다. 실제 반환 revision은1부터 시작한다. 내부 document의 revision은 expected_revision과 같아야 하며 서버가+1한다. binding 비활성은 enabled=false다. template/command의 기존 실행 snapshot을 삭제하지 않는다. verification command 목록의 repository_id는 daemon이 canonical Git common directory에서 배정한 값이다. 최초 mission.create가 repository registry를 생성하고 UI는 반환 mission snapshot에서 ID를 얻는다. 최초 작업에서 command가 없으면 draft를 만든 뒤 command 등록과 policy.update로 allowlist를 설정하고 start한다.
 
 repository.inspect의 `verification_supported`는 이 daemon OS에 격리 검증 실행기(현재 macOS `sandbox-exec`)가 있을 때만 true다. false면 UI는 생성 단계에서 검증 명령 선택을 막는다. 선택하더라도 검증 Run은 CAPABILITY_UNSUPPORTED(`verification_unsupported_os`)로 실패한다.
@@ -77,7 +81,7 @@ repository.inspect의 `verification_supported`는 이 daemon OS에 격리 검증
 
 `Run.reconciliation_kind`(`"exec_exited" | "user_attested"`, 선택 필드)는 `reconciliation_ref`가 무엇을 증명하는지 구분한다. 감독기의 영속 Exited를 확인한 자동 조정은 `exec_exited`를 기록하며, 필드가 없는 기존 증거도 관측된 종료다. 이 값과 증거 문서 종류가 다르면 종료 증거로 인정하지 않는다.
 
-**작업 공간 정리(`workspace.usage`, `workspace.cleanup`).** 자동 삭제는 없다. usage(`{mission_id: Id | null}`)는 daemon 소유 worktree 중 디스크에 남은 것의 수와 크기를 미션별로 돌려준다(null이면 작업 공간이 남은 모든 미션). 크기는 시간·항목 상한과 짧은 캐시를 둔 추정치이며 상한에 걸리면 하한값이다. `cleanable`은 정리 조건을 만족하고 남은 작업 공간 중 제거 조건(04 §8)을 모두 통과하는 것이 하나 이상 있을 때만 true이고(모두 남길 항목이면 false이며 `blocked_reason`은 null), 막힌 이유는 `blocked_reason`(`mission_active`: completed/cancelled/failed가 아님, `run_unreconciled`: 실행 자리를 잡은 Run 또는 Exited가 아닌 Exec가 있음)이다. cleanup(`{request_id, mission_id}`)은 같은 조건이 아니면 INVALID_STATE와 그 slug를 reason_code로 보낸다. 결과 `{removed, freed_bytes, kept[{path, reason}]}`의 kept reason은 `dirty`(git status에 변경), `run_active`(writer lease 또는 실행 자리를 잡은 Run), `not_daemon_owned`(미션의 daemon workspaces 폴더 밖, 사용자 checkout 안, 또는 worker workspace의 ownership marker 불일치), `quarantined`(불확실하거나 사용자 확인으로 정리한 실행의 격리 작업 공간, 조사용으로 보존), `unregistered_worktree`(저장소에 등록된 worktree가 아님), `repository_unavailable`(저장소 경로를 canonicalize할 수 없거나 worktree 목록을 읽지 못함), `status_unavailable`, `remove_failed`(`--force` 없는 제거를 Git이 거절, 예: 확인 뒤 생긴 변경), `deferred`(3초 예산 초과, 다시 요청하면 이어서 정리. 입력 ref 뒤 `input-indexes` 폴더가 예산을 넘기면 그 폴더 경로로도 온다)다. 모르는 reason은 UI가 일반 문구로 표시한다. 같은 request_id 재요청은 daemon 수명 안에서 최초 결과를 돌려주고, 재시작 후 재요청도 수렴한다. 보존 정책은 [04 §8](04-workspaces.md#8-결과-보관과-정리)이다.
+**작업 공간 정리(`workspace.usage`, `workspace.cleanup`).** 끝난 미션의 작업 공간은 마지막으로 바뀐 지 7일이 지나면 daemon이 `workspace.cleanup`과 같은 조건으로 자동 정리한다. usage(`{mission_id: Id | null}`)는 daemon 소유 worktree 중 디스크에 남은 것의 수와 크기를 미션별로 돌려준다(null이면 작업 공간이 남은 모든 미션). 크기는 시간·항목 상한과 짧은 캐시를 둔 추정치이며 상한에 걸리면 하한값이다. `cleanable`은 정리 조건을 만족하고 남은 작업 공간 중 제거 조건(04 §8)을 모두 통과하는 것이 하나 이상 있을 때만 true이고(모두 남길 항목이면 false이며 `blocked_reason`은 null), 막힌 이유는 `blocked_reason`(`mission_active`: completed/cancelled/failed가 아님, `run_unreconciled`: 실행 자리를 잡은 Run 또는 Exited가 아닌 Exec가 있음)이다. cleanup(`{request_id, mission_id}`)은 같은 조건이 아니면 INVALID_STATE와 그 slug를 reason_code로 보낸다. 결과 `{removed, freed_bytes, kept[{path, reason}]}`의 kept reason은 `dirty`(git status에 변경), `run_active`(writer lease 또는 실행 자리를 잡은 Run), `not_daemon_owned`(미션의 daemon workspaces 폴더 밖, 사용자 checkout 안, 또는 worker workspace의 ownership marker 불일치), `quarantined`(불확실하거나 사용자 확인으로 정리한 실행의 격리 작업 공간, 조사용으로 보존), `unregistered_worktree`(저장소에 등록된 worktree가 아님), `repository_unavailable`(저장소 경로를 canonicalize할 수 없거나 worktree 목록을 읽지 못함), `status_unavailable`, `remove_failed`(`--force` 없는 제거를 Git이 거절, 예: 확인 뒤 생긴 변경), `deferred`(3초 예산 초과, 다시 요청하면 이어서 정리. 입력 ref 뒤 `input-indexes` 폴더가 예산을 넘기면 그 폴더 경로로도 온다)다. 모르는 reason은 UI가 일반 문구로 표시한다. 같은 request_id 재요청은 daemon 수명 안에서 최초 결과를 돌려주고, 재시작 후 재요청도 수렴한다. 보존 정책은 [04 §8](04-workspaces.md#8-결과-보관과-정리)이다.
 
 mission.policy.update는 사용자 control 연결만 가능하며 running/paused/draft 상태에 허용한다. active Run snapshot에는 영향을 주지 않고 이후 dispatch만 새 정책을 쓴다. 축소로 기존 run이 위반하게 되면 INVALID_STATE와 pause/cancel 안내를 반환한다. `require_independent_review`를 true에서 false로 바꾸면 같은 커밋에서 아직 시작하지 않은 Review task(Run이 하나도 없고 planned/ready/blocked)를 계획 retire와 같은 `superseded`로 바꿔 확정 조건(필수 작업 succeeded/superseded)을 막지 않게 한다. 실행 중이거나 끝난 Review task와 그 Run은 그대로 둔다. mission.finding.resolve는 현재 candidate의 finding만 dismissed로 변경하며 reason_ref가 필수다. fixed 판정은 reviewer 결과를 처리하는 내부 engine만 생성한다.
 
@@ -110,7 +114,7 @@ Run의 binding_snapshot과 context_ref, Candidate, Verification은 생성 후 �
 
 O1은 기존 사용자 전용 UDS/named pipe 인증을 사용한다. secret store credential 값은 adapter 자식에게만 전달하며 RPC/error/event/context/log에 포함하지 않는다. 프로젝트 환경 파일을 통째로 context에 넣지 않는다. 같은 OS 사용자에 대한 완전한 sandbox를 주장하지 않는다.
 
-목표·메시지·결과는 사용자가 O1 작업을 시작할 때 로컬 저장된다는 안내를 표시한다. 기본 terminal 기록 정책은 바꾸지 않는다. 활성 mission content는 자동 삭제하지 않는다. 완료 후 기본 30일 보존, pin 가능. 정리 시 메타데이터와 hash는 남기고 body 상태를 expired로 기록한다. 참조가 있는 body를 조용히 삭제하지 않는다. UI는 CONTENT_EXPIRED로 구분한다.
+목표·메시지·결과는 사용자가 O1 작업을 시작할 때 로컬 저장된다는 안내를 표시한다. 기본 terminal 기록 정책은 바꾸지 않는다. 활성 mission content는 자동 삭제하지 않는다(어떤 기록도 가리키지 않는 저장 사본은 content가 아니며 7일 뒤 지운다, [04 §8](04-workspaces.md#8-결과-보관과-정리)). 완료 후 기본 30일 보존, pin 가능(`mission.control` pin/unpin; 기준 시각·삭제 순서는 04 §8). 정리 시 메타데이터와 hash는 남기고 body 상태를 expired로 기록한다. 참조가 있는 body를 조용히 삭제하지 않는다. UI는 CONTENT_EXPIRED로 구분한다.
 
 archive는 목록 분류다. 삭제나 cancel이 아니다. 활성 작업 archive는 INVALID_STATE. 숨기기는 UI 로컬 동작으로 언제나 가능하다.
 

@@ -25,6 +25,7 @@ import {
   uploadMockText,
 } from "./testSupport";
 import { MissionMessageParams } from "../../generated/MissionMessageParams";
+import { RpcClientError } from "../daemon/client";
 import { t } from "../../i18n";
 import { getMessageJournal } from "./messageJournal";
 import { decisionOptionLabel } from "./labels";
@@ -605,6 +606,50 @@ describe("LeadConversation 결정 답변 문서(01 §8 decision_answer)", () => 
       expect(reads.mock.calls.map(([params]) => params.artifact_id)).toEqual([body.id]);
       expect(card.textContent).toContain("호환성을 유지해 주세요.");
       expect(card.querySelector('[role="alert"], button')).toBeNull();
+    } finally {
+      ui.unmount();
+      reads.mockRestore();
+    }
+  });
+
+  it("보관 기간이 지난 본문은 만료를 안내하고 다시 시도를 제공하지 않는다", async () => {
+    const client = installMockClient();
+    const mission = fakeMission({ state: "completed" });
+    const reply = fakeMessage(mission.id, "agent", { body_ref: await uploadMockText(client, "지난 응답") });
+    const body = await uploadMockText(client, "지난 답변");
+    const answer = fakeMessage(mission.id, "system", { body_ref: body });
+    const decision = fakeDecision(mission.id, {
+      state: "answered", selected_option_id: "keep", answer_message_id: answer.id, answer_ref: body,
+    });
+    const kept = fakeMessage(mission.id, "agent", { body_ref: await uploadMockText(client, "남은 응답") });
+    const read = client.artifactRead.bind(client);
+    let offline = true;
+    const reads = vi.spyOn(client, "artifactRead").mockImplementation(async params => {
+      if (params.artifact_id === reply.body_ref.id && offline) throw new RpcClientError("STORAGE_UNAVAILABLE", "busy", true);
+      if ([reply.body_ref.id, body.id].includes(params.artifact_id)) throw new RpcClientError("CONTENT_EXPIRED", "expired");
+      return read(params);
+    });
+    seedStore({ missions: [mission], decisions: [decision], messages: [reply, answer, kept] });
+    const ui = renderUi(<LeadConversation mission={mission} onOpenRun={() => undefined} onStartFollowUp={() => undefined} />);
+    try {
+      await flushAsync(8);
+      const row = ui.container.querySelector<HTMLElement>(`#mission-message-${reply.id}`)!;
+      const card = ui.container.querySelector("[data-testid='decision-answer-card']")!;
+      expect(card.textContent).toBe(t("missions.lead.decisionAnswer", { option: "기존 API 유지" }) + t("missions.error.code.contentExpired"));
+      expect(card.querySelector('[role="alert"], button')).toBeNull();
+      expect(ui.container.textContent).toContain("남은 응답");
+      // 일시 오류는 다시 시도할 수 있고, 그 사이 만료됐으면 단추가 사라져도 초점은 메시지에 남는다.
+      expect(row.querySelector('[role="alert"]')?.textContent).toBe(t("missions.lead.bodyError"));
+      offline = false;
+      reads.mockClear();
+      const retry = row.querySelector("button")!;
+      retry.focus();
+      click(retry);
+      await flushAsync(8);
+      expect(document.activeElement).toBe(row);
+      expect(row.querySelector("p")?.textContent).toBe(t("missions.error.code.contentExpired"));
+      expect(row.querySelector('[role="alert"], button')).toBeNull();
+      expect(reads.mock.calls.map(([params]) => params.artifact_id)).toEqual([reply.body_ref.id]);
     } finally {
       ui.unmount();
       reads.mockRestore();

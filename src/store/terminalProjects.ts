@@ -5,8 +5,26 @@ import type { TerminalProjectRequest } from "../generated/TerminalProjectRequest
 import { base64ToBytes, bytesToBase64 } from "../features/daemon/base64";
 import { deleteFileDraft } from "./projectFiles";
 import { metadataText } from "./metadata";
+import { sameLayout } from "./sameLayout";
 import { currentProject, decodeWorkspace, encodeWorkspace, flushWorkspaceSave, getWorkspaceSaveIssue,
-  MAX_WORKSPACE_LENGTH, onWorkspaceSaved, PROJECT_POINTER, projectKey, readProjectPointer, switchWorkspace, type SavedWorkspace } from "./workspaceStorage";
+  MAX_WORKSPACE_LENGTH, onWorkspaceSaved, PROJECT_POINTER, projectKey, readProjectPointer, switchWorkspace, type PersistedTab, type SavedWorkspace } from "./workspaceStorage";
+
+// The daemon's v3 layout accepts only terminal, mission and agent-view tabs.
+// Keep monitor tabs in the local workspace and its fingerprint, never the upload.
+function projectCheckpoint(raw: string): string {
+  if (!raw.includes('"kind":"fleet"') && !raw.includes('"kind":"ai-office"')) return raw;
+  const layout: { tabs: PersistedTab[]; activeTabId: string | null; focusedLeafId: string | null } = JSON.parse(raw);
+  const previous = layout.tabs;
+  const supported = (tab: PersistedTab) => tab.kind !== "fleet" && tab.kind !== "ai-office";
+  layout.tabs = previous.filter(supported);
+  const active = previous.find(tab => tab.id === layout.activeTabId);
+  if (active && !supported(active)) {
+    const next = previous.slice(previous.indexOf(active) + 1).find(supported) ?? layout.tabs.at(-1);
+    layout.activeTabId = next?.id ?? null;
+    layout.focusedLeafId = null;
+  }
+  return JSON.stringify(layout);
+}
 
 const CHUNK = 36_000;
 const encode = (text: string) => new TextEncoder().encode(text);
@@ -34,6 +52,7 @@ export class TerminalProjects {
   private creating?: { name: string; raw: string; result: Promise<{ id: string; revision: string }> };
   private pendingCreation?: { id: string; name: string; raw: string; revision?: string };
   private issue = false;
+  private ignored = false;
   private previous?: string;
   private pendingCheckpoint?: { raw: string; name: string; revision: string };
   private autoSaveVersion = 0;
@@ -43,16 +62,37 @@ export class TerminalProjects {
   private listeners = new Set<() => void>();
   constructor(private client: DaemonClient) {}
 
+  // 종료 포트(quit.ts)는 이 창의 인스턴스를 모른다: 배치를 지켜보는 인스턴스를 모아 두고 그 업로드를 기다리게 한다.
+  private static watching = new Set<TerminalProjects>();
+  /** 저장한 배치의 데몬 업로드와 리비전 기록이 끝나거나(실패 포함) timeoutMs가 지나면 끝난다. */
+  static async uploadsSettled(timeoutMs: number) {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const uploads = [...TerminalProjects.watching].map(async projects => {
+      while (projects.saving) await projects.saving.catch(() => undefined);
+    });
+    await Promise.race([Promise.all(uploads), new Promise<void>(resolve => { timer = setTimeout(resolve, timeoutMs); })]);
+    clearTimeout(timer);
+  }
+
   subscribe = (listener: () => void) => {
     this.listeners.add(listener);
     return () => { this.listeners.delete(listener); };
   };
-  failed = () => this.issue;
+  failed = () => this.issue && !this.ignored;
+  /** 지금의 저장 실패 안내를 거둔다. 저장 상태는 그대로다: 실패가 풀리거나 직접 다시 저장하면 무시도 끝난다. */
+  ignoreIssue = (on = true) => {
+    // 실패가 없을 때는 켜지 않는다: 켜 두면 다음 실패가 조용히 묻힌다.
+    const ignored = on && this.issue;
+    if (this.ignored === ignored) return;
+    this.ignored = ignored;
+    for (const notify of this.listeners) notify();
+  };
   private saveStatus: "saving" | "saved" | null = null;
   layoutSaveStatus = () => this.saveStatus;
   private report(failed: boolean, status: "saving" | "saved" | null = failed ? null : "saved") {
     if (this.issue === failed && this.saveStatus === status) return;
     this.issue = failed;
+    if (!failed) this.ignored = false;
     this.saveStatus = status;
     for (const notify of this.listeners) notify();
   }
@@ -83,7 +123,7 @@ export class TerminalProjects {
     return workspace;
   }
   private async write(id: string, name: string, revision: string | null, raw: string) {
-    const bytes = encode(raw);
+    const bytes = encode(projectCheckpoint(raw));
     if (!name.trim() || metadataText(name) !== name || encode(name).length > 128 || bytes.length > MAX_WORKSPACE_LENGTH) throw Error("limit");
     const upload = crypto.randomUUID();
     for (let offset = 0; offset < bytes.length; offset += CHUNK) {
@@ -117,8 +157,16 @@ export class TerminalProjects {
       if (acknowledged && cached && !damaged && this.revision === project.revision) this.previous = localRaw;
       if (!cached || damaged || this.revision !== project.revision) {
         const recovered = await this.read(project);
-        const checkpoint = encodeWorkspace(recovered);
-        if (cached && !damaged && !acknowledged && localRaw !== checkpoint) throw Error("conflict");
+        const remote = encodeWorkspace(recovered);
+        const usable = cached && !damaged;
+        // 저장 확인 전에 종료·새로고침된 내 업로드는 다른 창의 변경이 아니다(데몬은 키 순서를 바꾸고 관제 탭은 올리지 않는다):
+        // 로컬 배치를 두고 리비전만 기록한다.
+        const sent = usable && localRaw !== remote ? decodeWorkspace(projectCheckpoint(localRaw)) : null;
+        const own = !!sent && sameLayout(encodeWorkspace(sent), remote);
+        if (usable && !acknowledged && !own && localRaw !== remote) throw Error("conflict");
+        // 데몬의 배치를 받아도 올리지 않는 관제 탭은 이 창에 남긴다. 모두 종료해 비운 배치에는 되살리지 않는다.
+        if (usable && !own && recovered.tabs.length) recovered.tabs.push(...local.tabs.filter(tab => tab.kind === "fleet" || tab.kind === "ai-office"));
+        const checkpoint = own ? localRaw : encodeWorkspace(recovered);
         const digest = await fingerprint(checkpoint);
         // 복구본 조회와 해시 계산 중 다른 창에서 전환하거나 저장한 프로젝트를 덮지 않는다.
         const latest = currentProject();
@@ -130,7 +178,7 @@ export class TerminalProjects {
         }
         this.revision = project.revision;
         this.previous = checkpoint;
-        return recovered;
+        return own ? undefined : recovered;
       }
     } catch {
       this.blocked = true;
@@ -165,6 +213,7 @@ export class TerminalProjects {
       }
       void this.enqueue(raw).catch(() => this.report(true));
     });
+    TerminalProjects.watching.add(this);
     if (!this.blocked && state.tabs.length) {
       try { void this.enqueue(encodeWorkspace(state)).catch(() => this.report(true)); }
       catch { this.report(true); }
@@ -183,13 +232,14 @@ export class TerminalProjects {
     this.saving = this.drain(name).finally(() => { this.saving = undefined; });
     return this.saving;
   }
-  private async recordCheckpoint() {
+  private async recordCheckpoint(overwrite = false) {
     const saved = this.pendingCheckpoint;
     if (!saved) return;
     const digest = await fingerprint(saved.raw);
     if (this.stopped) return;
     const latest = readProjectPointer();
-    if (latest.id !== this.id || latest.revision !== this.revision) throw Error("switched");
+    // 덮어쓰기는 다른 창이 기록한 리비전 위에 쓴 것이라 프로젝트만 같으면 된다.
+    if (latest.id !== this.id || (!overwrite && latest.revision !== this.revision)) throw Error("switched");
     localStorage.setItem(PROJECT_POINTER, JSON.stringify({ id: this.id, revision: saved.revision, fingerprint: digest }));
     this.name = saved.name;
     this.revision = saved.revision;
@@ -220,6 +270,8 @@ export class TerminalProjects {
     }
   }
   async save(state: SavedWorkspace, name?: string) {
+    // 직접 저장하면 무시를 끝낸다: 또 실패하면 안내와 복구 사본 단추가 돌아와야 한다.
+    this.ignoreIssue(false);
     flushWorkspaceSave();
     const version = this.autoSaveVersion;
     if (getWorkspaceSaveIssue() || hasStartingPane(state)) throw Error("busy");
@@ -239,6 +291,29 @@ export class TerminalProjects {
       await this.enqueue(raw, name);
     }
     catch (error) { this.report(true); throw error; }
+  }
+  /** 데몬의 저장본을 이 창의 배치로 덮어쓴다. 다른 창이 저장한 배치를 버리므로 사용자가 직접 고를 때만 부른다. */
+  async overwrite(state: SavedWorkspace) {
+    flushWorkspaceSave();
+    if (getWorkspaceSaveIssue() || hasStartingPane(state)) throw Error("busy");
+    while (this.saving) await this.saving.catch(() => undefined);
+    this.saving = (async () => {
+      // 다른 프로젝트로 전환한 뒤에는 이 창의 배치로 덮어쓰지 않는다.
+      if (this.stopped || readProjectPointer().id !== this.id) throw Error("switched");
+      const remote = (await this.list()).find(p => p.id === this.id);
+      const raw = encodeWorkspace(state);
+      const name = remote?.name ?? this.name;
+      // 방금 읽은 저장본을 기준으로 쓴다: 그 사이 또 바뀌면 데몬이 거절하고, 실패하면 이 창의 기록은 그대로다.
+      const revision = await this.write(this.id, name, remote?.revision ?? null, raw);
+      this.pendingCheckpoint = { raw, name, revision };
+      await this.recordCheckpoint(true);
+      this.blocked = false;
+    })().finally(() => { this.saving = undefined; });
+    try { await this.saving; }
+    catch (error) { this.report(true); throw error; }
+    // 덮어쓰는 동안 바뀐 배치는 이어서 올린다.
+    if (this.pending) await this.enqueue(this.pending).catch(error => { this.report(true); throw error; });
+    else this.report(false);
   }
   private async create(name: string, raw: string) {
     // 대화상자를 다시 열어 같은 요청을 제출하면 진행 중인 저장 결과를 공유한다.
@@ -260,7 +335,7 @@ export class TerminalProjects {
       if (row) {
         const matches = pending.revision !== undefined
           ? row.revision === pending.revision
-          : encodeWorkspace(await this.read(row)) === raw;
+          : encodeWorkspace(await this.read(row)) === projectCheckpoint(raw);
         if (row.name !== pending.name || !matches) throw Error("switched");
         return row;
       }
@@ -342,5 +417,6 @@ export class TerminalProjects {
   dispose() {
     this.stopped = true;
     this.unsubscribe?.();
+    TerminalProjects.watching.delete(this);
   }
 }

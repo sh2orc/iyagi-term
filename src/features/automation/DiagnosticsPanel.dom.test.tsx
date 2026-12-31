@@ -127,3 +127,37 @@ it.each(["manual", "poll"])("shows the %s refresh error and recovers on the next
     vi.useRealTimers();
   }
 });
+
+it("조회가 계속 실패하는 동안 10초 주기 재조회는 오류 안내를 조회 중 문구로 바꾸지 않고, 데몬이 돌아오면 스스로 회복한다", async () => {
+  vi.useFakeTimers();
+  const host = document.createElement("div");
+  const root = createRoot(host);
+  let fail!: () => void;
+  const automationDiagnostics = vi.fn<() => Promise<AutomationDiagnostics>>()
+    .mockRejectedValueOnce(new Error("offline"))
+    .mockImplementationOnce(() => new Promise((_, reject) => {
+      fail = () => reject(new Error("offline"));
+    }))
+    .mockResolvedValueOnce(emptyReport);
+  const poll = () => act(async () => { vi.advanceTimersByTime(10000); });
+  try {
+    await act(async () => root.render(<DiagnosticsPanel client={{ automationDiagnostics }} />));
+    await act(async () => host.querySelector("summary")!.click());
+    const alert = host.querySelector('[role="alert"]');
+    expect(alert?.textContent).toBe(t("automation.ops.error"));
+    // 다음 주기의 조회가 아직 답을 받지 못했다. 같은 안내가 그대로 있어야 다시 낭독되지 않는다.
+    await poll();
+    expect(automationDiagnostics).toHaveBeenCalledTimes(2);
+    expect(host.querySelector('[role="alert"]')).toBe(alert);
+    expect(host.textContent).not.toContain(t("automation.ops.loading"));
+    await act(async () => fail());
+    expect(host.querySelector('[role="alert"]')).toBe(alert);
+    await poll();
+    expect(automationDiagnostics).toHaveBeenCalledTimes(3);
+    expect(host.querySelector('[role="alert"]')).toBeNull();
+    expect(host.textContent).toContain(t("automation.ops.empty"));
+  } finally {
+    act(() => root.unmount());
+    vi.useRealTimers();
+  }
+});

@@ -5,6 +5,28 @@ one per version (tag `v<version>`), and the latest is linked from the [README](R
 with its SHA-256. How releases are built, signed, notarized and published:
 [releases/README.md](releases/README.md). Korean summaries: [RELEASE_KR.md](RELEASE_KR.md).
 
+## 0.1.51 — 2026-12-31
+
+- **Use several AI CLIs on one mission.** Pick the AI coding CLIs when you create a mission: they share the building work, and another CLI reviews when one is available. A running mission shows which CLIs are working and which have a free seat, and you can add another CLI. A CLI that is not signed in gets a **Sign in to …** button.
+- **Decide automatically** (off by default, per mission) answers decisions for you while the app is open: it applies plans, allows command requests, and retries or replans failed tasks. Cost limits and stopping always stay with you.
+- **Terminal links** in Mission overview pass the answer of one terminal to the AI CLI in another: as is, summarized by an AI connection, or with a next instruction. Values that look like secrets are masked, and paired devices cannot create or control links.
+- **Mission overview** can start drafts, pause, resume, stop and archive missions, with undo for archiving. Rooms and cards keep their place while states change. It also keeps working with many saved missions: from roughly 28 missions on, the list could come back empty.
+- **Conflicts between tasks are caught.** Results of two tasks that changed the same file are joined for the task that needs both, and conflicts without markers (binary files, a file deleted on one side) are no longer passed on unnoticed.
+- **Runs recover better.** If saving a finished run's result fails, the daemon retries without calling the AI again, and **Retry save only** does it by hand. A CLI that exits without a final result is restarted once when that is safe, and a failed planning CLI hands over once to the team's backup CLI.
+- **Ended missions expire.** The messages and results of a mission that ended more than 30 days ago are deleted; its goal and result commit stay. **Pin content** keeps them.
+- **Auto Input:** after a daemon restart, **Resume** or **Restart all** continues the rules that ended, in the terminals you reopened. Rules no longer cut into text that is still being written.
+- **Terminals:** when a broadcast does not reach a pane, only that pane is held until you press **Resume input**. Slow mission requests no longer hold up typing or resizing. Quitting from the Dock or logging out on macOS saves the last layout and drafts first, and quitting warns about an unsaved Auto Input draft.
+- **Setup:** register a mission API key in the app (kept in the system credential store), prepare a folder for Git from the new-mission screen, and use CLIs installed through asdf. Up to 8 managed jobs run at once instead of 2 when CPU and memory allow.
+
+**Before you update:** this version moves the database to schema 17, which 0.1.50 and older cannot open. To be able to go back, quit the app, stop the daemon and copy `~/.local/share/Iyagi/data` first. The first cleanup of missions that ended more than 30 days ago runs about 30 seconds after the new daemon starts, and 0.1.50 cannot pin them, so copy that folder too if you need their messages.
+
+After updating, save your terminal work and restart the daemon in **Settings → General**. Restarting closes open terminals. Do this before adding several CLIs to a mission: the 0.1.50 daemon ignores the extra CLIs without saying so.
+
+The Apple Silicon DMG is signed with Developer ID, notarized by Apple and stapled. Windows installers remain on [0.1.41](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.41).
+
+- Size  31,953,709 bytes
+- SHA-256  `7b16015063256cd505620804c558177e555bc045361e0c297225287e78b24fcd`
+
 ## 0.1.50 — 2026-12-22
 
 - **Pick AI mission models by LLM.** Model menus are grouped by LLM (Codex, Claude Code, GLM, MiniMax, Kimi) and list each model once. GLM and MiniMax connections are no longer labelled "Claude Code". **Search models** filters by model, CLI, connection or effort. A draft team can be compared with its saved team, with **Restore saved settings**, **Undo** and **Redo**.

@@ -27,8 +27,8 @@ admission 제어, CPU·메모리 압력, 세션 자체 — 를 창보다 오래 
 
 설치 파일은 **[GitHub Releases](https://github.com/sh2orc/iyagi-term/releases)**로 배포합니다.
 
-**최신: [0.1.50](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.50)** (2026-12-22) —
-AI 작업의 모델을 LLM 기준으로 고르고, Kimi Code를 AI 작업 에이전트로 쓰며, 에이전트 터미널끼리 파일을 점유하고, 통합 관제가 3D 공간으로 열립니다.
+**최신: [0.1.51](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.51)** (2026-12-31) —
+한 AI 작업에 여러 AI CLI를 함께 쓰고, 한 터미널의 답을 다른 터미널로 넘기며, 결정을 자동으로 진행하고, 통합 관제에서 작업을 시작·중단·보관합니다.
 버전별 변경 내용: [RELEASE_KR.md](RELEASE_KR.md) (영문 전체 노트: [RELEASE.md](RELEASE.md)).
 
 <p align="center">
@@ -42,17 +42,17 @@ AI 작업의 모델을 LLM 기준으로 고르고, Kimi Code를 AI 작업 에이
 
 | 플랫폼 | 파일 | 크기 | SHA-256 |
 |---|---|---|---|
-| macOS · Apple Silicon | [`IYAGI.Term_0.1.50_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.50/IYAGI.Term_0.1.50_aarch64.dmg) | 31.5 MB | `91d7b551a61183221c74c312a4b90e7239cc6c585363f1812d76f3a2359da202` |
+| macOS · Apple Silicon | [`IYAGI.Term_0.1.51_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.51/IYAGI.Term_0.1.51_aarch64.dmg) | 32.0 MB | `7b16015063256cd505620804c558177e555bc045361e0c297225287e78b24fcd` |
 | Windows · x64 (setup) | [`IYAGI.Term_0.1.41_x64-setup.exe`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.41/IYAGI.Term_0.1.41_x64-setup.exe) | 19 MB | `b82ada18d781a81505b3635ecef6e9e5ad9362a14779e7d0fb5aef87cde4ea96` |
 | Windows · x64 (MSI) | [`IYAGI.Term_0.1.41_x64_en-US.msi`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.41/IYAGI.Term_0.1.41_x64_en-US.msi) | 27 MB | `e0b7451bc259817df036a52df1e55c16807308d28568726718a89204127f9954` |
 
-Windows 설치 파일은 0.1.41이며, 0.1.50 설치 파일은 macOS용입니다.
+Windows 설치 파일은 0.1.41이며, 0.1.51 설치 파일은 macOS용입니다.
 
 열기 전에 받은 파일을 확인하세요.
 
 ```sh
 # macOS
-shasum -a 256 ~/Downloads/IYAGI.Term_0.1.50_aarch64.dmg
+shasum -a 256 ~/Downloads/IYAGI.Term_0.1.51_aarch64.dmg
 ```
 
 ```powershell
@@ -772,7 +772,7 @@ Linux용 교차 검사로 돌립니다. 다른 플랫폼에서만 컴파일되�
 
 ## 상태 및 로드맵
 
-현재 릴리스는 **0.1.50**입니다. **R1 — 로컬 터미널 + 관리 실행**은 0.1.0에서 출시했고, 이후
+현재 릴리스는 **0.1.51**입니다. **R1 — 로컬 터미널 + 관리 실행**은 0.1.0에서 출시했고, 이후
 릴리스마다 자원 거버넌스·에이전트 인식·입력을 다듬어 왔습니다. 이력은 [RELEASE.md](RELEASE.md)를
 참고하세요.
 
